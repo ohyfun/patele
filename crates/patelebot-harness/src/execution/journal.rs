@@ -846,6 +846,13 @@ mod tests {
             if READER_ALLOWLIST.contains(&relative.as_str()) {
                 continue;
             }
+            // A `tests.rs` file under `src/` is a `#[cfg(test)]` module split
+            // out of its parent via `#[path]` (see `gateway/tests.rs`) — it is
+            // test code, not production, so its direct journal reads are the
+            // very thing this guard exempts.
+            if path.file_name().is_some_and(|name| name == "tests.rs") {
+                continue;
+            }
             let source = std::fs::read_to_string(&path).unwrap();
             violations.extend(source_violations(&relative, &source));
         }
