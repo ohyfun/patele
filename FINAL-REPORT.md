@@ -12,8 +12,8 @@ Task source: `TASKS.md` (Wave 0–5). Ledger: `LEDGER.md` (rows `F*`, `G*`, `T-*
 | Format | `cargo fmt --all -- --check` | exit 0 |
 | Check | `cargo check -q --workspace --all-targets` | exit 0 |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | 0 warnings |
-| Rust tests | `make test` + `make test-web` | **135 suites / 2627 passed / 0 failed** (`/tmp/qwenwork/gate7.log`) |
-| SPA lint / unit | `npm run lint` + `npm run test:unit` | eslint clean; **48 files / 565 tests passed / 0 failed** |
+| Rust tests | `make test` + `make test-web` | **135 suites / 2628 passed / 0 failed** (`/tmp/qwenwork/gate12.log`) |
+| SPA lint / unit | `npm run lint` + `npm run test:unit` | eslint clean; **48 files / 569 tests passed / 0 failed** |
 | SPA typecheck | `npx tsc -b` | exit 0, 0 diagnostics |
 | Vendor census | `python3 scripts/vendor-census.py` | production hits 136 = 131 `.claude` contract paths + 5 model ids; **UNCATEGORIZED = 0**; test fixtures 921 |
 | Doctor smoke | `patelebot doctor` (isolated `HOME`/`PATELEBOT_HOME`, stub `pi` on `PATH`) | **8 pass / 1 warn / 2 skip — READY**; `--version` = `0.14.0 (7e8cf38)`, `--help` lists no DSH/relay/vendor flags |
@@ -44,7 +44,7 @@ re-run them on a host that has `pi` + a bot token before shipping.
 - **Wave 7 (W7-*)**: Web console trimmed to Home / Hosts / Session / ChatConsole / Status / Settings / Access — team, marketplace, charter and workflow pages plus their backend routes removed.
 - **Wave 8 (W8-1..W8-4)**: vendor install / quota / usage HTTP surfaces, the pi-only host card, the comment truth pass and the executable census (see §3).
 - **Wave 9 (W9-1..W9-3)**: the two always-empty harness channels (account usage, context breakdown) removed end to end, with examples and docs (see §3).
-- **Wave 10 (W10-1..W10-3)**: web conversation controls — switch model mid-chat (applied in place AND persisted) and a destructive chat delete (records + vendor context + the session record), reachable from the session list (see §4).
+- **Wave 10 (W10-1..W10-3)**: web conversation controls — switch model / thinking level mid-chat (both applied in place AND persisted) and a destructive chat delete (records + vendor context + the session record), reachable from the session list (see §4).
 
 ## 3. Wave 8 / 9 — dead product surfaces removed + audit
 
@@ -123,6 +123,14 @@ thread's generation so a `status.json` written by the retired thread cannot outr
 the next resume. A released session is NOT spawned just to change a string (`applied:false`), the
 pick is recorded for the next resume. In the SPA, `modelPickIntent(locked, hasHook)` is the one
 branch that decides draft / switch / toast, and the conversation header prints the new id at once.
+
+**Thinking level mid-chat.** `POST /api/v1/sessions/{sid}/effort` sends pi's own `/effort <level>`
+directive: the adapter reads `get_available_thinking_levels`, validates the value, applies
+`set_thinking_level` and re-reads `get_state`, so an unsupported rung fails here instead of silently
+keeping the old one. The pick is persisted in `meta.effort` **and** rewritten into `status.json` —
+`respawn_tuning` prefers the observed effort, so meta alone would let the next resume replay the old
+level. The composer's level list is pi's ladder (the `efforts` the daemon recorded from that same RPC);
+the spawn-time "default" row is not offered in a live switch because it has no id to send.
 
 **Delete a chat.** `DELETE /api/v1/sessions/{sid}` ends the process (a detached body too), then removes
 the whole `chat/<sid>/` directory — `meta.json` (the session record, so the list entry disappears),

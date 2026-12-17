@@ -23,7 +23,7 @@ import {
   ChatComposer,
   datetimeLocalToMs,
   fetchSkillLists,
-  modelPickIntent,
+  livePickIntent,
   scheduleWhenPreview,
   shouldSubmitOnEnter,
   SkillMenuSections,
@@ -34,18 +34,18 @@ import { defaultDraft } from "../lib/vendors";
 
 const base = { key: "Enter", shiftKey: false, isComposing: false, keyCode: 13 };
 
-describe("modelPickIntent", () => {
+describe("livePickIntent", () => {
   it("a new-session composer edits the draft", () => {
-    expect(modelPickIntent(false, false)).toBe("draft");
-    expect(modelPickIntent(false, true)).toBe("draft");
+    expect(livePickIntent(false, false)).toBe("draft");
+    expect(livePickIntent(false, true)).toBe("draft");
   });
 
   it("a live conversation switches in place when the parent can apply it", () => {
-    expect(modelPickIntent(true, true)).toBe("switch");
+    expect(livePickIntent(true, true)).toBe("switch");
   });
 
   it("a live conversation without a switch hook keeps the fixed-at-spawn toast", () => {
-    expect(modelPickIntent(true, false)).toBe("locked");
+    expect(livePickIntent(true, false)).toBe("locked");
   });
 });
 
@@ -303,6 +303,34 @@ describe("model menu (rows come from the vendor, never from a patelebot ladder)"
     expect(html).toContain(">max<");
     expect(html).not.toContain(">medium<");
     expect(html).not.toContain(">high<");
+  });
+
+  it("a live conversation offers pi's OWN levels, without the spawn-time default row", () => {
+    const html = renderMenu({
+      locked: true,
+      onSwitchEffort: () => {},
+      draft: {
+        ...defaultDraft(),
+        vendor: "pi",
+        model: "anthropic/claude-opus-4-6",
+        protocol: "stream-json",
+        effort: "high",
+      },
+      catalog: {
+        pi: {
+          models: [{ id: "anthropic/claude-opus-4-6", efforts: ["low", "high", "max"] }],
+          efforts: ["low", "high", "max"],
+        },
+      },
+    });
+    // The ladder is the vendor's, verbatim.
+    expect(html).toContain("effort(Pi)");
+    expect(html).toContain(">low<");
+    expect(html).toContain(">high<");
+    expect(html).toContain(">max<");
+    // The level list starts at the vendor's first real level: "default" has no
+    // id to send, so a live switch list must not offer it as a rung.
+    expect(html).toMatch(/effort\(Pi\)<\/div><button[^>]*>low</);
   });
 
   it("a live catalog feeds Pi's model and effort menus", () => {

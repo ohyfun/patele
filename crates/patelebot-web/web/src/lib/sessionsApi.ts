@@ -478,6 +478,20 @@ export function setSessionModel(
   });
 }
 
+/** `POST /api/v1/sessions/{sid}/effort` — switch the session's THINKING LEVEL
+ *  in place, using pi's own ladder. The daemon routes it as `/effort <level>`
+ *  (the adapter verifies it against the vendor's `get_state`) and PERSISTS the
+ *  pick in `meta.json` + `status.json`, so a release/restart resumes at it.
+ *  `applied:false` = the session held no process; the pick is recorded. */
+export function setSessionEffort(
+  sid: string,
+  effort: string,
+): Promise<{ effort: string; applied: boolean }> {
+  return postJson<{ effort: string; applied: boolean }>(`${sessionUrl(sid)}/effort`, {
+    effort,
+  });
+}
+
 /** `DELETE /api/v1/sessions/{sid}` — delete the session itself: its records
  *  (`turns.jsonl`, `steps.jsonl`), its vendor context (the Pi sidecar) and its
  *  `meta.json`, so the list entry disappears too. Irreversible. */

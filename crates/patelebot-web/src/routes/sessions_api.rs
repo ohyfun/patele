@@ -1825,6 +1825,76 @@ pub struct ModelBody {
     pub model: String,
 }
 
+/// `POST /api/v1/sessions/{sid}/effort` — switch this session's THINKING LEVEL
+/// in place (pi's own ladder, `get_available_thinking_levels`).
+///
+/// Body `{"effort": "<level>"}`. A resident session receives the vendor's
+/// `/effort <level>` directive, which the adapter applies and then verifies
+/// against `get_state` — a level the current model does not support fails here
+/// instead of silently keeping the old one. Either way the pick is PERSISTED
+/// (`meta.effort` + the `status.json` snapshot, which a re-spawn prefers), so an
+/// idle release or a restart resumes at it.
+///
+/// 200 `{effort, applied}`; `applied:false` = the session held no process and
+/// the pick is recorded for the next resume. The vendor default is a spawn-time
+/// concept with no id to send, so an empty value is a 400.
+#[utoipa::path(
+    post,
+    path = "/api/v1/sessions/{sid}/effort",
+    tag = "sessions",
+    params(("sid" = String, Path, description = "Gateway session id (`s{n}`)")),
+    responses(
+        (status = 200, description = "Thinking level switched and/or recorded: `{effort, applied}`", body = serde_json::Value),
+        (status = 400, description = "The vendor rejected the level"),
+        (status = 404, description = "Unknown session"),
+        (status = 503, description = "No live gateway (standalone web)"),
+    ),
+)]
+pub(crate) async fn handle_session_effort(
+    State(app): State<AppState>,
+    Extension(identity): Extension<crate::auth::Identity>,
+    Path(sid): Path<String>,
+    Json(body): Json<EffortBody>,
+) -> Response {
+    if let Some(deny) = gate_sid(&app, &identity, &sid).await {
+        return deny;
+    }
+    let Some(gw) = app.gateway.as_ref() else {
+        return no_gateway();
+    };
+    let deadline = patelebot_im::gateway::GatewayDeadline::start();
+    match patelebot_im::gateway::Gateway::set_session_effort_shared(
+        gw,
+        &sid,
+        &body.effort,
+        &identity.web_chat_id(),
+        deadline,
+    )
+    .await
+    {
+        Ok(switched) => Json(json!({
+            "effort": switched.effort,
+            "applied": switched.applied,
+        }))
+        .into_response(),
+        Err(err) if err.to_string().starts_with("unknown session") => unknown_session(&sid),
+        Err(err) => {
+            tracing::warn!(%sid, %err, "set_session_effort failed");
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("effort switch for {sid} failed: {err:#}")})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Body for [`handle_session_effort`]: pi's own level token, verbatim.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct EffortBody {
+    pub effort: String,
+}
+
 /// `DELETE /api/v1/sessions/{sid}` — delete the session itself.
 ///
 /// The destructive one, and what a user means by "delete this chat": the list

@@ -355,7 +355,7 @@ function loadDraft(key: string): string {
 let attachmentSeq = 0;
 const nextAttachmentId = () => `att-${++attachmentSeq}`;
 
-/** What a model pick means for THIS composer.
+/** What a pick means for THIS composer.
  *
  * `draft` — a new-session composer: the pick is menu state, sent with the spawn.
  * `switch` — a live conversation: `/model` is a vendor directive applied in
@@ -364,7 +364,7 @@ const nextAttachmentId = () => `att-${++attachmentSeq}`;
  *            toast is the only honest answer.
  */
 // eslint-disable-next-line react-refresh/only-export-components -- pure helper co-located for unit tests.
-export function modelPickIntent(
+export function livePickIntent(
   locked: boolean,
   hasSwitchHook: boolean,
 ): "draft" | "switch" | "locked" {
@@ -386,6 +386,7 @@ export function ChatComposer({
   effortLabel,
   locked,
   onSwitchModel,
+  onSwitchEffort,
   allowedVendors,
   catalog: catalogOverride,
   topSlot,
@@ -422,10 +423,12 @@ export function ChatComposer({
   effortLabel?: string;
   /** Conversation: spawn parameters are fixed → picking toasts instead. */
   locked?: boolean;
-  /** Conversation: the model is the ONE axis that can still move — picking it
-   *  calls this (the parent sends the vendor's `/model <id>` and persists it)
-   *  instead of toasting. Without it, `locked` still freezes the menu. */
+  /** Conversation: the axes that can still move — picking a model or a
+   *  thinking level calls these (the parent sends the vendor's `/model <id>` /
+   *  `/effort <level>` and persists them) instead of toasting. Without them,
+   *  `locked` still freezes the menu. */
   onSwitchModel?: (model: string) => void;
+  onSwitchEffort?: (effort: string) => void;
   /** Vendors installed on the target host (Home 主机绑定 vendor) — the menu
    *  only offers these. Omit to offer the full registry. */
   allowedVendors?: VendorId[];
@@ -783,7 +786,7 @@ export function ChatComposer({
   };
 
   const pickModel = (vendor: string, model: string) => {
-    const intent = modelPickIntent(!!locked, !!onSwitchModel);
+    const intent = livePickIntent(!!locked, !!onSwitchModel);
     setMenuOpen(false);
     if (intent === "locked") {
       toastBus.handler?.info(
@@ -828,6 +831,13 @@ export function ChatComposer({
 
   /** `effort` is the vendor's own token, verbatim; `""` = vendor default. */
   const pickEffort = (effort: string) => {
+    if (livePickIntent(!!locked, !!onSwitchEffort) === "switch") {
+      // A live conversation can move its thinking level (`/effort` is a vendor
+      // directive applied in place) — the parent owns that call.
+      setMenuOpen(false);
+      onSwitchEffort?.(effort);
+      return;
+    }
     if (locked) {
       setMenuOpen(false);
       return;
@@ -863,6 +873,10 @@ export function ChatComposer({
   // declares no effort axis ⇒ no section at all: a menu whose every entry
   // wires nothing is exactly the lie this replaced.
   const efforts = effortRowsFor(draft.vendor, catalog, draft.model);
+  // A live session lists pi's OWN levels: the "default" row is a spawn-time
+  // concept (there is no id to send), so it is not offered there.
+  const shownEfforts =
+    locked && onSwitchEffort ? efforts.filter((level) => level !== "") : efforts;
   const sendable = scheduleMode
     ? !!text.trim() && !!resolvedScheduleWhen
     : !!text.trim() || attachments.length > 0;
@@ -1197,14 +1211,14 @@ export function ChatComposer({
                   </button>
                 );
               })}
-              {efforts.length > 1 ? (
+              {shownEfforts.length > (locked && onSwitchEffort ? 0 : 1) ? (
                 <>
                   {/* One interpolated string, not adjacent children: the
                       section is per-vendor now, so say WHOSE ladder this is. */}
                   <div className="sel-group" data-testid="effort-group">
                     {`${t("effort")}(${spec.label})`}
                   </div>
-                  {efforts.map((e) => (
+                  {shownEfforts.map((e) => (
                     <button
                       key={`eff-${e || "default"}`}
                       type="button"

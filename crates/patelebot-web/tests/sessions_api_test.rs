@@ -827,6 +827,83 @@ async fn a_model_switch_is_applied_and_persisted() {
     assert_eq!(meta.model.as_deref(), Some("anthropic/claude-opus-5-1"));
 }
 
+/// A thinking-level switch follows pi's own ladder and is persisted — `meta`
+/// AND the `status.json` snapshot (a re-spawn prefers the observation, so
+/// recording only meta would let the next resume replay the old level).
+#[tokio::test]
+async fn a_thinking_level_switch_is_applied_and_persisted() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let factory = Arc::new(|vendor, _protocol| {
+        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
+    });
+    let gateway =
+        patelebot_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
+    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+
+    let sid = client
+        .post(format!("{base}/projects/demo/sessions"))
+        .json(&serde_json::json!({"role": "", "vendor": "pi"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["sid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A status snapshot from an earlier turn: the switch must move its effort
+    // as well, or a resume would replay the old level.
+    patelebot_harness::execution::session_status::write_status_file(
+        &project_dir,
+        &sid,
+        &patelebot_harness::ThreadStatus {
+            effort: Some("low".into()),
+            ..Default::default()
+        },
+    );
+
+    let resp = client
+        .post(format!("{base}/sessions/{sid}/effort"))
+        .json(&serde_json::json!({"effort": "high"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["effort"], "high");
+    assert_eq!(
+        body["applied"], true,
+        "the resident process is switched: {body}"
+    );
+
+    let meta = patelebot_harness::execution::session_meta::read_session_meta(&project_dir, &sid)
+        .expect("meta.json is on disk");
+    assert_eq!(meta.effort.as_deref(), Some("high"));
+    let status = patelebot_harness::execution::session_status::read_status_file(&project_dir, &sid)
+        .expect("status.json kept");
+    assert_eq!(
+        status.effort.as_deref(),
+        Some("high"),
+        "the persisted observation must carry the pick"
+    );
+
+    // An empty level has no id to send (default is a spawn-time concept).
+    let resp = client
+        .post(format!("{base}/sessions/{sid}/effort"))
+        .json(&serde_json::json!({"effort": "  "}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
+
 /// Deleting a chat removes the session WITH its list entry: records, vendor
 /// context and the `meta.json` that every list reads. A second delete is a 404,
 /// and the project's history no longer knows the sid.

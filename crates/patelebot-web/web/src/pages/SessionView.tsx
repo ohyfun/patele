@@ -64,6 +64,7 @@ import {
   listScheduled,
   createScheduled,
   cancelScheduled,
+  setSessionEffort as apiSetSessionEffort,
   setSessionModel as apiSetSessionModel,
   interruptSession as apiInterruptSession,
   projectUploadUrl,
@@ -640,6 +641,33 @@ export default function SessionView({
     [sid, pushRow, t],
   );
 
+  // Thinking level: pi's own ladder, switched in place and persisted the same
+  // way the model is. `pendingEffort` prints the pick before the vendor's own
+  // status catches up.
+  const [pendingEffort, setPendingEffort] = useState<string | null>(null);
+  const switchEffort = useCallback(
+    (level: string) => {
+      setPendingEffort(level);
+      apiSetSessionEffort(sid, level)
+        .then((res) => {
+          setPendingEffort(res.effort);
+          pushRow({
+            kind: "system",
+            content: res.applied
+              ? `${t("effortSwitched")}: ${res.effort}`
+              : `${t("effortRecorded")}: ${res.effort}`,
+          });
+        })
+        .catch((e) => {
+          setPendingEffort(null);
+          toastBus.handler?.error(
+            `${t("effortSwitchFailed")}: ${e instanceof Error ? e.message : "unknown"}`,
+          );
+        });
+    },
+    [sid, pushRow, t],
+  );
+
   // ---- delayed user-message queue ------------------------------------------
   const [scheduled, setScheduled] = useState<ScheduledItem[]>([]);
   const [daemonTimezone, setDaemonTimezone] = useState("local");
@@ -836,6 +864,7 @@ export default function SessionView({
   // A switch the user just made prints at once; the vendor's own status
   // catches up on its next report and then wins.
   const displayStatusModel = pendingModel ?? reportedModel;
+  const displayStatusEffort = pendingEffort ?? statusEffort;
   const lockedDraft: ComposerDraft = useMemo(
     () =>
       normalizeDraft({
@@ -843,9 +872,9 @@ export default function SessionView({
         vendor: vendorSpec(vendor).id,
         model: displayStatusModel ?? "",
         hitl: session?.permission_mode === "hitl",
-        effort: statusEffort ?? "",
+        effort: displayStatusEffort ?? "",
       }),
-    [vendor, displayStatusModel, statusEffort, session?.permission_mode],
+    [vendor, displayStatusModel, displayStatusEffort, session?.permission_mode],
   );
 
   return (
@@ -1302,8 +1331,9 @@ export default function SessionView({
                     onDraftChange={() => {}}
                     locked
                     onSwitchModel={switchModel}
+                    onSwitchEffort={switchEffort}
                     modelLabel={displayStatusModel ?? ""}
-                    effortLabel={statusEffort ?? ""}
+                    effortLabel={displayStatusEffort ?? ""}
                     uploadSlug={session?.project}
                     onSchedule={scheduleText}
                     scheduleTimezone={daemonTimezone}

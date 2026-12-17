@@ -20,6 +20,7 @@ import {
   deleteSession,
   sessionUrl,
   sessionsUrl,
+  setSessionEffort,
   setSessionModel,
   stopSession,
   submitTurn,
@@ -273,6 +274,19 @@ describe("sessionsApi", () => {
       body: JSON.stringify({ model: "anthropic/claude-opus-5-1" }),
     });
     expect(got).toEqual({ model: "anthropic/claude-opus-5-1", applied: true });
+  });
+
+  it("setSessionEffort POSTs {effort} to /sessions/{sid}/effort", async () => {
+    const fetchMock = vi.mocked(globalThis.fetch);
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { effort: "max", applied: true }));
+    const got = await setSessionEffort("s4", "max");
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/sessions/s4/effort", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ effort: "max" }),
+    });
+    expect(got).toEqual({ effort: "max", applied: true });
   });
 
   it("deleteSession DELETEs /sessions/{sid} (records + context + the session)", async () => {

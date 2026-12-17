@@ -2907,6 +2907,16 @@ impl GatewayRequestError {
     }
 }
 
+/// What a thinking-level switch did, as the API reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffortSwitch {
+    /// The level the session is now recorded at (pi's own token, verbatim).
+    pub effort: String,
+    /// Whether a RESIDENT process was actually switched. `false` = the pick was
+    /// recorded for the next resume (the session held no process).
+    pub applied: bool,
+}
+
 /// What a model switch did, as the API reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSwitch {
@@ -17866,6 +17876,71 @@ impl Gateway {
         let guard = gateway.lock().await;
         guard.persist_session_meta(&project_dir, &meta)?;
         Ok(ModelSwitch { model, applied })
+    }
+
+    /// `POST /api/v1/sessions/{sid}/effort` — switch ONE session's thinking
+    /// level in place and PERSIST the pick.
+    ///
+    /// Pi owns the ladder (`get_available_thinking_levels`) and validates every
+    /// value itself: the switch is the ordinary `/effort <level>` directive,
+    /// which the adapter applies and then re-reads `get_state`, so a level the
+    /// model does not support fails here instead of silently running the old
+    /// one. The patelebot half is the record: `meta.effort` (what a resume
+    /// replays) and the persisted `status.json` effort (which a re-spawn
+    /// prefers over meta) both move, so a release/restart resumes at the level
+    /// the user picked.
+    ///
+    /// The vendor's default ("no explicit level") is a SPAWN-time concept —
+    /// there is no id to send — so an empty value is rejected rather than
+    /// silently mapped onto some level.
+    pub async fn set_session_effort_shared(
+        gateway: &Arc<tokio::sync::Mutex<Self>>,
+        sid: &str,
+        effort: &str,
+        web_chat_id: &str,
+        deadline: GatewayDeadline,
+    ) -> Result<EffortSwitch> {
+        let effort = effort.trim().to_string();
+        if effort.is_empty() {
+            anyhow::bail!("effort must not be empty");
+        }
+        let applied = {
+            let guard = deadline.lock(gateway).await?;
+            guard.sessions.contains_key(sid)
+        };
+        if applied {
+            Self::submit_web_sid_shared(
+                Arc::clone(gateway),
+                sid,
+                format!("/effort {effort}"),
+                web_chat_id,
+                deadline,
+            )
+            .await?;
+        }
+        let (project_dir, mut meta) = {
+            let guard = gateway.lock().await;
+            let (_, project_dir, meta) = guard.find_meta_for_sid(sid)?;
+            (project_dir, meta)
+        };
+        meta.effort = Some(effort.clone());
+        meta.last_active = chrono::Utc::now().to_rfc3339();
+        // `respawn_tuning` prefers the OBSERVED effort from `status.json` over
+        // meta, so the snapshot has to carry the pick — otherwise the next
+        // resume would quietly replay the level the session used to run at.
+        if let Some(mut status) =
+            patelebot_harness::execution::session_status::read_status_file(&project_dir, sid)
+        {
+            status.effort = Some(effort.clone());
+            patelebot_harness::execution::session_status::write_status_file(
+                &project_dir,
+                sid,
+                &status,
+            );
+        }
+        let guard = gateway.lock().await;
+        guard.persist_session_meta(&project_dir, &meta)?;
+        Ok(EffortSwitch { effort, applied })
     }
 
     /// `DELETE /api/v1/sessions/{sid}` — delete the session: its records, its
