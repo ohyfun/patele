@@ -880,13 +880,6 @@ impl Host for Runner {
         self.agent_call(task, opts).await
     }
 
-    async fn usage(&self) -> String {
-        match self.client.usage().await {
-            Ok(value) => env_ok(value),
-            Err(err) => env_throw(format!("usage() failed: {err}")),
-        }
-    }
-
     fn phase(&self, title: String) {
         *self.phase.lock().expect("phase mutex poisoned") = Some(title.clone());
         emit(&self.progress, ProgressEvent::PhaseStarted { title });

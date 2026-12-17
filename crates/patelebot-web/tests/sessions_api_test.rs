@@ -123,32 +123,6 @@ impl HarnessAdapter for FakeAdapter {
     async fn thread_status(&self, _h: &ThreadHandle) -> Result<ThreadStatus, HarnessError> {
         Ok(ThreadStatus::default())
     }
-
-    /// Only the pi double has a breakdown channel — a harness that cannot
-    /// itemize its window models as `None`.
-    async fn context_breakdown(
-        &self,
-        _h: &ThreadHandle,
-    ) -> Option<patelebot_harness::ContextBreakdown> {
-        (self.vendor == AgentVendor::Pi).then(|| breakdown(42))
-    }
-}
-
-fn breakdown(used: u64) -> patelebot_harness::ContextBreakdown {
-    patelebot_harness::ContextBreakdown {
-        vendor: "pi".into(),
-        captured_at: chrono::Utc::now(),
-        used_tokens: used,
-        window_tokens: 100,
-        categories: vec![patelebot_harness::ContextCategory {
-            id: "messages".into(),
-            name: "Messages".into(),
-            tokens: used,
-            kind: patelebot_harness::ContextCategoryKind::Used,
-            items: Vec::new(),
-        }],
-        ..Default::default()
-    }
 }
 
 fn seed_role_with_model(project_dir: &std::path::Path, role: &str, model: Option<&str>) {
@@ -773,126 +747,6 @@ async fn session_rows_carry_context_pct_once_observed() {
     assert_eq!(after[0]["context_pct"], 63, "{after}");
 }
 
-/// Issue #21 — the context sidebar's source: a resident session is asked
-/// live; once it is gone the turn-end snapshot answers (`live: false`); a
-/// harness with no breakdown and no snapshot answers `null`, not an error.
-#[tokio::test]
-async fn session_context_is_live_then_falls_back_to_the_snapshot() {
-    let tmp = TempDir::new().unwrap();
-    let paths = fake_paths(tmp.path());
-    let project_dir = paths.projects_root.join("demo");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    let factory = Arc::new(|vendor, _protocol| {
-        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
-    });
-    let gateway =
-        patelebot_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
-    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
-    let client = reqwest::Client::new();
-    let base = format!("http://{addr}/api/v1");
-    let create = |vendor: &'static str| {
-        let (client, base) = (client.clone(), base.clone());
-        async move {
-            let body: Value = client
-                .post(format!("{base}/projects/demo/sessions"))
-                .json(&serde_json::json!({"role": "", "vendor": vendor}))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            body["sid"].as_str().unwrap().to_string()
-        }
-    };
-    let context = |sid: String| {
-        let (client, base) = (client.clone(), base.clone());
-        async move {
-            let r = client
-                .get(format!("{base}/sessions/{sid}/context"))
-                .send()
-                .await
-                .unwrap();
-            (
-                r.status().as_u16(),
-                r.json::<Value>().await.unwrap_or(Value::Null),
-            )
-        }
-    };
-
-    let sid = create("pi").await;
-    let (code, live) = context(sid.clone()).await;
-    assert_eq!(code, 200, "{live}");
-    assert_eq!(live["sid"], sid.as_str());
-    assert_eq!(live["live"], true);
-    assert_eq!(live["breakdown"]["used_tokens"], 42);
-    assert_eq!(live["breakdown"]["categories"][0]["kind"], "used");
-    assert_eq!(live["session"]["sid"], sid.as_str());
-    assert_eq!(live["session"]["residency"], "resident");
-
-    let stopped = client
-        .post(format!("{base}/sessions/{sid}/stop"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(stopped.status(), 200);
-    let (code, gone) = context(sid.clone()).await;
-    assert_eq!(code, 200, "a stopped session is still readable: {gone}");
-    assert_eq!(gone["live"], false);
-    assert_eq!(gone["session"]["residency"], "stopped");
-    assert!(gone["breakdown"].is_null(), "no snapshot yet: {gone}");
-
-    patelebot_harness::execution::session_status::write_context_file(
-        &project_dir,
-        &sid,
-        &breakdown(7),
-    );
-    let (_, snap) = context(sid.clone()).await;
-    assert_eq!(snap["live"], false);
-    assert_eq!(snap["breakdown"]["used_tokens"], 7);
-
-    // A cold historical remote child must not inherit the shell's local/root
-    // defaults. This sid is never loaded into the gateway's live session map.
-    let mut remote =
-        patelebot_harness::execution::session_meta::read_session_meta(&project_dir, &sid).unwrap();
-    remote.sid = "s987".into();
-    remote.host = "satellite-1".into();
-    remote.parent_sid = Some("s1497".into());
-    remote.delegation_depth = 2;
-    remote.stopped_at = None;
-    remote.cost_usd = Some(716.425);
-    remote.tokens_total = Some(12345);
-    patelebot_harness::execution::session_meta::write_session_meta(&project_dir, &remote).unwrap();
-    let (code, historical) = context("s987".into()).await;
-    assert_eq!(code, 200, "{historical}");
-    assert_eq!(historical["session"]["host"], "satellite-1");
-    assert_eq!(historical["session"]["parent_sid"], "s1497");
-    assert_eq!(historical["session"]["delegation_depth"], 2);
-    assert_eq!(historical["session"]["residency"], "released");
-    assert_eq!(historical["session"]["cost_usd"], 716.425);
-    assert_eq!(historical["session"]["tokens_total"], 12345);
-    patelebot_harness::execution::session_status::write_status_file(
-        &project_dir,
-        "s987",
-        &patelebot_harness::ThreadStatus {
-            model: Some("current-observed-model".into()),
-            ..Default::default()
-        },
-    );
-    let (_, refreshed) = context("s987".into()).await;
-    assert_eq!(
-        refreshed["session"]["model"], "current-observed-model",
-        "model changes survive release and Context refresh"
-    );
-
-    // This fork drives pi only, and the pi double always itemizes its
-    // window — the "no breakdown channel" shape is pinned by the stopped
-    // session above (live:false + null breakdown), so there is no second
-    // vendor to model it with. Only the unknown-sid 404 remains.
-    let (code, _) = context("s999".into()).await;
-    assert_eq!(code, 404);
-}
-
 /// End-to-end user flow over a real router + real gateway: create a session
 /// (meta.json lands on disk), stop it (meta.json SURVIVES the stop), the live
 /// list drops it while the history list now shows it, then resume puts it back
@@ -1333,7 +1187,6 @@ async fn rename_session_denies_cross_tenant_project() {
     for (method, path) in [
         ("GET", format!("{base}/sessions/{sid}")),
         ("GET", format!("{base}/sessions/{sid}/status")),
-        ("GET", format!("{base}/sessions/{sid}/context")),
         ("GET", format!("{base}/projects/demo/sessions")),
     ] {
         let r = client

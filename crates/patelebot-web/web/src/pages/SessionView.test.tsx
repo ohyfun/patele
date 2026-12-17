@@ -21,12 +21,17 @@ vi.hoisted(() => {
   }
 });
 
+// Every test that seeds rows does it through a `localStorage` spy; a leaked
+// spy would seed the NEXT test's mount with the previous case's transcript.
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 import { renderToString } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 
 import SessionView, { BusyHeartbeat, RowTime } from "./SessionView";
 import { rowsKeyFor } from "./chatTranscript";
-import { CONTEXT_PANEL_OPEN_KEY } from "../lib/contextBreakdown";
 import type { SessionView as SessionSummary } from "../lib/sessionsApi";
 import type { SessionEvent } from "../hooks/useSessionEvents";
 
@@ -188,32 +193,19 @@ describe("SessionView mount-empty invariant (key={sid} remount)", () => {
   });
 });
 
-// The context panel (right sidebar): its two entry points in the header and
-// the per-browser docked memory. The panel body itself is covered by
-// ContextPanel.test.tsx (jsdom); SSR here proves the mount-time decisions.
-describe("context panel entry points + docked memory", () => {
-  const strip = (h: string) => h.replace(/<!-- -->/g, "");
-  beforeEach(() => {
-    globalThis.fetch = vi.fn().mockReturnValue(new Promise(() => {}));
-    vi.spyOn(globalThis.localStorage, "getItem").mockReturnValue(null);
-  });
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it("always offers the header toggle; the panel stays closed until remembered open", () => {
+// The right sidebar keeps the chat column wrapped so the files panel can
+// dock beside it; the context-breakdown panel is gone with the vendor-era
+// `context_breakdown` channel (pi reports none).
+describe("right sidebar layout", () => {
+  it("wraps the chat column so the panel can dock, closed by default", () => {
     const html = render();
-    expect(html).toMatch(/<button[^>]*data-testid="ctx-toggle"[^>]*aria-pressed="false"/);
-    expect(html).toContain('aria-label="查看上下文构成"');
-    expect(html).not.toContain('data-testid="context-panel"');
-    // The chat column is still wrapped so the panel can dock beside it.
     expect(html).toContain('class="conv-body workspace-closed"');
     expect(html).toContain('class="conv-main"');
-    // No status yet ⇒ no chip; the toggle is the way in.
-    expect(html).not.toContain('data-testid="ctx-chip"');
+    expect(html).not.toContain('data-testid="ctx-toggle"');
+    expect(html).not.toContain('data-testid="context-panel"');
   });
 
-  it("renders a passive model and puts context percent on the single context toggle", () => {
+  it("still shows the passive model in the conversation head", () => {
     vi.spyOn(globalThis.localStorage, "getItem").mockImplementation((k) =>
       k === rowsKeyFor("s9")
         ? JSON.stringify([
@@ -230,22 +222,9 @@ describe("context panel entry points + docked memory", () => {
           ])
         : null,
     );
-    const html = strip(render());
+    const html = render().replace(/<!-- -->/g, "");
     expect(html).toMatch(/<span[^>]*data-testid="session-model"[^>]*>claude-sonnet-5-5<\/span>/);
     expect(html).not.toContain('data-testid="ctx-chip"');
-    expect(html).toMatch(/data-testid="ctx-toggle"[^>]*>[\s\S]*?<span>上下文<\/span><span class="panel-context-pct">25%<\/span>/);
-  });
-
-  it("restores a remembered-open panel on mount (per-browser layout memory)", () => {
-    vi.spyOn(globalThis.localStorage, "getItem").mockImplementation((k) =>
-      k === CONTEXT_PANEL_OPEN_KEY ? "1" : null,
-    );
-    const html = render();
-    expect(html).toContain('data-testid="context-panel"');
-    expect(html).toContain('aria-label="上下文"');
-    // Effects don't run under SSR: the first paint is the loading state.
-    expect(html).toContain('data-testid="ctx-loading"');
-    expect(html).toMatch(/<button[^>]*data-testid="ctx-toggle"[^>]*aria-pressed="true"/);
   });
 });
 

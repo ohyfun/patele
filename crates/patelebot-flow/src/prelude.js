@@ -5,9 +5,9 @@
 //   1. Traps the APIs that would make a run unrepeatable (wall clock,
 //      randomness). These traps are AUTHORITATIVE: the Rust-side source scan
 //      is only an early, readable warning and cannot see `Date["now"]()`.
-//   2. Wraps the Rust host primitives (prefixed `__patelebot_`) into the six
-//      script-facing globals: agent / parallel / pipeline / phase / log /
-//      usage, plus the `args` and `budget` values.
+//   2. Wraps the Rust host primitives (prefixed `__patelebot_`) into the five
+//      script-facing globals: agent / parallel / pipeline / phase / log,
+//      plus the `args` and `budget` values.
 //   3. Deletes the raw primitives from the global object, so the script can
 //      only reach the host through the wrappers it is documented to use.
 //
@@ -24,7 +24,6 @@
   var __phase_raw = g.__patelebot_phase;
   var __log_raw = g.__patelebot_log;
   var __spent_raw = g.__patelebot_spent;
-  var __usage_raw = g.__patelebot_usage;
   var __budget_total = g.__patelebot_budget_total;
   var __args_json = g.__patelebot_args_json;
   var BLOCKED = g.__patelebot_blocked_msg;
@@ -33,7 +32,6 @@
   delete g.__patelebot_phase;
   delete g.__patelebot_log;
   delete g.__patelebot_spent;
-  delete g.__patelebot_usage;
   delete g.__patelebot_budget_total;
   delete g.__patelebot_args_json;
   delete g.__patelebot_blocked_msg;
@@ -194,10 +192,6 @@
     __log_raw(String(message));
   }
 
-  function usage() {
-    return __usage_raw().then(unwrap);
-  }
-
   var budget = Object.freeze({
     total: __budget_total === undefined || __budget_total === null ? null : __budget_total,
     spent: function () {
@@ -217,7 +211,6 @@
   g.pipeline = pipeline;
   g.phase = phase;
   g.log = log;
-  g.usage = usage;
   g.budget = budget;
   g.args = args;
 })();

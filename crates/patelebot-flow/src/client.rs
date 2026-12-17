@@ -1,7 +1,7 @@
 //! The one door out of the runner.
 //!
 //! Every side effect a workflow can cause — hiring an agent, following up on
-//! it, waiting for its turn to end, stopping it, reading account usage — goes
+//! it, waiting for its turn to end, stopping it — goes
 //! through [`FlowClient`]. The runner itself never spawns a process, opens a
 //! socket or writes to a session; that keeps the scheduler, the journal and
 //! the script semantics testable against a deterministic fake, and leaves F0b
@@ -148,8 +148,4 @@ pub trait FlowClient: Send + Sync {
     /// behind. Stopping is a *user-explicit* action in patelebot's model, and a
     /// workflow's own hires are exactly that: the workflow asked for them.
     async fn stop(&self, sid: &str) -> Result<(), ClientError>;
-
-    /// Account quota snapshot, passed through to `usage()` verbatim. The
-    /// runner does not interpret it — scripts decide what "nearly out" means.
-    async fn usage(&self) -> Result<serde_json::Value, ClientError>;
 }

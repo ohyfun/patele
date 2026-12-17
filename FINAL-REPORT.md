@@ -12,10 +12,10 @@ Task source: `TASKS.md` (Wave 0–5). Ledger: `LEDGER.md` (rows `F*`, `G*`, `T-*
 | Format | `cargo fmt --all -- --check` | exit 0 |
 | Check | `cargo check -q --workspace --all-targets` | exit 0 |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | 0 warnings |
-| Rust tests | `make test` + `make test-web` | **135 suites / 2650 passed / 0 failed** (`/tmp/qwenwork/gate2.log`) |
-| SPA lint / unit | `npm run lint` + `npm run test:unit` | eslint clean; **51 files / 609 tests passed / 0 failed** |
+| Rust tests | `make test` + `make test-web` | **135 suites / 2625 passed / 0 failed** (`/tmp/qwenwork/gate5.log`) |
+| SPA lint / unit | `npm run lint` + `npm run test:unit` | eslint clean; **48 files / 559 tests passed / 0 failed** |
 | SPA typecheck | `npx tsc -b` | exit 0, 0 diagnostics |
-| Vendor census | `python3 scripts/vendor-census.py` | production hits 136 = 131 `.claude` contract paths + 5 model ids; **UNCATEGORIZED = 0**; test fixtures 944 |
+| Vendor census | `python3 scripts/vendor-census.py` | production hits 136 = 131 `.claude` contract paths + 5 model ids; **UNCATEGORIZED = 0**; test fixtures 921 |
 | Doctor smoke | `patelebot doctor` (isolated `HOME`/`PATELEBOT_HOME`, stub `pi` on `PATH`) | **8 pass / 1 warn / 2 skip — READY**; `--version` = `0.14.0 (f8b7942)`, `--help` lists no DSH/relay/vendor flags |
 
 Not re-run on this host (no `pi` binary, no Telegram bot token): release-profile build,
@@ -42,9 +42,10 @@ re-run them on a host that has `pi` + a bot token before shipping.
 - **Wave 5 (T-J1..T-J6)**: two consecutive full workspace runs green; flaky `gateway::tests::a_turn_that_says_nothing_still_settles_its_request` root-caused (test accepted a second request before the first `answered` row was durable) and fixed.
 - **Wave 6 (T-W6-1..T-W6-6)**: deleted dead vendor-only modules (`vendor_quota`, `memory_bridge`, `plugin_resolution`, `vendor_compat`, `transcript_scanner`, `skill`, `auto_critic`); removed vendor fallback preferences, legacy state fields, Codex progress kinds, dead Claude transcript tailer/Bash wrapper; neutralized 517 vendor-named comment lines; cleared clippy and rustdoc warnings.
 - **Wave 7 (W7-*)**: Web console trimmed to Home / Hosts / Session / ChatConsole / Status / Settings / Access — team, marketplace, charter and workflow pages plus their backend routes removed.
-- **Wave 8 (W8-1..W8-4)**: see §3.
+- **Wave 8 (W8-1..W8-4)**: vendor install / quota / usage HTTP surfaces, the pi-only host card, the comment truth pass and the executable census (see §3).
+- **Wave 9 (W9-1..W9-3)**: the two always-empty harness channels (account usage, context breakdown) removed end to end, with examples and docs (see §3).
 
-## 3. Wave 8 — install/quota surface removal + audit
+## 3. Wave 8 / 9 — dead product surfaces removed + audit
 
 Dead vendor-product surfaces deleted (they had no pi equivalent):
 
@@ -67,16 +68,42 @@ Dead vendor-product surfaces deleted (they had no pi equivalent):
   `path` / `model` / `legacy`; an uncategorized production hit exits 1, so the whitelist is now
   executable rather than prose.
 
-### Residual census (post-Wave 8)
+### Wave 9 — the two "always empty" observation surfaces
 
-`python3 scripts/vendor-census.py` → production 136 hits, test 944 hits:
+Two harness channels had **no production implementation at all** (only test doubles implemented
+them), so every surface built on them could only ever render nothing:
+
+- **Account usage / quota** (`account_usage`): `harness::usage_catalog` (437 lines, the
+  `account-usage.json` cache), the `AccountUsage` / `ModelWindow` types, `im::usage_view` (211
+  lines), `Gateway::{AccountUsageAnswers, AccountUsageProbes, record_account_usage}` and the 2 s
+  capture on release, the `⚡ 用量` row of the IM `/status` card, the MCP `status{detail:"usage"}`
+  tier, the hook payload's `usage` fact, and the Flow `usage()` global.
+- **Context breakdown** (`context_breakdown`): the `ContextBreakdown` / `ContextCategory` /
+  `ContextItem` / `ContextMessages` / `ContextToolUsage` / `ContextRequestUsage` type cluster,
+  `session_status`'s `context.json` reader/writer, `GET /api/v1/sessions/{sid}/context`, and the
+  SPA `ContextPanel` (688 lines) + `contextApi` / `contextBreakdown` + its entry point in
+  `SessionView`.
+
+Kept, because they are live: the two-number `ContextUsage` inside `ThreadStatus` (the `ctx N%`
+segment of `/status` and the chat footer), the `you.context_pct` block of `status{detail:"full"}`,
+and the Files right-hand panel that used to share the dock with the context panel.
+
+Examples and docs moved with the contract: `examples/hooks/quota-route.sh` became
+`examples/hooks/daily-cost-guard.sh` (reads `counts.cost_24h_usd`; verified: 16.4 USD → exit 2,
+0.4 USD → exit 0), `examples/flows/quota-routed-review.flow.js` was deleted, and the
+`usage` tier disappeared from `docs/multi-agent.md` (+ zh-CN), the Flow cheat sheet and the parity
+matrix.
+
+### Residual census (post-Wave 9)
+
+`python3 scripts/vendor-census.py` → production 136 hits, test 921 hits:
 
 1. **`path` (131)** — `.claude/agents/<role>.md`, `.claude/skills`, `.claude/settings.local.json`,
    `CLAUDE.md`. These are the agent runtime's real contract; project files are user-owned and must
    keep being read, never rewritten.
 2. **`model` (5)** — `claude-*` model ids in docs/examples. Model ids stay advisory data; the fork
    never branches on them.
-3. **Test fixtures (944)** — `crates/*/tests/`, inline `#[cfg(test)]` modules, `web/**/*.test.ts(x)`
+3. **Test fixtures (921)** — `crates/*/tests/`, inline `#[cfg(test)]` modules, `web/**/*.test.ts(x)`
    and `web/tests/*.spec.ts` use retired vendor names as opaque sample strings or as
    reject-them assertions (e.g. `serde_json::from_str::<AgentVendor>("\"claude\"").is_err()`).
 4. **History** — `LEDGER.md`, `TASKS.md`, `target.md`, `FINAL-REPORT.md`, `docs/{pi-only-contract,

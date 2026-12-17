@@ -1599,64 +1599,43 @@ async fn execute_status(
         .await
     };
     // One decoration point for every authenticated caller shape, so a tier
-    // that carries account state cannot silently skip one of them.
-    append_usage_sections(&mut body, detail, gateway, caller_sid.as_deref()).await;
+    // that carries the caller's own state cannot silently skip one of them.
+    append_you_section(&mut body, detail, gateway, caller_sid.as_deref()).await;
     status_response(id, body)
 }
 
-/// The `you` + `usage` half of the body, for the tiers that ask for it.
+/// The `you` half of the body, for the tiers that ask for it: whether THIS
+/// session still has room to keep working.
 ///
-/// Two facts, deliberately together: `you.context_pct` says whether THIS
-/// session still has room to keep working, and `usage` says which harness
-/// accounts still have quota to hire from. A caller deciding "continue here /
-/// start fresh / hand it to a different harness" needs both in one call, which
-/// is the whole reason this tier exists.
-///
-/// No probing engine and no polling: the map is
-/// [`Gateway::account_usage_probes`](crate::gateway::Gateway::account_usage_probes),
-/// which asks live same-vendor adapters for state they already hold (never a
-/// turn) and otherwise reads the recorded observation. A vendor nobody has
-/// heard from is absent rather than zeroed.
-async fn append_usage_sections(
+/// Cheap by construction — the occupancy comes from the caller's own
+/// `progress.jsonl`, never a probe and never a turn.
+async fn append_you_section(
     body: &mut serde_json::Map<String, serde_json::Value>,
     detail: super::vendor_panel::StatusDetail,
     gateway: Option<&GatewayHandle>,
     caller_sid: Option<&str>,
 ) {
-    if !detail.wants_usage() {
+    if !detail.wants_you() {
         return;
     }
-    let Some(gateway) = gateway else {
+    let (Some(gateway), Some(sid)) = (gateway, caller_sid) else {
         return;
     };
-    // Only cheap in-memory reads under the guard; the live adapter asks run
-    // after it is dropped (#234).
-    let (probes, own_project_dir) = {
+    let own_project_dir = {
         let gw = gateway.lock().await;
-        let dir = caller_sid.and_then(|sid| gw.session_resolve_any(sid).map(|r| r.project_dir));
-        (gw.account_usage_probes(None), dir)
+        gw.session_resolve_any(sid).map(|r| r.project_dir)
     };
-    let usage = probes.resolve().await;
-    if let Some(sid) = caller_sid {
-        let mut you = serde_json::Map::new();
-        you.insert("sid".into(), serde_json::json!(sid));
-        // Omitted, never zeroed: a session with no turn yet has no measured
-        // occupancy, and "0%" would read as "all the room in the world".
-        if let Some(pct) = own_project_dir
-            .as_deref()
-            .and_then(|dir| crate::delegation::latest_context_pct(dir, sid))
-        {
-            you.insert("context_pct".into(), serde_json::json!(pct));
-        }
-        body.insert("you".into(), serde_json::Value::Object(you));
+    let mut you = serde_json::Map::new();
+    you.insert("sid".into(), serde_json::json!(sid));
+    // Omitted, never zeroed: a session with no turn yet has no measured
+    // occupancy, and "0%" would read as "all the room in the world".
+    if let Some(pct) = own_project_dir
+        .as_deref()
+        .and_then(|dir| crate::delegation::latest_context_pct(dir, sid))
+    {
+        you.insert("context_pct".into(), serde_json::json!(pct));
     }
-    if !usage.is_empty() {
-        let rendered: serde_json::Map<String, serde_json::Value> = usage
-            .iter()
-            .map(|(vendor, entry)| (vendor.clone(), crate::usage_view::vendor_usage_value(entry)))
-            .collect();
-        body.insert("usage".into(), serde_json::Value::Object(rendered));
-    }
+    body.insert("you".into(), serde_json::Value::Object(you));
 }
 
 /// `_enroll_reachable`, injected by `POST /mcp` for an enrolled binding that
@@ -2376,18 +2355,6 @@ async fn pre_agent_policy_gate(
     };
 
     // ---- Phase 2: the facts that cost something, for a real hook only ----
-    let probes = gateway.lock().await.account_usage_probes(None);
-    let usage = probes.resolve().await;
-    let usage = (!usage.is_empty()).then(|| {
-        serde_json::Value::Object(
-            usage
-                .iter()
-                .map(|(vendor, entry)| {
-                    (vendor.clone(), crate::usage_view::vendor_usage_value(entry))
-                })
-                .collect(),
-        )
-    });
     let payload = crate::policy::PolicyFacts {
         kind: if dispatching { "dispatch" } else { "hire" },
         caller: crate::policy::CallerFacts {
@@ -2424,7 +2391,6 @@ async fn pre_agent_policy_gate(
                 .to_string(),
             title: arg_str("title"),
         },
-        usage,
         counts: crate::policy::CountFacts {
             children: facts.children,
             delegated: facts.delegated,
@@ -13300,30 +13266,13 @@ mod session_tool_tests {
             );
         }
 
-        /// The payload is the whole point: a policy gets the quota facts, the
-        /// caller's own state and the shape of the request handed to it, so it
+        /// The payload is the whole point: a policy gets the caller's own state
+        /// and the shape of the request handed to it, so it
         /// never needs a token or a round trip back into the daemon.
         #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
         async fn the_hook_is_handed_the_facts_a_policy_decides_on() {
             let tmp = tempfile::TempDir::new().unwrap();
             let fx = fixture(tmp.path()).await;
-            // The account-usage snapshot reads the daemon's own catalog; point
-            // it at the tempdir home and seed one observation.
-            fx.gateway
-                .lock()
-                .await
-                .enable_persistence(&fx.paths.root)
-                .unwrap();
-            patelebot_harness::usage_catalog::record_vendor_usage_in(
-                &fx.paths.root,
-                "pi",
-                "status card",
-                &patelebot_harness::AccountUsage {
-                    five_hour_pct: Some(8),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
             // One existing delegation, so the counts are not all zero.
             hire(&fx, json!({ "task": "warm up" })).await.unwrap();
 
@@ -13369,11 +13318,6 @@ mod session_tool_tests {
                     .count(),
                 crate::policy::TASK_HEAD_MAX_CHARS,
                 "the head is capped, the full prompt never leaves the daemon: {payload}"
-            );
-            assert_eq!(
-                payload["usage"]["pi"]["windows"][0],
-                json!({"w": "5h", "pct": 8}),
-                "the quota facts are handed in: {payload}"
             );
             assert_eq!(payload["counts"]["children"], 1, "{payload}");
             assert_eq!(payload["counts"]["delegated"], 1, "{payload}");
@@ -13858,50 +13802,17 @@ mod tool_face_tests {
         assert!(bad.contains("invalid `detail`"), "{bad}");
     }
 
-    /// U1 — `status{detail:"usage"}`: the caller's own context headroom plus
-    /// every harness account patelebot has an unexpired observation for. The two
-    /// scheduling numbers, one call.
+    /// U1 — `status{detail:"full"}` carries the caller's own headroom: the one
+    /// scheduling number a session needs to decide whether to keep working.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn status_usage_reports_your_context_and_every_observed_account() {
+    async fn status_full_reports_your_own_context_headroom() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let home = tmp.path().join("home");
         let paths = PatelebotPaths {
-            root: home.clone(),
+            root: tmp.path().join("home"),
             projects_root: tmp.path().join("projects"),
         };
         let (gateway, root, secrets) = face_gateway(tmp.path()).await;
-        // The catalog lives under the gateway's injected state root.
-        gateway
-            .lock()
-            .await
-            .enable_persistence(home.clone())
-            .unwrap();
         let secret = secret_for(&secrets, &root).await;
-
-        let now = chrono::Utc::now();
-        let iso = |hours: i64| (now + chrono::Duration::hours(hours)).to_rfc3339();
-        // pi: every window, including a per-model one. This fork drives pi
-        // alone, so the catalog carries exactly this one vendor.
-        patelebot_harness::usage_catalog::record_vendor_usage_in(
-            &home,
-            "pi",
-            "status card",
-            &patelebot_harness::AccountUsage {
-                subscription: Some("max".into()),
-                five_hour_pct: Some(8),
-                five_hour_resets_at: Some(iso(2)),
-                weekly_pct: Some(23),
-                weekly_resets_at: Some(iso(48)),
-                weekly_severity: Some("warning".into()),
-                credits_pct: Some(3),
-                model_windows: vec![patelebot_harness::ModelWindow {
-                    model: "Fable".into(),
-                    pct: Some(16),
-                    resets_at: Some(iso(48)),
-                }],
-            },
-        )
-        .unwrap();
 
         // The caller's own session has reported its context once.
         let resolved = gateway.lock().await.session_resolve_any(&root).unwrap();
@@ -13957,52 +13868,16 @@ mod tool_face_tests {
 
         let body = call(
             McpCaller::Ambient,
-            json!({ "_caller_sid": root, "_caller_secret": secret, "detail": "usage" }),
-        )
-        .await;
-
-        // The brief body is still underneath — `usage` ADDS, never replaces.
-        assert_eq!(body["project"], "alpha");
-        assert!(body["hire"].is_array());
-
-        // `you`: the caller's own sid + its latest context percentage.
-        assert_eq!(body["you"]["sid"], json!(root));
-        assert_eq!(body["you"]["context_pct"], json!(63));
-
-        // One entry per observed harness, keyed by harness. This fork drives
-        // pi alone, so the map carries exactly the one vendor it knows.
-        let usage = body["usage"].as_object().expect("a usage map");
-        assert_eq!(
-            usage.keys().map(String::as_str).collect::<Vec<_>>(),
-            vec!["pi"],
-            "only observed harnesses: {body}"
-        );
-        assert_eq!(usage["pi"]["subscription"], json!("max"));
-        assert_eq!(usage["pi"]["source"], json!("status card"));
-        assert!(usage["pi"]["observed"].is_string());
-        let pi_windows: Vec<&serde_json::Value> =
-            usage["pi"]["windows"].as_array().unwrap().iter().collect();
-        assert_eq!(pi_windows[0]["w"], json!("5h"));
-        assert_eq!(pi_windows[0]["pct"], json!(8));
-        assert_eq!(pi_windows[1]["w"], json!("7d"));
-        assert_eq!(pi_windows[1]["severity"], json!("warning"));
-        assert_eq!(pi_windows[2]["w"], json!("7d"));
-        assert_eq!(pi_windows[2]["model"], json!("Fable"));
-        assert_eq!(pi_windows[2]["pct"], json!(16));
-        assert_eq!(pi_windows[3], &json!({"w": "credits", "pct": 3}));
-
-        // A vendor token with no observation is ABSENT — the map is keyed by
-        // what was actually seen, never an invented or stale key.
-        assert!(usage.get("claude").is_none(), "{body}");
-
-        // `full` carries the same two sections.
-        let full = call(
-            McpCaller::Ambient,
             json!({ "_caller_sid": root, "_caller_secret": secret, "detail": "full" }),
         )
         .await;
-        assert_eq!(full["you"]["context_pct"], json!(63));
-        assert_eq!(full["usage"]["pi"]["subscription"], json!("max"));
+
+        // The brief body is still underneath — `full` ADDS, never replaces.
+        assert_eq!(body["project"], "alpha");
+        assert!(body["hire"].is_array());
+        // `you`: the caller's own sid + its latest context percentage.
+        assert_eq!(body["you"]["sid"], json!(root));
+        assert_eq!(body["you"]["context_pct"], json!(63));
 
         // The quieter tiers pay nothing for it.
         let brief = call(
@@ -14010,20 +13885,21 @@ mod tool_face_tests {
             json!({ "_caller_sid": root, "_caller_secret": secret }),
         )
         .await;
-        assert!(brief.get("usage").is_none(), "{brief}");
         assert!(brief.get("you").is_none(), "{brief}");
 
-        // An Admin token is not a session: the account map still answers, but
-        // there is no `you` to report.
-        let admin = call(McpCaller::Admin, json!({ "detail": "usage" })).await;
+        // An Admin token is not a session: there is no `you` to report.
+        let admin = call(McpCaller::Admin, json!({ "detail": "full" })).await;
         assert!(admin.get("you").is_none(), "{admin}");
-        assert_eq!(admin["usage"]["pi"]["subscription"], json!("max"));
     }
 
     /// U1 — a session that has never reported its context says only WHO it is:
     /// a fabricated `0` would read as "all the room in the world".
+    ///
+    /// (The admin token's `detail:"usage"` tier is gone with the account-quota
+    /// probe: pi reports no quota windows, so `full` is the only tier that
+    /// carries caller state.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn status_usage_omits_an_unobserved_context_rather_than_zeroing_it() {
+    async fn status_full_omits_an_unobserved_context_rather_than_zeroing_it() {
         let tmp = tempfile::TempDir::new().unwrap();
         let paths = PatelebotPaths {
             root: tmp.path().join("home"),
@@ -14034,15 +13910,15 @@ mod tool_face_tests {
         let req = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": { "name": "status", "arguments": {
-                "_caller_sid": root, "_caller_secret": secret, "detail": "usage"
+                "_caller_sid": root, "_caller_secret": secret, "detail": "full"
             }}
         });
         let resp = execute_status(&req, Some(&gateway), McpCaller::Ambient, &paths).await;
         let body: serde_json::Value =
             serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(body["you"], json!({ "sid": root }));
-        // No observation anywhere ⇒ no `usage` key at all, not an empty object
-        // dressed up as an answer.
+        // No observation anywhere ⇒ no `context_pct` key at all, not an empty
+        // object dressed up as an answer.
         assert!(body.get("usage").is_none(), "{body}");
     }
 

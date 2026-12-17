@@ -19,7 +19,6 @@
 //! - `GET    /api/v1/sessions/{sid}/events`           → SSE (filtered by `sid`)
 //! - `POST   /api/v1/sessions/{sid}/stop`             → stop → 200 `{stopped:true}`
 //! - `POST   /api/v1/sessions/{sid}/interrupt`        → interrupt running turn → 200 `{interrupted:true}`
-//! - `GET    /api/v1/sessions/{sid}/context`          → `{sid, live, breakdown}` context composition
 //!
 //! **No-gateway contract (locked W5b)**: the standalone "internal web"
 //! path runs without a daemon gateway ([`AppState::gateway`] = `None`).
@@ -798,123 +797,6 @@ pub(crate) async fn handle_session_status(
         "status_line": status.status_suffix(),
     }))
     .into_response()
-}
-
-/// `GET /api/v1/sessions/{sid}/context`
-///
-/// What the session's context window is made of (issue #21) — the harness's
-/// own per-category accounting (system prompt, tools, memory files, skills,
-/// MCP, the conversation split by tool and attachment), for the SPA's context
-/// sidebar. A resident session is asked right now (`live: true`; Pi answers
-/// without running a turn); otherwise — or if the live ask fails — the last
-/// turn-end snapshot is served (`live: false`, its `captured_at` says how
-/// old). `breakdown: null` = this harness has no breakdown channel and no
-/// snapshot exists. Same lock-drop discipline as the status endpoint: resolve
-/// under the gateway lock, await the harness after dropping it.
-#[utoipa::path(
-    get,
-    path = "/api/v1/sessions/{sid}/context",
-    tag = "sessions",
-    params(("sid" = String, Path, description = "Gateway session id (`s{n}`)")),
-    responses(
-        (status = 200, description = "`{sid, live, session, breakdown}`; session contains current per-sid activity, residency, harness/model/host, parent/depth, cumulative cost/tokens and last activity, including released/stopped sessions. Breakdown is session-reported `{vendor, model, captured_at, used_tokens, window_tokens, auto_compact_threshold, categories, messages, last_request}` or null.", body = serde_json::Value),
-        (status = 404, description = "Unknown session"),
-        (status = 503, description = "No live gateway (standalone web)"),
-    ),
-)]
-pub(crate) async fn handle_session_context(
-    State(app): State<AppState>,
-    Extension(identity): Extension<crate::auth::Identity>,
-    Path(sid): Path<String>,
-) -> Response {
-    if let Some(deny) = gate_sid(&app, &identity, &sid).await {
-        return deny;
-    }
-    let Some(gw) = app.gateway.as_ref() else {
-        return no_gateway();
-    };
-    let (resident, resolved) = {
-        let guard = gw.lock().await;
-        (
-            guard.session_status_handle(&sid),
-            guard.session_resolve_any(&sid),
-        )
-    };
-    let Some(resolved) = resolved else {
-        return unknown_session(&sid);
-    };
-    let fresh = match resident.as_ref() {
-        Some((adapter, thread)) => adapter.context_breakdown(thread).await,
-        None => None,
-    };
-    let reported_model = match resident.as_ref() {
-        Some((adapter, thread)) => adapter
-            .thread_status(thread)
-            .await
-            .ok()
-            .and_then(|s| s.model),
-        None => None,
-    };
-    let live = fresh.is_some();
-    let (breakdown, persisted_model) = match fresh {
-        Some(b) => (Some(b), None),
-        None => {
-            let (dir, snapshot_sid) = (resolved.project_dir, sid.clone());
-            tokio::task::spawn_blocking(move || {
-                (
-                    patelebot_harness::execution::session_status::read_context_file(
-                        &dir,
-                        &snapshot_sid,
-                    ),
-                    patelebot_harness::execution::session_status::read_status_file(
-                        &dir,
-                        &snapshot_sid,
-                    )
-                    .and_then(|s| s.model),
-                )
-            })
-            .await
-            .unwrap_or_default()
-        }
-    };
-    // Read one sid after the usage query: ordinary turns update these durable
-    // counters even when the shell's rail has not reconciled yet. Reuse the
-    // shared activity/residency resolvers; never synthesize a historical
-    // session as local/root, and never read the whole team graph.
-    let (meta, residency, live_turn, pending) = {
-        let guard = gw.lock().await;
-        (
-            guard.session_meta_snapshot(&sid),
-            guard.session_residency(&sid),
-            guard.live_turn_for(&sid),
-            guard.pending_handle(),
-        )
-    };
-    let waiting_approval = pending.lock().await.pending_for_sid(&sid).is_some();
-    let session = meta.map(|m| {
-        let status = if residency == Some("detached") {
-            "detached".to_string()
-        } else {
-            ProjectActivity::new(&app.progress_projection, &m.slug)
-                .resolve(&sid, live_turn)
-                .status
-                .activity
-                .to_string()
-        };
-        json!({
-            "sid":m.sid,"project":m.slug,"role":m.role,"vendor":m.vendor,
-            "permission_mode":m.permission_mode,"protocol":m.protocol,
-            "host":if m.host.is_empty() {"local"} else {&m.host},
-            "current":false,"status":status,"residency":residency,
-            "model":reported_model.or(persisted_model).or(m.observed_model).or(m.model),"parent_sid":m.parent_sid,
-            "delegation_depth":m.delegation_depth,"cost_usd":m.cost_usd,
-            "tokens_total":m.tokens_total,"last_active":m.last_active,
-            "created_at":m.created_at,"title":m.title,"turn_count":m.turn_count,
-            "waiting_approval":waiting_approval,
-        })
-    });
-    Json(json!({ "sid": sid, "live": live, "breakdown": breakdown, "session":session }))
-        .into_response()
 }
 
 /// POST body for a turn submission — `text` (required unless `attachments`

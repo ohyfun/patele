@@ -867,13 +867,6 @@ impl FlowClient for McpFlowClient {
             Err(err) => Err(err),
         }
     }
-
-    async fn usage(&self) -> Result<Value, ClientError> {
-        let body = self
-            .call_tool("status", json!({ "detail": "usage" }), Retry::Idempotent)
-            .await?;
-        Ok(body.get("usage").cloned().unwrap_or(Value::Null))
-    }
 }
 
 /// Refusal texts that mean the session is already not running.

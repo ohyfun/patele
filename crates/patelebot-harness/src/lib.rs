@@ -44,7 +44,6 @@ pub mod pattern_matcher;
 pub mod rmux_backend;
 pub mod tmux_backend;
 pub mod tmux_ops;
-pub mod usage_catalog;
 
 pub use pattern_matcher::{PatternEntry, PatternMatcher};
 
@@ -52,13 +51,11 @@ pub use pattern_matcher::{PatternEntry, PatternMatcher};
 pub const CHAT_SESSION_PREFIX: &str = "patelebot-chat-";
 pub use adapter::{
     bounded_tail, format_tokens, parse_pid_from_state, patelebot_root_from_env, pluck, pluck_f64,
-    pluck_pct, pluck_str, sigkill_pid, sigterm_pid, tool_result_text, AccountUsage, AgentSpecBrief,
-    AgentVendor, ApprovalIR, ApprovalKind, ApprovalRisk, ApprovalScope, CanonicalEvent,
-    ChoiceOption, ChoicePrompt, ChoiceSelection, ContextAttachmentUsage, ContextBreakdown,
-    ContextCategory, ContextCategoryKind, ContextItem, ContextMessages, ContextRequestUsage,
-    ContextSource, ContextToolUsage, ContextUsage, DetachOutcome, DetachedActivity, Directive,
-    DirectiveOutcome, EventAttachment, ExecutionMode, GoalStatus, HarnessAdapter, HarnessError,
-    HarnessSnapshot, HostExecutionScope, ModelWindow, NarrationAccumulator, PartialNarration,
+    pluck_pct, pluck_str, sigkill_pid, sigterm_pid, tool_result_text, AgentSpecBrief, AgentVendor,
+    ApprovalIR, ApprovalKind, ApprovalRisk, ApprovalScope, CanonicalEvent, ChoiceOption,
+    ChoicePrompt, ChoiceSelection, ContextSource, ContextUsage, DetachOutcome, DetachedActivity,
+    Directive, DirectiveOutcome, EventAttachment, ExecutionMode, GoalStatus, HarnessAdapter,
+    HarnessError, HarnessSnapshot, HostExecutionScope, NarrationAccumulator, PartialNarration,
     PermissionMode, RecoveredTurn, RunningTask, SessionHandle, SessionProtocol, SessionTitleTarget,
     SpawnCtx, SpawnOpts, SubagentState, ThreadErrorEvent, ThreadEvent, ThreadHandle, ThreadItem,
     ThreadItemDetails, ThreadStatus, TitleSync, ToolSurfaceRebuild, TurnContinuation,

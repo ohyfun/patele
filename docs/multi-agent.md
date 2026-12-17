@@ -33,7 +33,7 @@ In Web and IM sessions, completion results are pushed back to the lead automatic
 | `agent` | Hire a new Pi session (omit `sid`) or follow up on an existing one (`sid`) | `task`, `sid`, `model`, `effort`, `wait`, `project` |
 | `agent_read` | List reachable sessions (no `sid`) or read a session's replies (`sid`) | `sid`, `n`, `since`, `wait` |
 | `agent_stop` | Stop a delegated child process while keeping its transcript | `sid` |
-| `status` | Check available sessions and 24-hour spend | `detail` (`brief` \| `models` \| `vendors` \| `usage` \| `full`) |
+| `status` | Check available sessions and 24-hour spend | `detail` (`brief` \| `models` \| `vendors` \| `full`) |
 | `pi_agent_status` | Inspect the Pi bridge/session status | — |
 | `chat_send_file` | Send a local file or image back to your bound chat | `path`, `caption` |
 

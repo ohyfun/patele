@@ -33,7 +33,7 @@ Status reflects the current working copy; evidence commands/chains are recorded 
 | DSH routes/state/companion router | REMOVE | No `dsh_web`/`dsh_runtime`/relay flags | grep `dsh_web\|dsh_runtime` = 0 |
 | Sessions API vendor parsing | ADAPT | Default vendor Pi; claude-account route gone | `cargo test -q -p patelebot-web --test sessions_api_test` |
 | OpenAPI spec | ADAPT | Matching router (87 ops) | `cargo test -q -p patelebot-web --test openapi_test` |
-| Status / usage / cost | ADAPT | Pi-only aggregation; `session-reported pricing` wording | `status_test`, `usage_test` |
+| Status / cost | ADAPT | Pi-only aggregation; `session-reported pricing` wording. The account-quota tier and the context-breakdown channel are REMOVED — pi reports neither, so the surfaces could only ever be empty | `status_test` |
 
 ## Web Console — frontend
 

@@ -555,7 +555,10 @@ async fn a_malformed_initialize_is_a_readable_failure() {
     .await;
 
     let err = client(&stub)
-        .usage()
+        .hire(HireSpec {
+            task: "do it".into(),
+            ..Default::default()
+        })
         .await
         .expect_err("no binding, no call");
     assert!(err.to_string().contains("initialize"), "{err}");
@@ -615,27 +618,4 @@ async fn concurrent_first_hires_open_exactly_one_binding() {
         "six racing hires share one binding: {:?}",
         stub.tool_calls(),
     );
-}
-
-/// `usage()` hands the account snapshot through untouched — the runner takes no
-/// decision on it, so it must not reshape it either.
-#[tokio::test]
-async fn usage_is_the_status_bodys_usage_member_verbatim() {
-    let stub = spawn_stub(|_name, _args| {
-        json!({
-            "project": "alpha",
-            "usage": { "accounts": [{ "vendor": "claude", "pct": 42 }] },
-        })
-    })
-    .await;
-    let client = client(&stub);
-
-    let usage = client.usage().await.expect("usage");
-    assert_eq!(
-        usage,
-        json!({ "accounts": [{ "vendor": "claude", "pct": 42 }] })
-    );
-    let calls = stub.tool_calls();
-    assert_eq!(calls[0].0, "status");
-    assert_eq!(calls[0].1["detail"], "usage");
 }

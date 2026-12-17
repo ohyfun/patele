@@ -976,19 +976,6 @@ async fn absent_args_are_undefined_not_null() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn usage_is_passed_through_verbatim() {
-    let h = Harness::new();
-    h.client
-        .set_usage(json!({"accounts": [{"harness": "pi", "used_pct": 61}]}));
-    let report = h.run("return await usage()").await;
-    assert_eq!(
-        report.returned,
-        json!({"accounts": [{"harness": "pi", "used_pct": 61}]})
-    );
-    assert!(h.client.calls().contains(&FakeCall::Usage));
-}
-
-#[tokio::test(start_paused = true)]
 async fn phase_and_log_emit_progress_and_group_later_agents() {
     let h = Harness::new();
     let report = h

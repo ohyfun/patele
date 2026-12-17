@@ -7,7 +7,6 @@
 
 use crate::client::{AgentOutcome, ClientError, FlowClient, HireSpec, Hired};
 use patelebot_harness::AgentVendor;
-use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -84,7 +83,6 @@ pub enum FakeCall {
     Stop {
         sid: String,
     },
-    Usage,
 }
 
 #[derive(Default)]
@@ -107,7 +105,6 @@ struct FakeState {
 /// A scripted, introspectable stand-in for the daemon.
 pub struct FakeClient {
     state: Mutex<FakeState>,
-    usage: Mutex<Value>,
 }
 
 impl Default for FakeClient {
@@ -120,7 +117,6 @@ impl FakeClient {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(FakeState::default()),
-            usage: Mutex::new(json!({ "accounts": [] })),
         }
     }
 
@@ -149,11 +145,6 @@ impl FakeClient {
     /// Queue one answer for the next follow-up turn.
     pub fn push_follow_up(&self, reply: FakeReply) -> &Self {
         self.lock().follow_ups.push_back(reply);
-        self
-    }
-
-    pub fn set_usage(&self, value: Value) -> &Self {
-        *self.usage.lock().expect("usage mutex poisoned") = value;
         self
     }
 
@@ -274,10 +265,5 @@ impl FlowClient for FakeClient {
         st.stopped.push(sid.to_string());
         st.live.remove(sid);
         Ok(())
-    }
-
-    async fn usage(&self) -> Result<Value, ClientError> {
-        self.lock().calls.push(FakeCall::Usage);
-        Ok(self.usage.lock().expect("usage mutex poisoned").clone())
     }
 }

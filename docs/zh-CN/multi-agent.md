@@ -33,7 +33,7 @@
 | `agent` | 雇佣新 Pi 会话（不传 `sid`）或给已有会话继续派活（传 `sid`） | `task`、`sid`、`model`、`effort`、`wait`、`project` |
 | `agent_read` | 列出可达会话（不传 `sid`）或读取指定会话回复（传 `sid`） | `sid`、`n`、`since`、`wait` |
 | `agent_stop` | 停止派出的子会话进程，保留对话记录 | `sid` |
-| `status` | 查看可用会话与近 24 小时花费 | `detail`（`brief` \| `models` \| `vendors` \| `usage` \| `full`） |
+| `status` | 查看可用会话与近 24 小时花费 | `detail`（`brief` \| `models` \| `vendors` \| `full`） |
 | `pi_agent_status` | 查看 Pi 桥接/会话状态 | — |
 | `chat_send_file` | 将本机文件或图片回传到当前聊天窗口 | `path`、`caption` |
 

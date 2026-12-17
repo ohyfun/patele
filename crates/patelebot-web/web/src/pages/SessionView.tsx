@@ -31,13 +31,10 @@ import {
   Check,
   Copy,
   FolderTree,
-  PanelRightClose,
-  PanelRightOpen,
   Pencil,
   X,
 } from "lucide-react";
 import { ChatComposer } from "../components/ChatComposer";
-import { ContextPanel } from "../components/ContextPanel";
 import { createFilePreviewResolver, type FileTarget } from "../lib/filesApi";
 import "../components/fileWorkspace.css";
 import { InlineRename } from "../components/InlineRename";
@@ -87,15 +84,25 @@ import {
   stepIcon,
   type TranscriptRow,
 } from "./chatTranscript";
-import { contextPct, formatElapsed, formatTurnStatus } from "../lib/statusLine";
-import {
-  isNarrowViewport,
-  readContextPanelOpen,
-  writeContextPanelOpen,
-} from "../lib/contextBreakdown";
+import { formatElapsed, formatTurnStatus } from "../lib/statusLine";
 
 const FileWorkspace = lazy(() => import("../components/FileWorkspace"));
-type RightPanel = "files" | "context";
+/// The phone/tablet breakpoint the right panel turns into an overlay drawer at
+/// (kept in sync with the `@container` query in index.css). A narrow viewport
+/// never auto-restores the docked panel.
+const NARROW_VIEWPORT_QUERY = "(max-width: 820px)";
+function isNarrowViewport(
+  win: { matchMedia?: (q: string) => { matches: boolean } } | undefined,
+): boolean {
+  if (!win || typeof win.matchMedia !== "function") return false;
+  try {
+    return win.matchMedia(NARROW_VIEWPORT_QUERY).matches;
+  } catch {
+    return false;
+  }
+}
+
+type RightPanel = "files";
 const FILES_PANEL_OPEN_KEY = "patelebot.files.open";
 
 function formatAttachmentSize(size: number): string {
@@ -326,10 +333,8 @@ export default function SessionView({
   }, []);
   const [statusModel, setStatusModel] = useState<string | null>(null);
   const [statusEffort, setStatusEffort] = useState<string | null>(null);
-  const [ctxPct, setCtxPct] = useState<number | null>(null);
-  const [contextRefreshEpoch, setContextRefreshEpoch] = useState(0);
 
-  // ---- context panel (the right sidebar) ------------------------------------
+  // ---- right sidebar (files) ------------------------------------------------
   // Docked/closed is a per-browser LAYOUT preference: it survives this
   // component's per-sid remount by living in localStorage. A phone viewport
   // never auto-restores it (the panel is a chat-covering overlay there — the
@@ -347,15 +352,10 @@ export default function SessionView({
           } catch {
             /* layout storage is optional */
           }
-          return readContextPanelOpen(
-            typeof localStorage === "undefined" ? null : localStorage,
-          )
-            ? "context"
-            : null;
+          return null;
         })()
       : null,
   );
-  const ctxOpen = activePanel === "context";
   const [filesVisited, setFilesVisited] = useState(activePanel === "files");
   const [workspaceLayout] = useState<Layout | undefined>(() => {
     try {
@@ -379,17 +379,12 @@ export default function SessionView({
   });
   const [fileTarget, setFileTarget] = useState<FileTarget | null>(null);
   const [ctxOpenedByUser, setCtxOpenedByUser] = useState(false);
-  const ctxToggleRef = useRef<HTMLButtonElement>(null);
   const filesToggleRef = useRef<HTMLButtonElement>(null);
   const setRightPanel = useCallback(
     (next: RightPanel | null, byUser: boolean) => {
       if (next === "files") setFilesVisited(true);
       setActivePanel(next);
       setCtxOpenedByUser(byUser);
-      writeContextPanelOpen(
-        typeof localStorage === "undefined" ? null : localStorage,
-        next === "context",
-      );
       try {
         localStorage.setItem(
           FILES_PANEL_OPEN_KEY,
@@ -400,12 +395,6 @@ export default function SessionView({
       }
     },
     [],
-  );
-  const setContextOpen = useCallback(
-    (next: boolean, byUser: boolean) => {
-      setRightPanel(next ? "context" : null, byUser);
-    },
-    [setRightPanel],
   );
   const openFile = useCallback(
     (target: FileTarget) => {
@@ -418,16 +407,6 @@ export default function SessionView({
     setRightPanel(null, false);
     filesToggleRef.current?.focus();
   }, [setRightPanel]);
-  const toggleContext = useCallback(
-    () => setContextOpen(!ctxOpen, true),
-    [ctxOpen, setContextOpen],
-  );
-  // Closing from inside the panel (Esc / ×) hands focus back to the toggle.
-  const closeContext = useCallback(() => {
-    setContextOpen(false, false);
-    ctxToggleRef.current?.focus();
-  }, [setContextOpen]);
-
   const { events, lastError, gatewayUnavailable, connectionEpoch, turnState } =
     useSessionEvents(sid);
 
@@ -437,10 +416,6 @@ export default function SessionView({
   const latestTurnEndId = [...events]
     .reverse()
     .find((event) => isTurnBoundary(event))?.id;
-  const latestContextChangeId = [...events].reverse().find((event) =>
-    isTurnBoundary(event) || event.kind === "session_lifecycle" || !!event.options?.length,
-  )?.id;
-
   // The SSE buffer survives reconnects. Keep both the fold cursor and a live
   // view of its current length so an authoritative history reseed can install
   // a precise barrier: everything already buffered is represented by history;
@@ -492,7 +467,6 @@ export default function SessionView({
             .find((ev) => ev.status)?.status;
           if (latest) {
             setStatusModel(latest.model ?? null);
-            setCtxPct(contextPct(latest.context));
           }
           setHistoryPage({
             hasMore: h.has_more === true,
@@ -609,13 +583,11 @@ export default function SessionView({
         if (cancelled) return;
         setStatusModel(s.model);
         setStatusEffort(s.effort ?? null);
-        setCtxPct(s.context ? s.context.pct : null);
       })
       .catch(() => {
         if (!cancelled) {
           setStatusModel(null);
           setStatusEffort(null);
-          setCtxPct(null);
         }
       });
     return () => {
@@ -631,12 +603,6 @@ export default function SessionView({
     .find((event) => event.kind === "answer" && event.status)?.status;
   const displayStatusModel =
     latestEventStatus?.model ?? latestTurnStatus?.model ?? statusModel ?? session?.model;
-  const displayCtxPct = latestEventStatus
-    ? contextPct(latestEventStatus.context)
-    : latestTurnStatus
-      ? contextPct(latestTurnStatus.context)
-      : ctxPct;
-
   const pushRow = useCallback((row: Omit<TranscriptRow, "id">) => {
     setRows((current) =>
       appendRow(current, { ...row, id: nextRowId(row.kind) }),
@@ -753,9 +719,7 @@ export default function SessionView({
         current.map((r) => (r.id === row.id ? { ...r, resolved: true } : r)),
       );
       pushRow({ kind: "user", content: `→ ${option.label}` });
-      apiResolveApproval(sid, row.token, option.id).then(() => {
-        setContextRefreshEpoch((epoch) => epoch + 1);
-      }).catch((e) => {
+      apiResolveApproval(sid, row.token, option.id).catch((e) => {
         setRows((current) =>
           current.map((r) => (r.id === row.id ? { ...r, resolved: false } : r)),
         );
@@ -925,24 +889,10 @@ export default function SessionView({
             <FolderTree />
             <span>{t("filesTitle")}</span>
           </button>
-          <button
-            ref={ctxToggleRef}
-            type="button"
-            className={`icon-btn sm ctx-toggle${ctxOpen ? " on" : ""}`}
-            data-testid="ctx-toggle"
-            title={ctxOpen ? t("ctxClosePanel") : t("ctxOpen")}
-            aria-label={ctxOpen ? t("ctxClosePanel") : t("ctxOpen")}
-            aria-pressed={ctxOpen}
-            onClick={toggleContext}
-          >
-            {ctxOpen ? <PanelRightClose /> : <PanelRightOpen />}
-            <span>{t("ctxPanelTitle")}</span>
-            {displayCtxPct != null ? <span className="panel-context-pct">{Math.round(displayCtxPct)}%</span> : null}
-          </button>
         </div>
       </div>
 
-      {/* [chat column | context panel] — the panel is a docked right
+      {/* [chat column | right sidebar] — the panel is a docked right
           sidebar beside the chat (an overlay drawer ≤820px, see index.css),
           mounted only while open so mount = fetch. */}
       <Group
@@ -1335,16 +1285,6 @@ export default function SessionView({
               minSize="320px"
               defaultSize={activePanel === "files" ? "55%" : "360px"}
             >
-              {ctxOpen ? (
-                <ContextPanel
-                  sid={sid}
-                  model={displayStatusModel}
-                  lang={lang}
-                  onClose={closeContext}
-                  refreshKey={`${latestContextChangeId ?? ""}:${busy}:${session?.waiting_approval ?? false}:${contextRefreshEpoch}`}
-                  focusOnMount={ctxOpenedByUser}
-                />
-              ) : null}
               {filesVisited && session?.project ? (
                 <div className="files-mount" hidden={activePanel !== "files"}>
                   <Suspense

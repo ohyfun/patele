@@ -17,15 +17,14 @@ use patelebot_core::config::PatelebotConfig;
 use patelebot_core::projects::{create_project, validate_slug_format, NewProject};
 use patelebot_core::{HotConfig, PatelebotPaths, RoleDetail};
 use patelebot_harness::execution::session_body::{self, BodyProbe, SessionBody};
-use patelebot_harness::usage_catalog::VendorAccountUsage;
 use patelebot_harness::{
     apply_title, atomic_write_durable, chat_session_name, format_tokens, list_session_metas,
-    parse_chat_session_name, truncate_title, AccountUsage, AgentSpecBrief, AgentVendor,
-    ChoicePrompt, ChoiceSelection, DetachOutcome, Directive, DirectiveOutcome, EventAttachment,
-    HarnessAdapter, HarnessError, PermissionMode, ProcessBackend, RunningTask, SessionMeta,
-    SessionOrigin, SessionProtocol, SessionTitleTarget, SpawnCtx, ThreadEvent, ThreadHandle,
-    ThreadItemDetails, ThreadStatus, TitleSource, TitleSync, TurnDisposition, TurnInput,
-    TurnRouting, UnobservedTurnCtx,
+    parse_chat_session_name, truncate_title, AgentSpecBrief, AgentVendor, ChoicePrompt,
+    ChoiceSelection, DetachOutcome, Directive, DirectiveOutcome, EventAttachment, HarnessAdapter,
+    HarnessError, PermissionMode, ProcessBackend, RunningTask, SessionMeta, SessionOrigin,
+    SessionProtocol, SessionTitleTarget, SpawnCtx, ThreadEvent, ThreadHandle, ThreadItemDetails,
+    ThreadStatus, TitleSource, TitleSync, TurnDisposition, TurnInput, TurnRouting,
+    UnobservedTurnCtx,
 };
 #[cfg(test)]
 use patelebot_harness::{read_session_meta, write_session_meta};
@@ -62,165 +61,6 @@ pub async fn resolved_thread_status(
 pub struct RoleNotFound {
     /// The role stem that was requested but has no persona file.
     pub role: String,
-}
-
-/// One deadline for every live account-usage ask in a single read. A live
-/// answer is normally an in-memory read on the vendor side (from rate-limit
-/// state its turns already received); past this, the vendor's last recorded
-/// observation answers instead.
-const ACCOUNT_USAGE_DEADLINE: Duration = Duration::from_secs(1);
-
-/// How long a `/status` usage prefetch stays valid for the render that follows.
-const STATUS_USAGE_PREFETCH_TTL: Duration = Duration::from_secs(10);
-
-/// How long one live process's account-usage answer stands in for asking that
-/// process again.
-///
-/// An ask can cost the vendor a read of its own usage API, and some vendors'
-/// usage endpoints are rate-limited per token and shared with every process
-/// of that account. The quota windows move on an hours-long and weekly clock,
-/// so a five-minute-old answer is as good as a new one for a status card, and
-/// reusing it bounds any vendor's cost to one ask per process per five minutes
-/// however often `/status` is asked.
-const ACCOUNT_USAGE_REUSE: Duration = Duration::from_secs(300);
-
-/// Recent account-usage answers, one per live process.
-///
-/// Keyed by the process, not by vendor: the live sessions of one vendor can
-/// be on different accounts, and a `/status` card reports its focus's
-/// account, so only the same process's own answer may stand in for asking it.
-/// A resumed or rebuilt session is a new process (a new `started_at`) and is
-/// asked afresh.
-#[derive(Default)]
-pub struct AccountUsageAnswers {
-    by_process: std::sync::Mutex<HashMap<UsageProcessKey, (Instant, VendorAccountUsage)>>,
-}
-
-/// One live process: its vendor, the thread identity and when it started.
-type UsageProcessKey = (AgentVendor, String, chrono::DateTime<chrono::Utc>);
-
-fn usage_process_key(thread: &ThreadHandle) -> UsageProcessKey {
-    (thread.vendor, thread.identity.clone(), thread.started_at)
-}
-
-impl AccountUsageAnswers {
-    /// The process's own answer, while it is younger than [`ACCOUNT_USAGE_REUSE`].
-    fn recent(&self, thread: &ThreadHandle) -> Option<VendorAccountUsage> {
-        let map = self.by_process.lock().ok()?;
-        let (at, entry) = map.get(&usage_process_key(thread))?;
-        (at.elapsed() < ACCOUNT_USAGE_REUSE).then(|| entry.clone())
-    }
-
-    fn remember(&self, thread: &ThreadHandle, entry: &VendorAccountUsage) {
-        if let Ok(mut map) = self.by_process.lock() {
-            map.retain(|_, (at, _)| at.elapsed() < ACCOUNT_USAGE_REUSE);
-            map.insert(usage_process_key(thread), (Instant::now(), entry.clone()));
-        }
-    }
-
-    /// The process is going away; its answer can no longer be reused.
-    fn forget(&self, thread: &ThreadHandle) {
-        if let Ok(mut map) = self.by_process.lock() {
-            map.remove(&usage_process_key(thread));
-        }
-    }
-
-    #[cfg(test)]
-    fn backdate(&self, by: Duration) {
-        if let Ok(mut map) = self.by_process.lock() {
-            for (at, _) in map.values_mut() {
-                *at = at.checked_sub(by).unwrap_or(*at);
-            }
-        }
-    }
-}
-
-/// The live sessions to ask for each vendor's account windows, captured
-/// under the gateway lock (cheap handle clones) so that the asking itself
-/// never holds it: `/status` used to await every live session in turn under
-/// the lock, and one slow vendor answer held the whole daemon and stalled
-/// web, IM and MCP with it.
-pub struct AccountUsageProbes {
-    root: Option<PathBuf>,
-    answers: Arc<AccountUsageAnswers>,
-    by_vendor: Vec<(AgentVendor, Vec<UsageAsker>)>,
-}
-
-/// One live session to ask: its adapter and thread, cloned out of the lock.
-type UsageAsker = (Arc<dyn HarnessAdapter + Send + Sync>, ThreadHandle);
-
-impl AccountUsageProbes {
-    /// Per vendor, the first answer in capture order (a `/status` card
-    /// captures its own focus first: processes can be on different accounts),
-    /// and is recorded; a vendor nobody answered for reads its last
-    /// observation from [`patelebot_harness::usage_catalog`], which drops each
-    /// window at the vendor's declared reset. A vendor with neither is absent
-    /// — never an "unknown" row to misread as plenty left. Keyed by vendor
-    /// token.
-    ///
-    /// Sessions are asked one at a time and the first answer ends the read,
-    /// so one read asks one process. Asking every process at once made each
-    /// of them read the usage endpoint, so one `/status` spent one request
-    /// per live session from the token's allowance (see
-    /// `ACCOUNT_USAGE_REUSE`). A process that answered within that window is
-    /// not asked again. All asks still share one deadline: a stuck process
-    /// costs at most that, after which the recorded observation answers.
-    pub async fn resolve(self) -> BTreeMap<String, VendorAccountUsage> {
-        let deadline = tokio::time::Instant::now() + ACCOUNT_USAGE_DEADLINE;
-        let root = self.root;
-        let answers = self.answers;
-        let per_vendor = self.by_vendor.into_iter().map(|(vendor, askers)| {
-            let root = root.clone();
-            let answers = Arc::clone(&answers);
-            async move {
-                let mut entry = None;
-                for (adapter, thread) in &askers {
-                    if let Some(recent) = answers.recent(thread) {
-                        entry = Some(recent);
-                        break;
-                    }
-                    let Ok(answer) =
-                        tokio::time::timeout_at(deadline, adapter.account_usage(thread)).await
-                    else {
-                        break;
-                    };
-                    if let Some(usage) = answer {
-                        if let Some(root) = root.as_deref() {
-                            patelebot_harness::usage_catalog::record_vendor_usage_best_effort(
-                                root,
-                                vendor_str(vendor),
-                                "status card",
-                                &usage,
-                            );
-                        }
-                        let fresh = VendorAccountUsage {
-                            observed_at: chrono::Utc::now().to_rfc3339(),
-                            source: "status card".to_string(),
-                            usage,
-                        };
-                        answers.remember(thread, &fresh);
-                        entry = Some(fresh);
-                        break;
-                    }
-                }
-                let entry = entry.or_else(|| {
-                    root.as_deref().and_then(|root| {
-                        patelebot_harness::usage_catalog::last_known_entry_in(
-                            root,
-                            vendor_str(vendor),
-                            chrono::Utc::now(),
-                        )
-                    })
-                });
-                entry.map(|entry| (vendor_str(vendor).to_string(), entry))
-            }
-        });
-        futures::future::join_all(per_vendor)
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1154,9 +994,6 @@ pub struct Gateway {
     /// no longer the chat's focus, which otherwise masquerade as the current
     /// session in the single IM stream (v0.8.10 routing-isolation fix).
     current_session: FocusRoutes,
-    /// `/status` usage asked for WITHOUT the gateway lock by the shared IM
-    /// entry, parked for the `handle_message` render that follows (#234).
-    status_usage_prefetch: BTreeMap<ChatKey, (Instant, AgentVendor, Option<VendorAccountUsage>)>,
     sessions: BTreeMap<String, GatewaySession>,
     /// Process-wide allocator for [`GatewaySession::generation`]. It is not a
     /// persisted identity; it only fences races within this daemon lifetime.
@@ -1251,9 +1088,6 @@ pub struct Gateway {
     /// the inbound hot path (see [`SpawnClaims`]); deliberately its own lock,
     /// never held under the gateway's own mutex for longer than a map lookup.
     spawn_claims: Arc<SpawnClaims>,
-    /// Recent account-usage answers per live process, reused by every usage
-    /// read.
-    account_usage_answers: Arc<AccountUsageAnswers>,
     /// The `(sid, secret)` authority behind every managed session's tool face
     /// — see [`crate::principals`]. Separate from `sessions` because a
     /// principal has to work BEFORE its session is live (the vendor uses it
@@ -3899,7 +3733,6 @@ impl Gateway {
             next_session_presets: BTreeMap::new(),
             current_project: FocusRoutes::new(FocusScope::Conversation),
             current_session: FocusRoutes::new(FocusScope::Thread),
-            status_usage_prefetch: BTreeMap::new(),
             sessions: BTreeMap::new(),
             next_session_generation: 0,
             rebuild_reservations: BTreeMap::new(),
@@ -3926,7 +3759,6 @@ impl Gateway {
             progress_projection: None,
             im_reload_tx: None,
             spawn_claims: Arc::new(SpawnClaims::new()),
-            account_usage_answers: Default::default(),
             principals: Arc::new(crate::principals::SessionPrincipals::new()),
             remote_host_proxy: None,
             local_vendor_availability_override: None,
@@ -6254,21 +6086,6 @@ impl Gateway {
         if let Some(result) = Self::handle_stop_command_shared(&gateway, &chat, text).await {
             return result;
         }
-        // `/status` asks live sessions for their account windows — vendor
-        // I/O that must not run under the daemon-wide lock (#234). Ask here
-        // with the lock dropped and park the answer for the render below.
-        if Self::is_status_command(text) {
-            let probes = crate::latency::gateway_lock(&gateway, "im.status.probes")
-                .await
-                .status_usage_probes(&chat);
-            if let Some((vendor, probes)) = probes {
-                let usage = probes.resolve().await.remove(vendor_str(vendor));
-                crate::latency::gateway_lock(&gateway, "im.status.prefetch")
-                    .await
-                    .status_usage_prefetch
-                    .insert(chat.clone(), (Instant::now(), vendor, usage));
-            }
-        }
         // Re-derive the "implicit spawn candidate" decision authoritatively
         // (the daemon's `inbound_may_spawn` call is only a hint to decide
         // inline-vs-background — this is the one that actually acts). Any
@@ -6615,14 +6432,7 @@ impl Gateway {
                     Ok(Some(text))
                 }
             }
-            "/status" => {
-                let prefetched = self
-                    .status_usage_prefetch
-                    .remove(chat)
-                    .filter(|(at, _, _)| at.elapsed() < STATUS_USAGE_PREFETCH_TTL)
-                    .map(|(_, vendor, usage)| (vendor, usage));
-                Ok(Some(self.render_status_with(chat, prefetched).await))
-            }
+            "/status" => Ok(Some(self.render_status(chat).await)),
             "/mcp" => self.rebuild_tool_surface(chat).await.map(Some),
             "/projects" => {
                 // Button-capable channel (Telegram) → a text header + one inline
@@ -13408,14 +13218,8 @@ impl Gateway {
     /// released case stopped after the resume line, silently dropping the
     /// account-usage row and the `/sessions` + `/projects` footer. There is
     /// no second renderer any more.)
-    /// The `/status` card. `prefetched` is the focus vendor's account usage
-    /// already asked outside the lock by the shared IM entry (#234); `None`
-    /// (or a prefetch for another vendor, the focus having moved) asks here.
-    async fn render_status_with(
-        &self,
-        chat: &ChatKey,
-        prefetched: Option<(AgentVendor, Option<VendorAccountUsage>)>,
-    ) -> String {
+    /// The `/status` card.
+    async fn render_status(&self, chat: &ChatKey) -> String {
         let mut memo = ProjectPrincipalMemo::new();
         let visible: Vec<&GatewaySession> = self
             .sessions
@@ -13465,38 +13269,7 @@ impl Gateway {
                 };
             }
         };
-        self.status_card(chat, &focus, &visible, prefetched)
-            .await
-            .render()
-    }
-
-    /// Who `/status` would ask for its focus vendor's account, focus first —
-    /// the same order [`Gateway::status_card`] uses. `None` when the chat has
-    /// no focus (that card shows no usage). Captured under the lock, resolved
-    /// without it by [`Gateway::handle_message_shared`].
-    fn status_usage_probes(&self, chat: &ChatKey) -> Option<(AgentVendor, AccountUsageProbes)> {
-        let mut memo = ProjectPrincipalMemo::new();
-        let visible: Vec<&GatewaySession> = self
-            .sessions
-            .values()
-            .filter(|s| self.chat_can_access_with(chat, s, &mut memo))
-            .collect();
-        let sid = self.current_session.get(chat)?;
-        if let Some(focus) = visible.iter().copied().find(|s| s.id == sid) {
-            let vendor = focus.vendor;
-            let askers: Vec<&GatewaySession> = std::iter::once(focus)
-                .chain(visible.iter().copied().filter(|s| s.id != focus.id))
-                .collect();
-            return Some((
-                vendor,
-                self.account_usage_probes_from(Some(vendor), &askers),
-            ));
-        }
-        let (_, meta) = self.released_focus(chat, &sid, &mut memo)?;
-        Some((
-            meta.vendor,
-            self.account_usage_probes_from(Some(meta.vendor), &visible),
-        ))
+        self.status_card(chat, &focus, &visible).await.render()
     }
 
     /// The `/status` focus when the chat's current sid is one patelebot holds no
@@ -13517,65 +13290,6 @@ impl Gateway {
         let (slug, _, meta) = self.find_meta_for_sid(sid).ok()?;
         (meta.is_resumable() && self.project_owner_visible_with(chat, &slug, &meta.owner, memo))
             .then_some((slug, meta))
-    }
-
-    /// Capture who to ask for each vendor's account windows — every live
-    /// session, or only `vendor`'s. The ONE way any surface reads account
-    /// usage (IM `/status`, MCP `status{detail:"usage"}`, the hook phase,
-    /// `GET /api/v1/usage`): take this under the gateway lock, drop the lock,
-    /// then [`AccountUsageProbes::resolve`] (#234).
-    ///
-    /// Usage is ACCOUNT-scoped but only READABLE through a live session; the
-    /// resolver records each live answer and falls back to the last recorded
-    /// observation, so callers never branch on residency. Scope is the
-    /// DAEMON's own vendor accounts (every session of that vendor spends from
-    /// them), not any one caller's data.
-    pub fn account_usage_probes(&self, vendor: Option<AgentVendor>) -> AccountUsageProbes {
-        let mut live: Vec<&GatewaySession> = self.sessions.values().collect();
-        // No caller order to honor here (map order is arbitrary anyway), so a
-        // process with a recent answer goes first and the read reuses it
-        // instead of asking another process (#244).
-        live.sort_by_key(|s| self.account_usage_answers.recent(&s.thread).is_none());
-        self.account_usage_probes_from(vendor, &live)
-    }
-
-    /// [`Gateway::account_usage_probes`] over the caller's ACL-scoped,
-    /// caller-ordered `sessions` (the first answer per vendor wins).
-    fn account_usage_probes_from(
-        &self,
-        vendor: Option<AgentVendor>,
-        sessions: &[&GatewaySession],
-    ) -> AccountUsageProbes {
-        AccountUsageProbes {
-            root: self.state_root.clone(),
-            answers: Arc::clone(&self.account_usage_answers),
-            by_vendor: AgentVendor::ALL
-                .iter()
-                .copied()
-                .filter(|candidate| vendor.is_none_or(|want| want == *candidate))
-                .map(|candidate| {
-                    let askers = sessions
-                        .iter()
-                        .filter(|s| s.adapter.vendor() == candidate)
-                        .map(|s| (Arc::clone(&s.adapter), s.thread.clone()))
-                        .collect();
-                    (candidate, askers)
-                })
-                .collect(),
-        }
-    }
-
-    /// Persist one account-usage observation. Best-effort by construction: a
-    /// gateway with no injected state root simply keeps nothing.
-    fn record_account_usage(&self, vendor: AgentVendor, source: &str, usage: &AccountUsage) {
-        if let Some(root) = self.state_root.as_deref() {
-            patelebot_harness::usage_catalog::record_vendor_usage_best_effort(
-                root,
-                vendor_str(vendor),
-                source,
-                usage,
-            );
-        }
     }
 
     /// The `📍` run state of a RESIDENT session. Same in-flight verdict the
@@ -13609,15 +13323,14 @@ impl Gateway {
     /// the live adapter, or the persisted `meta.json` + `status.json` through
     /// the same [`Gateway::row_thread_status`] the `/sessions` rows use — and
     /// leaves the one fact a released session cannot have (its running tasks)
-    /// empty; nothing is invented. Everything chat-scoped — account usage
-    /// borrowed from the fleet, the delegated children, the `/sessions` +
-    /// `/projects` footer — is gathered the same way regardless of residency.
+    /// empty; nothing is invented. Everything chat-scoped — the delegated
+    /// children, the `/sessions` + `/projects` footer — is gathered the same
+    /// way regardless of residency.
     async fn status_card(
         &self,
         chat: &ChatKey,
         focus: &SessionRowSource<'_>,
         visible: &[&GatewaySession],
-        prefetched: Option<(AgentVendor, Option<VendorAccountUsage>)>,
     ) -> StatusCard {
         let slug = focus.slug_of(&self.default_project).to_string();
         let sid = focus.sid().to_string();
@@ -13625,11 +13338,8 @@ impl Gateway {
 
         // Pull the harness-reported facts FROM the harness — never folded by
         // patelebot: the model/effort/ctx/goal status (live, or its persisted
-        // snapshot), the running subagent/workflow list (pi's own
-        // `system:task_*` lifecycle — only a resident session has one), and the
-        // account windows, which are PER VENDOR (a the legacy harness session must never
-        // display a Pi account's) and come from the one interface that
-        // answers for a resident and a released focus alike.
+        // snapshot) and the running subagent/workflow list (pi's own
+        // `system:task_*` lifecycle — only a resident session has one).
         let status = self.row_thread_status(focus).await;
         let (run_state, running, narration) = match focus {
             SessionRowSource::Resident(s) => {
@@ -13642,30 +13352,6 @@ impl Gateway {
             }
             SessionRowSource::Released(..) => (StatusRunState::Released, Vec::new(), None),
         };
-        // A resident focus is asked FIRST: the card describes the account THIS
-        // session spends from. Every live process of a vendor normally reports
-        // the same account, but not across a login switch — a process started
-        // before it can still be signed in as the old account — and `visible`
-        // has no stable order, so "first answer wins" over it alone could show
-        // either account and flip between them from one `/status` to the next.
-        let askers: Vec<&GatewaySession> = match focus {
-            SessionRowSource::Resident(s) => std::iter::once(*s)
-                .chain(visible.iter().copied().filter(|v| v.id != s.id))
-                .collect(),
-            SessionRowSource::Released(..) => visible.to_vec(),
-        };
-        // Asked outside the lock when the shared IM entry prefetched it; the
-        // inline path asks here, bounded by one deadline for all askers.
-        let account = match prefetched {
-            Some((asked, usage)) if asked == vendor => usage,
-            _ => self
-                .account_usage_probes_from(Some(vendor), &askers)
-                .resolve()
-                .await
-                .remove(vendor_str(vendor)),
-        }
-        .map(|entry| entry.usage);
-
         // The ledger half — title / turn / cost / tokens and the spawn-time
         // model + effort picks — lives in `meta.json` for both residencies:
         // the catalog entry for a resident session, the focus's own meta for a
@@ -13765,7 +13451,6 @@ impl Gateway {
             narration,
             goal,
             stop_hook_blocks,
-            account,
             children,
             deeper_descendants,
             same_project_others,
@@ -14945,33 +14630,6 @@ impl Gateway {
         thread: ThreadHandle,
         reason: ReleaseReason,
     ) -> Result<()> {
-        // Last chance to read an ACCOUNT-scoped fact from this session: the
-        // windows belong to the vendor account, not to the process, so they are
-        // captured before the process that can report them goes away. Without
-        // this the first `/status` after a quiet period — every session
-        // released, nothing left to ask — would have no account state to show
-        // at all. Off the registry lock, like the close below, and on a short
-        // deadline: this is a nicety, and a child too wedged to answer must
-        // still be released promptly (the timeout simply means no capture).
-        // A process that answered a usage read moments ago is not asked again
-        // (#244): that answer is already recorded, and for a vendor whose ask
-        // reads its usage API, asking would spend a read for nothing.
-        let answers = Arc::clone(&gateway.lock().await.account_usage_answers);
-        if answers.recent(&thread).is_none() {
-            if let Ok(Some(usage)) = tokio::time::timeout(
-                Self::RELEASE_USAGE_CAPTURE_TIMEOUT,
-                adapter.account_usage(&thread),
-            )
-            .await
-            {
-                gateway.lock().await.record_account_usage(
-                    adapter.vendor(),
-                    "session release",
-                    &usage,
-                );
-            }
-        }
-        answers.forget(&thread);
         // Graceful vendor close is the slow half and never occupies the
         // registry lock. The entry is already fenced out, so new work cannot
         // race onto the retiring handle.
@@ -14989,11 +14647,6 @@ impl Gateway {
         tracing::info!(sid, %slug, reason = reason.as_str(), "patelebot-im: released session");
         Ok(())
     }
-
-    /// How long a releasing session may take to report its account usage
-    /// before patelebot gives up and lets it go uncaptured. Releasing the process
-    /// is the job; recording the account windows on the way out is the bonus.
-    const RELEASE_USAGE_CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
     /// Ensure one more session can be admitted. Capacity never rejects a
     /// creation/revival: eligible sessions are gracefully released LRU-first;
@@ -15190,12 +14843,6 @@ impl Gateway {
     #[cfg(test)]
     pub(crate) fn set_replay_grace_for_tests(&mut self, grace: std::time::Duration) {
         self.replay_grace = grace;
-    }
-
-    /// Test seam: age every remembered account-usage answer by `by` (#244).
-    #[cfg(test)]
-    pub(crate) fn backdate_account_usage_answers_for_tests(&self, by: std::time::Duration) {
-        self.account_usage_answers.backdate(by);
     }
 
     /// Test seam: pretend `sid` has been resident and silent for `by`, so an
@@ -20714,7 +20361,6 @@ struct StatusCard {
     /// `ThreadStatus::stop_hook_blocks`) — why a goal-bound session cannot
     /// finish. `None` when the channel cannot report it.
     stop_hook_blocks: Option<u32>,
-    account: Option<AccountUsage>,
     children: Vec<StatusChild>,
     /// Descendants below the direct children, collapsed to a count.
     deeper_descendants: usize,
@@ -20732,7 +20378,7 @@ impl StatusCard {
     /// the reader sees "who is answering" as one phrase; an unknown effort or
     /// a roleless session simply omits its segment (never a `—`). Then the
     /// project path, the real `--resume` id, and the optional blocks: running
-    /// tasks, goal, account usage, direct children, the fleet footer. Every
+    /// tasks, goal, direct children, the fleet footer. Every
     /// fact once.
     fn render(&self) -> String {
         let mut head = format!("🧭 → {}/{}", self.slug, self.sid);
@@ -20828,15 +20474,6 @@ impl StatusCard {
             out.push_str(&format!(
                 "\n   🛑 Stop hook 近 1h 拒停 {blocks} 次,turn 无法结束"
             ));
-        }
-
-        // Account usage (5h / weekly / credits) — the vendor rate-limit windows.
-        if let Some(u) = &self.account {
-            let usage = format_account_usage(u);
-            if !usage.is_empty() {
-                out.push_str("\n   ");
-                out.push_str(&usage);
-            }
         }
 
         if !self.children.is_empty() {
@@ -20964,49 +20601,6 @@ fn format_running_tasks(running: &[RunningTask]) -> String {
         }
     }
     out
-}
-
-/// Render [`AccountUsage`] as the `/status` dashboard usage line:
-/// `⚡ 用量: 5h 17% (→19:00) · 周 78%⚠ (→06/29) · 额度 46% · max`. Each field is
-/// omitted when the vendor didn't report it; an empty result = nothing to show.
-fn format_account_usage(u: &AccountUsage) -> String {
-    // Short reset hint from an ISO-8601 `resets_at`: HH:MM for the 5-hour window,
-    // MM/DD for the weekly. Empty when unparseable.
-    fn reset_hm(iso: &Option<String>) -> String {
-        iso.as_deref()
-            .and_then(|s| s.split('T').nth(1))
-            .map(|t| format!(" (→{})", &t[..t.len().min(5)]))
-            .unwrap_or_default()
-    }
-    fn reset_md(iso: &Option<String>) -> String {
-        iso.as_deref()
-            .and_then(|s| s.split('T').next())
-            .and_then(|d| d.get(5..)) // "06-29" from "2026-06-29"
-            .map(|md| format!(" (→{})", md.replace('-', "/")))
-            .unwrap_or_default()
-    }
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(p) = u.five_hour_pct {
-        parts.push(format!("5h {p}%{}", reset_hm(&u.five_hour_resets_at)));
-    }
-    if let Some(p) = u.weekly_pct {
-        let warn = if u.weekly_severity.as_deref() == Some("warning") {
-            "⚠"
-        } else {
-            ""
-        };
-        parts.push(format!("周 {p}%{warn}{}", reset_md(&u.weekly_resets_at)));
-    }
-    if let Some(p) = u.credits_pct {
-        parts.push(format!("额度 {p}%"));
-    }
-    if parts.is_empty() {
-        return String::new();
-    }
-    if let Some(sub) = u.subscription.as_deref() {
-        parts.push(sub.to_string());
-    }
-    format!("⚡ 用量: {}", parts.join(" · "))
 }
 
 /// Humanize a [`Duration`](std::time::Duration) for the `/status` card:
@@ -22015,500 +21609,6 @@ mod tests {
         assert_eq!(fake.starts.load(Ordering::SeqCst), 2);
     }
 
-    /// #234 — `/status` asked every live session for account usage one after
-    /// another while holding the daemon-wide gateway lock (3 s each), so a
-    /// slow vendor answer held web, IM and MCP for up to a minute. The asks
-    /// now share one deadline, and the shared IM entry runs them with the
-    /// lock dropped. (#244 asks them in turn again — one process per read —
-    /// which the shared deadline keeps bounded.)
-    #[tokio::test]
-    async fn status_usage_asks_share_one_deadline_and_run_outside_the_gateway_lock() {
-        let tmp = tempfile::tempdir().unwrap();
-        let alpha = tmp.path().join("alpha");
-        std::fs::create_dir_all(&alpha).unwrap();
-        let fake = Arc::new(FakeAdapter::default());
-        let mut gateway = Gateway::new(fake.clone(), "alpha", alpha.clone());
-        for _ in 0..3 {
-            gateway
-                .handle_text("mock", "chat-1", "alice", "/new pi")
-                .await
-                .unwrap();
-        }
-        fake.set_account_usage_delay(std::time::Duration::from_millis(600));
-        let gateway = Arc::new(tokio::sync::Mutex::new(gateway));
-
-        // Bounded: the #234 shape — no session has an answer, so they are
-        // asked in turn, and the shared deadline ends the read instead of
-        // three 600 ms asks adding up to 1.8 s.
-        let started = std::time::Instant::now();
-        gateway
-            .lock()
-            .await
-            .handle_text("mock", "chat-1", "alice", "/status")
-            .await
-            .unwrap();
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(1400),
-            "the asks outlived the shared deadline: {:?}",
-            started.elapsed()
-        );
-        fake.set_account_usage(Some(AccountUsage {
-            five_hour_pct: Some(7),
-            ..Default::default()
-        }))
-        .await;
-
-        // Lock-free: while the shared entry is asking, the lock is free.
-        assert!(Gateway::inbound_needs_shared_entry("/status"));
-        let shared = Arc::clone(&gateway);
-        let status = tokio::spawn(async move {
-            Gateway::handle_message_shared(
-                shared,
-                "mock",
-                "chat-1",
-                "alice",
-                None,
-                "m-1",
-                "/status",
-                &[],
-                None,
-            )
-            .await
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let waited = std::time::Instant::now();
-        drop(gateway.lock().await);
-        assert!(
-            waited.elapsed() < std::time::Duration::from_millis(250),
-            "the usage asks held the gateway lock for {:?}",
-            waited.elapsed()
-        );
-        let replies = status.await.unwrap().unwrap();
-        assert!(replies[0].contains("5h 7%"), "{replies:?}");
-
-        // Bounded: a stuck vendor costs one deadline, not 3 × its delay. (The
-        // answer above is reused for a while, so age it out first, #244.)
-        gateway
-            .lock()
-            .await
-            .backdate_account_usage_answers_for_tests(ACCOUNT_USAGE_REUSE);
-        fake.set_account_usage_delay(std::time::Duration::from_secs(5));
-        let started = std::time::Instant::now();
-        gateway
-            .lock()
-            .await
-            .handle_text("mock", "chat-1", "alice", "/status")
-            .await
-            .unwrap();
-        assert!(
-            started.elapsed() < ACCOUNT_USAGE_DEADLINE + std::time::Duration::from_millis(800),
-            "a stuck vendor was waited out: {:?}",
-            started.elapsed()
-        );
-    }
-
-    /// #244 — a usage read asks one live process, not all of them: pi
-    /// answers past its 60 s shared snapshot by reading the usage endpoint, so
-    /// asking every process at once spent one request per live session from
-    /// the token's allowance (~30 an hour, shared with every pi process
-    /// and cswap) and left cswap's view of the account frozen on 429s. A
-    /// process that answered recently is not asked again.
-    #[tokio::test]
-    async fn a_usage_read_asks_one_session_and_reuses_its_recent_answer() {
-        let tmp = tempfile::tempdir().unwrap();
-        let alpha = tmp.path().join("alpha");
-        std::fs::create_dir_all(&alpha).unwrap();
-        let fake = Arc::new(FakeAdapter::default());
-        let mut gateway = Gateway::new(fake.clone(), "alpha", alpha.clone());
-        for _ in 0..3 {
-            gateway
-                .handle_text("mock", "chat-1", "alice", "/new pi")
-                .await
-                .unwrap();
-        }
-        fake.set_account_usage(Some(AccountUsage {
-            five_hour_pct: Some(7),
-            ..Default::default()
-        }))
-        .await;
-        let focus = gateway.sessions["s3"].thread.identity.clone();
-
-        // One read: the focus answers, nobody else is asked.
-        let card = gateway
-            .handle_text("mock", "chat-1", "alice", "/status")
-            .await
-            .unwrap()
-            .remove(0);
-        assert!(card.contains("5h 7%"), "{card}");
-        assert_eq!(fake.account_usage_asks(), vec![focus.clone()]);
-
-        // Every surface reads through the same probes: MCP / web / a second
-        // card within the reuse window ask no one.
-        let usage = gateway.account_usage_probes(None).resolve().await;
-        assert_eq!(usage["pi"].usage.five_hour_pct, Some(7));
-        gateway
-            .handle_text("mock", "chat-1", "alice", "/status")
-            .await
-            .unwrap();
-        assert_eq!(fake.account_usage_asks(), vec![focus.clone()]);
-
-        // Past the window the focus is asked again — once.
-        gateway.backdate_account_usage_answers_for_tests(ACCOUNT_USAGE_REUSE);
-        gateway
-            .handle_text("mock", "chat-1", "alice", "/status")
-            .await
-            .unwrap();
-        assert_eq!(fake.account_usage_asks(), vec![focus.clone(), focus]);
-    }
-
-    /// #244 — a process that has no answer is passed over for the next one, in
-    /// capture order, so one read still finds the account's windows when the
-    /// focus cannot say (a vendor without a usage channel, or a stuck one).
-    #[tokio::test]
-    async fn a_usage_read_moves_on_when_a_session_has_no_answer() {
-        let tmp = tempfile::tempdir().unwrap();
-        let alpha = tmp.path().join("alpha");
-        std::fs::create_dir_all(&alpha).unwrap();
-        let fake = Arc::new(FakeAdapter::default());
-        let mut gateway = Gateway::new(fake.clone(), "alpha", alpha.clone());
-        for _ in 0..2 {
-            gateway
-                .handle_text("mock", "chat-1", "alice", "/new pi")
-                .await
-                .unwrap();
-        }
-        // Only s1 can answer; s2 (the focus) has nothing to say.
-        let s1 = gateway.sessions["s1"].thread.identity.clone();
-        let s2 = gateway.sessions["s2"].thread.identity.clone();
-        fake.set_thread_account_usage(
-            &s1,
-            AccountUsage {
-                weekly_pct: Some(40),
-                ..Default::default()
-            },
-        );
-        let card = gateway
-            .handle_text("mock", "chat-1", "alice", "/status")
-            .await
-            .unwrap()
-            .remove(0);
-        assert!(card.contains("周 40%"), "{card}");
-        assert_eq!(fake.account_usage_asks(), vec![s2, s1]);
-    }
-
-    /// #244 — releasing a session that answered a usage read moments ago does
-    /// not ask it again: that answer is already recorded. One that has not
-    /// answered recently is still asked, so the account's windows outlive it.
-    #[tokio::test]
-    async fn a_release_reuses_a_recent_usage_answer_instead_of_asking() {
-        let tmp = tempfile::tempdir().unwrap();
-        let alpha = tmp.path().join("alpha");
-        std::fs::create_dir_all(&alpha).unwrap();
-        let fake = Arc::new(FakeAdapter::default());
-        let mut gateway = Gateway::new(fake.clone(), "alpha", alpha.clone());
-        gateway.enable_persistence(tmp.path()).unwrap();
-        gateway.set_sessions_config(patelebot_core::SessionsConfig {
-            idle_release_secs: 1,
-            ..Default::default()
-        });
-        fake.set_account_usage(Some(AccountUsage {
-            five_hour_pct: Some(9),
-            ..Default::default()
-        }))
-        .await;
-        for _ in 0..2 {
-            gateway
-                .handle_text("mock", "chat-1", "alice", "/new pi")
-                .await
-                .unwrap();
-        }
-        let s1 = gateway.sessions["s1"].thread.identity.clone();
-        let s2 = gateway.sessions["s2"].thread.identity.clone();
-        gateway
-            .handle_text("mock", "chat-1", "alice", "/status")
-            .await
-            .unwrap();
-        assert_eq!(fake.account_usage_asks(), vec![s2.clone()]);
-
-        gateway.backdate_residency_for_tests("s1", std::time::Duration::from_secs(600));
-        gateway.backdate_residency_for_tests("s2", std::time::Duration::from_secs(600));
-        let gateway = Arc::new(tokio::sync::Mutex::new(gateway));
-        let mut released = Gateway::idle_release_tick(&gateway).await;
-        released.sort();
-        assert_eq!(released, vec!["s1", "s2"]);
-        // s2 answered moments ago: not asked again. s1 never answered: asked.
-        assert_eq!(fake.account_usage_asks(), vec![s2, s1]);
-    }
-
-    /// `/status` on a focus that points at a released session must render the
-    /// session — the SAME card as a resident one, with `💤 released` in place
-    /// of the run state and the same footer — not "无当前会话".
-    #[tokio::test]
-    async fn status_renders_a_released_focus_from_persisted_facts() {
-        let tmp = tempfile::tempdir().unwrap();
-        let alpha = tmp.path().join("alpha");
-        std::fs::create_dir_all(&alpha).unwrap();
-        let fake = Arc::new(FakeAdapter::default());
-        let mut gateway = Gateway::new(fake, "alpha", alpha.clone());
-        gateway.enable_persistence(tmp.path()).unwrap();
-        gateway.set_sessions_config(patelebot_core::SessionsConfig {
-            idle_release_secs: 1,
-            ..Default::default()
-        });
-        gateway
-            .handle_text("mock", "chat-1", "alice", "/new pi reviewer")
-            .await
-            .unwrap();
-        gateway.backdate_residency_for_tests("s1", std::time::Duration::from_secs(600));
-        let gateway = Arc::new(tokio::sync::Mutex::new(gateway));
-        assert_eq!(Gateway::idle_release_tick(&gateway).await, vec!["s1"]);
-
-        let status = gateway
-            .lock()
-            .await
-            .handle_text("mock", "chat-1", "alice", "/status")
-            .await
-            .unwrap();
-        assert_eq!(
-            status,
-            vec![format!(
-                "🧭 → alpha/s1\n📍 💤 released · turn 0\n   pi · reviewer\n   📁 {}\n   resume —\n   ↓ 所有 1 个项目 → /projects",
-                alpha.display()
-            )]
-        );
-    }
-
-    /// The 2026-08-30 IM report: `/status` on a released focus stopped after
-    /// the resume line — no `⚡ 用量` row, no `↓ 所有 N 个项目 → /projects`
-    /// footer — because the released card was a second, hand-copied renderer.
-    /// One card now, so the tail a resident session gets is the tail a
-    /// released one gets: the usage row is borrowed from a visible resident
-    /// session of the SAME harness (the account the focus will resume under),
-    /// and the delegated children + the `/sessions` + `/projects` footer are
-    /// chat-scoped facts that never depended on residency.
-    #[tokio::test]
-    async fn status_released_focus_shares_the_resident_card_tail() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let (paths, project_dir) = mirror_test_paths(&tmp);
-        let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
-        let mut gateway = Gateway::new(fake.clone(), "alpha", &project_dir);
-        gateway.bind_operator_allowlist("mock", ["chat-1".to_string()]);
-        gateway.enable_project_creation(paths.clone());
-        gateway.enable_persistence(&paths.root).unwrap();
-        // A TTL no just-spawned session can reach during the test; s1 is
-        // backdated well past it below, so the sweep releases s1 alone.
-        gateway.set_sessions_config(patelebot_core::SessionsConfig {
-            idle_release_secs: 300,
-            ..Default::default()
-        });
-        gateway
-            .handle_text("mock", "chat-1", "alice", "/new pi reviewer")
-            .await
-            .unwrap();
-        // A delegated child keeps the chat's focus on s1 (a `/new` would move
-        // it) and is the visible same-harness resident the card borrows the
-        // account usage from — and a child row of its own.
-        let child = gateway
-            .create_delegated_session(
-                "alpha".into(),
-                "researcher".into(),
-                AgentVendor::Pi,
-                PermissionMode::Skip,
-                SessionProtocol::StreamJson,
-                "web-api".into(),
-                SpawnTuning::default(),
-                Some(DelegationParent {
-                    sid: "s1".into(),
-                    depth: 0,
-                    role: "reviewer".into(),
-                }),
-                Some("delegated investigation".into()),
-            )
-            .await
-            .unwrap()
-            .sid;
-        assert_eq!(child, "s2");
-        patelebot_core::progress::append_event(
-            &paths.progress_jsonl("alpha"),
-            &patelebot_core::progress::build_chat_turn_user_prompt_event(
-                "researcher",
-                &child,
-                "child-turn",
-                "investigate",
-            ),
-        )
-        .unwrap();
-        fake.set_account_usage(Some(AccountUsage {
-            subscription: Some("team".into()),
-            five_hour_pct: Some(0),
-            weekly_pct: Some(50),
-            weekly_resets_at: Some("2026-09-03T00:00:00Z".into()),
-            ..Default::default()
-        }))
-        .await;
-        gateway.backdate_residency_for_tests("s1", std::time::Duration::from_secs(600));
-        let gateway = Arc::new(tokio::sync::Mutex::new(gateway));
-        assert_eq!(Gateway::idle_release_tick(&gateway).await, vec!["s1"]);
-
-        let status = gateway
-            .lock()
-            .await
-            .handle_text("mock", "chat-1", "alice", "/status")
-            .await
-            .unwrap();
-        assert_eq!(
-            status,
-            vec![format!(
-                "🧭 → alpha/s1\n📍 💤 released · turn 0\n   pi · reviewer\n   📁 {}\n   resume —\n   ⚡ 用量: 5h 0% · 周 50% (→09/03) · team\n   👥 直接子会话:\n      · s2 · pi · 🟡 working · delegated investigation\n   ↓ 本项目其他 1 个会话 → /sessions\n   ↓ 所有 1 个项目 → /projects",
-                project_dir.display()
-            )]
-        );
-    }
-
-    /// The 2026-08-30 IM report, second half: with the focus released AND
-    /// nothing else resident, the `⚡ 用量` row was still missing — the card
-    /// could only learn the account windows by asking a live session, so with
-    /// no session alive there was nobody to ask. Account state is not a
-    /// property of a process: it is captured when its live source goes away
-    /// (the release path) and read back from the per-vendor catalog, so the
-    /// first `/status` after a quiet period — or after a daemon restart, where
-    /// nothing is resident by design — still reports where the account stands.
-    #[tokio::test]
-    async fn status_shows_account_usage_with_no_live_session_left_to_ask() {
-        let tmp = tempfile::tempdir().unwrap();
-        let alpha = tmp.path().join("alpha");
-        std::fs::create_dir_all(&alpha).unwrap();
-        let fake = Arc::new(FakeAdapter::default());
-        let mut gateway = Gateway::new(fake.clone(), "alpha", alpha.clone());
-        gateway.enable_persistence(tmp.path()).unwrap();
-        gateway.set_sessions_config(patelebot_core::SessionsConfig {
-            idle_release_secs: 1,
-            ..Default::default()
-        });
-        // Windows the vendor says are still open, so the snapshot is current
-        // (an expired one is dropped — see `usage_catalog::last_known_usage_in`).
-        let now = chrono::Utc::now();
-        fake.set_account_usage(Some(AccountUsage {
-            subscription: Some("max".into()),
-            five_hour_pct: Some(6),
-            five_hour_resets_at: Some((now + chrono::Duration::hours(2)).to_rfc3339()),
-            weekly_pct: Some(50),
-            weekly_resets_at: Some((now + chrono::Duration::days(3)).to_rfc3339()),
-            ..Default::default()
-        }))
-        .await;
-        gateway
-            .handle_text("mock", "chat-1", "alice", "/new pi reviewer")
-            .await
-            .unwrap();
-        gateway.backdate_residency_for_tests("s1", std::time::Duration::from_secs(600));
-        let gateway = Arc::new(tokio::sync::Mutex::new(gateway));
-        assert_eq!(Gateway::idle_release_tick(&gateway).await, vec!["s1"]);
-
-        let mut guard = gateway.lock().await;
-        // The premise: NOTHING is resident, so there is no session to borrow a
-        // live answer from — exactly the state the report was filed in.
-        assert!(guard.sessions.is_empty(), "no session may remain resident");
-        let status = guard
-            .handle_text("mock", "chat-1", "alice", "/status")
-            .await
-            .unwrap();
-        let card = &status[0];
-        assert!(
-            card.contains("📍 💤 released"),
-            "the focus is still the released session: {card}"
-        );
-        assert!(
-            card.contains("\n   ⚡ 用量: 5h 6% (→") && card.contains(" · 周 50% (→"),
-            "the account windows survive the loss of every live session: {card}"
-        );
-        assert!(
-            card.trim_end().ends_with("↓ 所有 1 个项目 → /projects"),
-            "and the card still ends with the fleet footer: {card}"
-        );
-    }
-
-    /// 2026-11-06 IM report: after the host's pi login moved from a plan
-    /// with no 5-hour window (`max`) to one with it (`team`), the `⚡ 用量` row
-    /// kept showing the old account. Across a login switch two live processes
-    /// can be signed in as different accounts, so the card must report the
-    /// account its OWN session spends from — not whichever live session the
-    /// fleet happens to list first (`s1` here, always, in sid order).
-    #[tokio::test]
-    async fn status_reports_the_focused_sessions_own_account() {
-        let tmp = tempfile::tempdir().unwrap();
-        let alpha = tmp.path().join("alpha");
-        std::fs::create_dir_all(&alpha).unwrap();
-        let fake = Arc::new(FakeAdapter::default());
-        let mut gateway = Gateway::new(fake.clone(), "alpha", alpha.clone());
-        gateway.enable_persistence(tmp.path()).unwrap();
-        for _ in 0..2 {
-            gateway
-                .handle_text("mock", "chat-1", "alice", "/new pi")
-                .await
-                .unwrap();
-        }
-        let now = chrono::Utc::now();
-        let week = Some((now + chrono::Duration::days(3)).to_rfc3339());
-        // s1 started before the switch: the old plan, no 5-hour window at all.
-        fake.set_thread_account_usage(
-            &gateway.sessions["s1"].thread.identity,
-            AccountUsage {
-                subscription: Some("max".into()),
-                weekly_pct: Some(20),
-                weekly_resets_at: week.clone(),
-                ..Default::default()
-            },
-        );
-        // s2 started after it: the new plan, with both windows.
-        fake.set_thread_account_usage(
-            &gateway.sessions["s2"].thread.identity,
-            AccountUsage {
-                subscription: Some("team".into()),
-                five_hour_pct: Some(34),
-                five_hour_resets_at: Some((now + chrono::Duration::hours(2)).to_rfc3339()),
-                weekly_pct: Some(35),
-                weekly_resets_at: week,
-                ..Default::default()
-            },
-        );
-        let usage_row = |card: &str| {
-            card.lines()
-                .find(|line| line.contains("⚡ 用量"))
-                .unwrap_or_default()
-                .trim()
-                .to_string()
-        };
-
-        // The focus is s2 (the last `/new`): its own account, both windows.
-        let card = gateway
-            .handle_text("mock", "chat-1", "alice", "/status")
-            .await
-            .unwrap()
-            .remove(0);
-        let row = usage_row(&card);
-        assert!(
-            row.starts_with("⚡ 用量: 5h 34% (→") && row.ends_with(" · team"),
-            "s2's card shows s2's account, not the first-listed s1's: {row}"
-        );
-
-        // Back on s1: its own plan — no 5-hour segment, nothing borrowed.
-        gateway
-            .handle_text("mock", "chat-1", "alice", "/use s1")
-            .await
-            .unwrap();
-        let card = gateway
-            .handle_text("mock", "chat-1", "alice", "/status")
-            .await
-            .unwrap()
-            .remove(0);
-        let row = usage_row(&card);
-        assert!(
-            row.starts_with("⚡ 用量: 周 20% (→") && row.ends_with(" · max"),
-            "s1's card shows s1's account, with no 5h window: {row}"
-        );
-    }
-
     /// The card layout is one function of the facts: every optional block is
     /// keyed on its fact being present — never on residency — in this order.
     /// Locks the shape once so no state-specific twin can drift from it.
@@ -22543,13 +21643,6 @@ mod tests {
                 state: None,
             }),
             stop_hook_blocks: Some(46),
-            account: Some(AccountUsage {
-                subscription: Some("team".into()),
-                five_hour_pct: Some(0),
-                weekly_pct: Some(50),
-                weekly_resets_at: Some("2026-09-03T00:00:00Z".into()),
-                ..Default::default()
-            }),
             children: vec![StatusChild {
                 sid: "s8".into(),
                 vendor: AgentVendor::Pi,
@@ -22569,7 +21662,6 @@ mod tests {
              resume 03b8d60b-5dc6-45d0-a15d-be03bb713d0e\n   \
              💬 …进度:三处已修 两处待裁\n   \
              🎯 all green · Stop hook 近 1h 拒停 46 次,turn 无法结束 → /goal clear\n   \
-             ⚡ 用量: 5h 0% · 周 50% (→09/03) · team\n   \
              👥 直接子会话:\n      \
              · s8 · pi · 🟡 working · grep the tree\n      \
              … 另有 2 个更深后代\n   \
@@ -22615,7 +21707,6 @@ mod tests {
             narration: None,
             goal: None,
             stop_hook_blocks: None,
-            account: None,
             children: Vec::new(),
             deeper_descendants: 0,
             same_project_others: 0,
@@ -25753,19 +24844,6 @@ mod tests {
         panic_running_tasks_for: Arc<std::sync::Mutex<HashSet<String>>>,
         panic_recover_for: Arc<std::sync::Mutex<HashSet<String>>>,
         recovered_for: Arc<std::sync::Mutex<Vec<String>>>,
-        /// What `account_usage` reports (`None` = no usage channel, the
-        /// trait default). Account-scoped: every session sharing this fake
-        /// answers with the same windows, exactly like one vendor account.
-        account_usage: Arc<Mutex<Option<AccountUsage>>>,
-        /// Per-thread override of `account_usage`, keyed by thread identity:
-        /// one process still signed in as a DIFFERENT account than the rest
-        /// (a login switch it started before).
-        account_usage_by_thread: Arc<std::sync::Mutex<HashMap<String, AccountUsage>>>,
-        /// How long each `account_usage` ask takes — a slow or stuck vendor
-        /// (#234). Zero = immediate.
-        account_usage_delay: Arc<std::sync::Mutex<std::time::Duration>>,
-        /// Every `account_usage` ask, by thread identity, in order (#244).
-        account_usage_asks: Arc<std::sync::Mutex<Vec<String>>>,
         /// Monotone submission counter, so every accepted message gets its OWN
         /// execution-turn id. One id per THREAD was enough while nothing
         /// correlated a completion with the message that asked for it; a
@@ -25861,10 +24939,6 @@ mod tests {
                 panic_running_tasks_for: Arc::default(),
                 panic_recover_for: Arc::default(),
                 recovered_for: Arc::default(),
-                account_usage: Arc::new(Mutex::new(None)),
-                account_usage_by_thread: Arc::default(),
-                account_usage_delay: Arc::default(),
-                account_usage_asks: Arc::default(),
                 turn_seq: Arc::new(AtomicUsize::new(0)),
                 turn_queues: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 events_held: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -26108,27 +25182,6 @@ mod tests {
         /// Set the status this fake reports from `thread_status` (P3).
         async fn set_status(&self, status: ThreadStatus) {
             *self.status.lock().await = status;
-        }
-
-        /// Set the account usage this fake reports from `account_usage`.
-        async fn set_account_usage(&self, usage: Option<AccountUsage>) {
-            *self.account_usage.lock().await = usage;
-        }
-
-        /// Thread identities asked for account usage so far, in order (#244).
-        fn account_usage_asks(&self) -> Vec<String> {
-            self.account_usage_asks.lock().unwrap().clone()
-        }
-
-        fn set_account_usage_delay(&self, delay: std::time::Duration) {
-            *self.account_usage_delay.lock().unwrap() = delay;
-        }
-
-        fn set_thread_account_usage(&self, identity: &str, usage: AccountUsage) {
-            self.account_usage_by_thread
-                .lock()
-                .unwrap()
-                .insert(identity.to_string(), usage);
         }
 
         fn new_with_event_delay(vendor: AgentVendor, event_delay: std::time::Duration) -> Self {
@@ -26433,27 +25486,6 @@ mod tests {
                 panic!("fake recover panicked for {}", ctx.sid);
             }
             None
-        }
-
-        async fn account_usage(&self, h: &ThreadHandle) -> Option<AccountUsage> {
-            self.account_usage_asks
-                .lock()
-                .unwrap()
-                .push(h.identity.clone());
-            let delay = *self.account_usage_delay.lock().unwrap();
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-            let own = self
-                .account_usage_by_thread
-                .lock()
-                .unwrap()
-                .get(&h.identity)
-                .cloned();
-            match own {
-                Some(usage) => Some(usage),
-                None => self.account_usage.lock().await.clone(),
-            }
         }
 
         async fn handle_directive(
@@ -29823,7 +28855,7 @@ mod tests {
             gateway.chat_can_access(&tenant, gateway.sessions.get(&child).unwrap()),
             "a LIVE session in a tenant-owned project belongs to that tenant"
         );
-        let status = gateway.render_status_with(&tenant, None).await;
+        let status = gateway.render_status(&tenant).await;
         assert!(
             status.contains(&format!("👥 直接子会话:\n      · {child} · pi")),
             "the tenant's /status must list its project's delegated children: {status}"
@@ -33893,31 +32925,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out, vec!["no sessions — start one with /new"]);
-    }
-
-    /// v0.8.20 /status v2 ③ — the account-usage line renders 5h / weekly /
-    /// credits with reset hints, a ⚠ on a `warning` weekly, and the
-    /// subscription tail; an all-None usage renders the empty string.
-    #[test]
-    fn format_account_usage_renders_windows_resets_and_warning() {
-        let u = AccountUsage {
-            subscription: Some("max".into()),
-            five_hour_pct: Some(17),
-            five_hour_resets_at: Some("2026-06-25T19:00:00.4+00:00".into()),
-            weekly_pct: Some(78),
-            weekly_resets_at: Some("2026-06-29T18:59:59+00:00".into()),
-            weekly_severity: Some("warning".into()),
-            credits_pct: Some(46),
-            // The phone card is one line and stays that way: per-model windows
-            // belong to the machine-readable surfaces, not here.
-            model_windows: Vec::new(),
-        };
-        let s = format_account_usage(&u);
-        assert!(s.contains("5h 17% (→19:00)"), "{s}");
-        assert!(s.contains("周 78%⚠ (→06/29)"), "{s}");
-        assert!(s.contains("额度 46%"), "{s}");
-        assert!(s.ends_with("· max"), "{s}");
-        assert_eq!(format_account_usage(&AccountUsage::default()), "");
     }
 
     /// `/status` running-task block — background workflows (`local_workflow`)

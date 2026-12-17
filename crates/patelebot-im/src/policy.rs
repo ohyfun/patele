@@ -143,9 +143,6 @@ pub struct PolicyFacts {
     pub caller: CallerFacts,
     /// What was asked for.
     pub request: RequestFacts,
-    /// Per-vendor account usage, the same map `status{detail:"usage"}` renders.
-    /// Handed IN so a hook needs no token and no round trip into the daemon.
-    pub usage: Option<Value>,
     /// Cheap running totals a policy would otherwise have to count itself.
     pub counts: CountFacts,
 }
@@ -230,14 +227,6 @@ impl PolicyFacts {
         }
         insert_str(&mut request, "title", &self.request.title);
         insert_section(&mut body, "request", request);
-
-        if let Some(usage) = self
-            .usage
-            .as_ref()
-            .filter(|usage| !matches!(usage, Value::Object(map) if map.is_empty()))
-        {
-            body.insert("usage".into(), usage.clone());
-        }
 
         let mut counts = Map::new();
         if let Some(children) = self.counts.children {
@@ -850,7 +839,6 @@ mod tests {
                 task: "x".repeat(TASK_HEAD_MAX_CHARS + 734),
                 ..Default::default()
             },
-            usage: Some(json!({"pi": {"windows": [{"w": "5h", "pct": 8}]}})),
             counts: CountFacts {
                 children: Some(3),
                 delegated: Some(12),
@@ -875,7 +863,6 @@ mod tests {
             payload["request"]["task_chars"],
             json!(TASK_HEAD_MAX_CHARS + 734)
         );
-        assert_eq!(payload["usage"]["pi"]["windows"][0]["pct"], 8);
         assert_eq!(payload["counts"]["cost_24h_usd"], json!(4.2));
         // Unknown facts are absent, not null/empty.
         for absent in ["model", "role", "sid", "title"] {
@@ -900,7 +887,6 @@ mod tests {
         .payload();
         assert_eq!(payload["kind"], "dispatch");
         assert!(payload.get("caller").is_none(), "{payload}");
-        assert!(payload.get("usage").is_none(), "{payload}");
         assert!(payload.get("counts").is_none(), "{payload}");
         // `request` survives on `wait` alone — the one field always known.
         assert_eq!(payload["request"], json!({"wait": 0}));

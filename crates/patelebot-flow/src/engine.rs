@@ -31,7 +31,7 @@ const JS_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 
 /// What the host must provide for the script globals to work.
 ///
-/// `agent` and `usage` return a JSON *envelope* string rather than a value:
+/// `agent` returns a JSON *envelope* string rather than a value:
 /// it keeps every host reply on one simple wire shape, lets Rust decide which
 /// failures are the script's fault (`{k:"throw"}`) versus the worker's
 /// (`{k:"ok",v:null}`), and avoids threading QuickJS lifetimes through the
@@ -39,7 +39,6 @@ const JS_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 #[async_trait::async_trait]
 pub(crate) trait Host: Send + Sync + 'static {
     async fn agent(&self, task: String, opts_json: String) -> String;
-    async fn usage(&self) -> String;
     fn phase(&self, title: String);
     fn log(&self, message: String);
     fn spent(&self) -> f64;
@@ -231,17 +230,6 @@ fn install_host(ctx: &Ctx<'_>, host: Arc<dyn Host>, input: &EngineInput) -> Resu
     )
     .map_err(bind)?;
     globals.set("__patelebot_agent", agent).map_err(bind)?;
-
-    let usage_host = Arc::clone(&host);
-    let usage = Function::new(
-        ctx.clone(),
-        Async(move || {
-            let host = Arc::clone(&usage_host);
-            async move { Ok::<String, rquickjs::Error>(host.usage().await) }
-        }),
-    )
-    .map_err(bind)?;
-    globals.set("__patelebot_usage", usage).map_err(bind)?;
 
     let phase_host = Arc::clone(&host);
     globals

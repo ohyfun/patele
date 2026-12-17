@@ -261,7 +261,7 @@ fn script_template(slug: &str) -> String {
 
 // Replace with your orchestration. Available globals: agent(task, opts?),
 // parallel([...thunks]), pipeline(items, ...stages), phase(title), log(msg),
-// args, budget, usage(). Run `patelebot flow help` for the full script surface.
+// args, budget. Run `patelebot flow help` for the full script surface.
 return null
 "#
     )
@@ -282,7 +282,6 @@ Script globals
   phase(title) / log(m)   progress structure and narration
   args                    the --args value, verbatim
   budget                  {total, spent(), remaining()} in USD, summed live
-  usage()                 per-harness quota map, as status{detail:\"usage\"}
 
 agent opts
   vendor (pi) · model · effort · role · sid (follow up on an existing
@@ -821,7 +820,6 @@ mod tests {
             "log(m)",
             "args",
             "budget",
-            "usage()",
         ] {
             assert!(CHEAT_SHEET.contains(global), "cheat sheet lost {global}");
         }
