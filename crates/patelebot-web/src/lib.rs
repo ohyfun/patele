@@ -38,6 +38,7 @@ use patelebot_core::PatelebotPaths;
 use tokio::net::TcpListener;
 use tower_http::compression::CompressionLayer;
 
+pub mod accounts;
 pub mod auth;
 pub mod chat_protocol;
 pub mod decisions;
@@ -270,16 +271,20 @@ where
                 token_path.display()
             );
         }
-        // Echo to stderr (PRD §6.2.4) so the operator can paste it into
-        // a browser. Using stderr (not stdout) keeps the subprocess
-        // harness in tests free to parse the bind line on stdout
-        // unambiguously.
-        eprintln!("patelebot web: auth token: patelebot:{hex}");
+        // Account logins: make sure a bootstrap admin exists (idempotent) and
+        // keep browser sessions across daemon restarts. The token file stays:
+        // it is the ADMIN API token for CLI/scripts, never a browser login.
+        crate::accounts::ensure_bootstrap_admin(&paths.users_dir(), &token_path)
+            .context("bootstrap the web admin account")?;
         eprintln!(
-            "patelebot web: reset token via:  rm {} && restart",
+            "patelebot web: log in with an account (a fresh install is `patele` / `patele`; \
+             you will be asked to change it)"
+        );
+        eprintln!(
+            "patelebot web: the admin API token for scripts lives at {}",
             token_path.display(),
         );
-        AuthState::enabled(hex)
+        AuthState::enabled_at(hex, paths.secrets_dir().join("sessions.json"))
     };
 
     // Subprocess-friendly bind announcement. Format is stable:

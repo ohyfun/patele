@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Braces, KeyRound, Link2, Network, Send } from "lucide-react";
+import { Braces, KeyRound, Network, Send } from "lucide-react";
+import { copyText } from "../lib/clipboard";
 import {
   Button,
   Card,
@@ -12,7 +13,6 @@ import {
   Label,
   type ComboboxOption,
 } from "../components/ui";
-import { copyText } from "../lib/clipboard";
 import { getImConfig, type ImConfigStatus } from "../lib/configApi";
 import { useProjectsStore } from "../hooks/useProjectsStore";
 import {
@@ -25,8 +25,6 @@ import {
   type MintedEnrollment,
 } from "../lib/enrollApi";
 import { makeT, type Lang } from "../lib/i18n";
-import { getToken } from "../lib/token";
-import { getUserLink, listUsers, type TenantView } from "../lib/usersApi";
 import { useMe } from "../hooks/useMe";
 import { toastBus } from "../lib/toastBus";
 import { JoinCard } from "./HostsView";
@@ -61,7 +59,8 @@ export default function AccessView({ lang }: { lang: Lang }) {
   const t = makeT(lang);
   const { isAdmin } = useMe();
   const origin = typeof window !== "undefined" && window.location ? window.location.origin : "";
-  const token = getToken() ?? "";
+  // Scripts authenticate with a PERSONAL API token, issued in Settings → 账号.
+  const token = "<your-api-token>";
   const apiSnippet = useMemo(
     () => externalRestSnippet(origin, token, lang),
     [origin, token, lang],
@@ -145,7 +144,6 @@ export default function AccessView({ lang }: { lang: Lang }) {
                 />
               </>
             )}
-            <LoginLinksCard lang={lang} className="lg:col-span-2" />
           </>
         ) : (
           <Card data-testid="access-my-im" className="lg:col-span-2">
@@ -529,91 +527,5 @@ function CredentialPlaceholder({
       </CardHeader>
       <CardContent className="text-xs text-text-dim">{loadingLabel}</CardContent>
     </Card>
-  );
-}
-
-export function LoginLinksCard({ lang, className }: { lang: Lang; className?: string }) {
-  const t = makeT(lang);
-  const [users, setUsers] = useState<TenantView[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const load = useCallback(() => {
-    listUsers()
-      .then(setUsers)
-      .catch((e) => {
-        if (e instanceof Error && e.message === "UNAUTHENTICATED") return;
-        setError(e instanceof Error ? e.message : "load failed");
-      });
-  }, []);
-  useEffect(() => load(), [load]);
-
-  const copyLink = (user: TenantView) => {
-    getUserLink(user.id)
-      .then((res) => {
-        const linkOrigin =
-          typeof window !== "undefined" && window.location ? window.location.origin : "";
-        return copyWithToast(`${linkOrigin}${res.personal_link}`, t("accessCopied"));
-      })
-      .catch((e) => {
-        if (!(e instanceof Error && e.message === "UNAUTHENTICATED")) {
-          toastBus.handler?.error(e instanceof Error ? e.message : "copy failed");
-        }
-      });
-  };
-
-  return (
-    <Card data-testid="access-login-links" className={className}>
-      <CardHeader>
-        <Link2 />
-        <CardTitle>{t("accessLinksTitle")}</CardTitle>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-2">
-        <p className="text-xs text-text-muted">{t("accessLinksDesc")}</p>
-        {error ? (
-          <p role="alert" className="text-xs text-status-error">
-            {error}
-          </p>
-        ) : null}
-        {users === null ? <p className="text-xs text-text-dim">{t("loading")}</p> : null}
-        {users?.length === 0 ? (
-          <p className="text-xs text-text-dim">{t("accessLinksEmpty")}</p>
-        ) : null}
-        {users && users.length > 0 ? (
-          <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
-            {users.map((user) => (
-              <LoginLinkRow
-                key={user.id}
-                user={user}
-                label={t("accessCopyLink")}
-                onCopy={() => copyLink(user)}
-              />
-            ))}
-          </div>
-        ) : null}
-      </CardContent>
-    </Card>
-  );
-}
-
-export function LoginLinkRow({
-  user,
-  label,
-  onCopy,
-}: {
-  user: TenantView;
-  label: string;
-  onCopy: () => void;
-}) {
-  return (
-    <div className="flex min-w-0 items-center justify-between gap-3 rounded-md border border-surface-800 px-3 py-2">
-      <span className="truncate font-mono text-xs">@{user.handle}</span>
-      <Button
-        data-testid={`access-copy-link-${user.id}`}
-        variant="outline"
-        size="sm"
-        onClick={onCopy}
-      >
-        {label}
-      </Button>
-    </div>
   );
 }

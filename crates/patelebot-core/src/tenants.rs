@@ -48,6 +48,16 @@ pub struct TenantTelegram {
     pub require_mention: bool,
 }
 
+/// What a user may do. `Admin` runs the instance (user management, every
+/// project); `Member` sees only what it owns. The bootstrap account is `Admin`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserRole {
+    Admin,
+    #[default]
+    Member,
+}
+
 /// One web tenant (a per-user identity).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tenant {
@@ -60,6 +70,17 @@ pub struct Tenant {
     /// Per-user web token (lowercase hex, no `patelebot:` prefix) — the value in
     /// the tenant's personal link `?token=patelebot:<web_token>`.
     pub web_token: String,
+    /// What this account may do (admin = instance owner).
+    #[serde(default)]
+    pub role: UserRole,
+    /// Argon2id PHC string. `None` = no password set yet (an account that has
+    /// only ever been issued an API token cannot log in to the web console).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hash: Option<String>,
+    /// Force a password change on the next login (true for a freshly created
+    /// account and for any admin-issued reset).
+    #[serde(default)]
+    pub must_change_password: bool,
     /// Optional IM chat (`"channel:chat_id"`) linked to this identity, so the
     /// same person's web + IM resolve to ONE identity. `None` until linked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,6 +215,9 @@ impl TenantRegistry {
             id,
             handle,
             web_token: session_secret::mint(),
+            role: UserRole::Member,
+            password_hash: None,
+            must_change_password: false,
             linked_chat: None,
             telegram: None,
             created_at: Utc::now(),
@@ -219,6 +243,46 @@ impl TenantRegistry {
     /// Resolve a tenant by its identity id.
     pub fn by_id(&self, id: &str) -> Option<&Tenant> {
         self.tenants.iter().find(|t| t.id == id)
+    }
+
+    /// Resolve by LOGIN NAME (case-insensitive `handle`).
+    pub fn by_handle(&self, handle: &str) -> Option<&Tenant> {
+        let want = handle.trim().to_ascii_lowercase();
+        self.tenants
+            .iter()
+            .find(|t| t.handle.to_ascii_lowercase() == want)
+    }
+
+    /// Whether a handle is already used by another account (`except` = the id
+    /// being renamed, if any).
+    pub fn handle_taken(&self, handle: &str, except: Option<&str>) -> bool {
+        let want = handle.trim().to_ascii_lowercase();
+        self.tenants
+            .iter()
+            .any(|t| Some(t.id.as_str()) != except && t.handle.to_ascii_lowercase() == want)
+    }
+
+    /// Set (or clear) one account's password hash + the forced-change flag.
+    pub fn set_password(&mut self, id: &str, hash: Option<String>, must_change: bool) -> bool {
+        match self.tenants.iter_mut().find(|t| t.id == id) {
+            Some(t) => {
+                t.password_hash = hash;
+                t.must_change_password = must_change;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Set one account's role.
+    pub fn set_role(&mut self, id: &str, role: UserRole) -> bool {
+        match self.tenants.iter_mut().find(|t| t.id == id) {
+            Some(t) => {
+                t.role = role;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Replace one tenant's web token and return the newly minted secret.

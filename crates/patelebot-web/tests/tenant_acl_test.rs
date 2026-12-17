@@ -122,40 +122,11 @@ async fn tenant_token_keeps_only_user_management_and_global_im_admin_only() {
     let r = c
         .post(format!("http://{addr}/api/v1/users"))
         .header("Authorization", format!("Bearer patelebot:{tenant_tok}"))
-        .json(&serde_json::json!({"handle": "bob"}))
+        .json(&serde_json::json!({"username": "bob", "password": "a-good-secret"}))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 403, "tenant can't create users");
-
-    // v0.8.20 F3: the admin can RE-REVEAL a tenant's personal login link (a
-    // separate admin-gated route, so the list still strips the token); a tenant
-    // cannot reach it.
-    let link: serde_json::Value = c
-        .get(format!("http://{addr}/api/v1/users/{}/link", tenant.id))
-        .header("Authorization", format!("Bearer patelebot:{ADMIN_HEX}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(
-        link["personal_link"],
-        serde_json::json!(format!("/?token=patelebot:{tenant_tok}")),
-        "admin re-reveals the tenant's personal link",
-    );
-    let r = c
-        .get(format!("http://{addr}/api/v1/users/{}/link", tenant.id))
-        .header("Authorization", format!("Bearer patelebot:{tenant_tok}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        r.status(),
-        403,
-        "a tenant can't reveal links via the admin route",
-    );
 
     // `/api/v1/me` reflects the caller's identity (the SPA branches on it).
     let me_admin: serde_json::Value = c
@@ -314,12 +285,10 @@ async fn admin_404s_on_ghost_slug_but_reaches_registered_orphan() {
     );
 }
 
-/// v0.8.20 ownership-leak fix: the session cookie (the CURRENT login) must win
-/// over a STALE `Authorization: Bearer` the SPA fetch shim still injects from a
-/// prior admin login. Before the fix, `auth_layer` checked the header FIRST, so
-/// a cached admin Bearer outranked the fresh tenant cookie → the tenant's new
-/// projects were stamped `user:web-api` (admin pool) instead of `user:<tenant>`
-/// and vanished from the tenant's own list. Now: shim → cookie → header.
+/// The browser's SESSION (the current login) must win over a stale
+/// `Authorization: Bearer` a script or an old client still sends. With accounts
+/// the cookie carries an opaque session token, so the store — not the token
+/// string — decides who the tab is.
 #[tokio::test]
 async fn session_cookie_beats_stale_bearer_header() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -329,17 +298,17 @@ async fn session_cookie_beats_stale_bearer_header() {
     let mut reg = TenantRegistry::default();
     let tenant = reg.add("alice");
     reg.save(&paths.users_dir()).unwrap();
-    let tenant_tok = tenant.web_token.clone();
 
     let state = AppState::with_auth(paths, AuthState::enabled(ADMIN_HEX.into()));
+    // A real login for alice, minted before the server starts.
+    let session = state.auth.sessions.create(&tenant.id);
     let addr = spawn(state).await;
     let c = client();
 
-    // The leak scenario: a fresh tenant cookie + a STALE admin Bearer. The
-    // cookie (the current login) must win → identity resolves to the tenant.
+    // Fresh tenant session + a STALE admin Bearer: the session wins.
     let me: serde_json::Value = c
         .get(format!("http://{addr}/api/v1/me"))
-        .header("Cookie", format!("patelebot_token={tenant_tok}"))
+        .header("Cookie", format!("patelebot_session={session}"))
         .header("Authorization", format!("Bearer patelebot:{ADMIN_HEX}"))
         .send()
         .await
@@ -350,15 +319,15 @@ async fn session_cookie_beats_stale_bearer_header() {
     assert_eq!(
         me["is_admin"],
         serde_json::json!(false),
-        "the fresh tenant cookie must beat a stale admin Bearer",
+        "the tenant's session must beat a stale admin Bearer",
     );
     assert_eq!(me["handle"], serde_json::json!("alice"));
 
-    // `/auth/token` (used by the SPA to re-scope its Bearer) returns the COOKIE
-    // identity's token, not the stale header's → the SPA heals to the tenant.
+    // Account endpoints act on the SESSION's account even when a stale bearer is
+    // present: rotating issues the tenant's token, never the admin's.
     let tok: serde_json::Value = c
-        .get(format!("http://{addr}/api/v1/auth/token"))
-        .header("Cookie", format!("patelebot_token={tenant_tok}"))
+        .post(format!("http://{addr}/api/v1/auth/token"))
+        .header("Cookie", format!("patelebot_session={session}"))
         .header("Authorization", format!("Bearer patelebot:{ADMIN_HEX}"))
         .send()
         .await
@@ -366,13 +335,13 @@ async fn session_cookie_beats_stale_bearer_header() {
         .json()
         .await
         .unwrap();
-    assert_eq!(
-        tok["wire_token"],
-        serde_json::json!(format!("patelebot:{tenant_tok}")),
-        "auth/token reflects the cookie identity, not the stale Bearer",
+    let wire = tok["wire_token"].as_str().unwrap_or_default().to_string();
+    assert!(
+        wire.starts_with("patelebot:") && wire != format!("patelebot:{ADMIN_HEX}"),
+        "the rotated token belongs to the session's account: {tok}",
     );
 
-    // Fallback intact: a Bearer with NO cookie still resolves (API / iOS-PWA).
+    // Fallback intact: a Bearer with NO cookie still resolves (scripts / CLI).
     let me_bearer: serde_json::Value = c
         .get(format!("http://{addr}/api/v1/me"))
         .header("Authorization", format!("Bearer patelebot:{ADMIN_HEX}"))

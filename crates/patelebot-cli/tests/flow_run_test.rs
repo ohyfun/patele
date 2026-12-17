@@ -181,7 +181,7 @@ impl Sandbox {
         // harmless, but a panic between spawn and a late flag leaks a daemon
         // into every later test on the box.
         self.daemon_started = true;
-        let started = self.json(&["start", "--json", "--web-bind", &bind, "--no-clipboard"]);
+        let started = self.json(&["start", "--json", "--web-bind", &bind]);
         assert!(
             started["status"] == "started" || started["status"] == "alreadyRunning",
             "daemon did not start: {started}",

@@ -1696,3 +1696,30 @@ html.dark {
 .ctx-spin { animation: ctx-spin 1s linear infinite; }
 @media (prefers-reduced-motion: reduce) { .ctx-spin { animation: none; opacity: .5; } }
 @media (max-width: 1100px) { .ctx-panel { width: 320px; } }
+
+/* ============ AUTH (login / forced password change) ============ */
+.auth-screen {
+  min-height: 100vh; display: flex; align-items: center; justify-content: center;
+  padding: 24px; background: var(--bg);
+}
+.auth-card {
+  width: 100%; max-width: 380px; display: flex; flex-direction: column; gap: 14px;
+  padding: 26px 24px; border-radius: 14px;
+  background: var(--bg-card, var(--bg-soft));
+  border: 1px solid var(--border);
+}
+.auth-brand { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 4px; }
+.auth-brand h1 { font-size: 17px; font-weight: 600; color: var(--text); }
+.auth-brand p { margin-top: 4px; font-size: 12px; line-height: 1.6; color: var(--text-muted); }
+.auth-mark { width: 28px; height: 28px; flex: none; color: var(--ink); }
+.auth-field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--text-secondary); }
+.auth-field input {
+  height: 36px; padding: 0 10px; border-radius: 8px; font-size: 13.5px;
+  background: var(--bg); border: 1px solid var(--border); color: var(--text);
+}
+.auth-field input:focus { outline: none; border-color: var(--accent, var(--ink)); }
+.auth-error { font-size: 12px; color: var(--red-text); }
+.auth-submit { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 38px; }
+.auth-submit svg { width: 15px; height: 15px; }
+.spin { animation: auth-spin 1s linear infinite; }
+@keyframes auth-spin { to { transform: rotate(360deg); } }

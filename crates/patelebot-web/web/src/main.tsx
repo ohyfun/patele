@@ -12,8 +12,6 @@
 
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-// Imported first so the URL `?token=` capture runs before any fetch.
-import "./lib/token";
 import { BrowserRouter } from "react-router-dom";
 import App from "./App";
 import { ToastBusBridge, ToastProvider } from "./components/Toasts";

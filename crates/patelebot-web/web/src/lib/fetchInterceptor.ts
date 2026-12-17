@@ -1,53 +1,28 @@
-// V0.3.2 F59 — dropped the `connectionState.ts` integration along with
-// `DisconnectBanner.tsx` (both AoE-era orphans with no patelebot SPA
-// consumer). 5xx and network errors now always surface as toasts;
-// connection-down de-duplication is V0.4 work if the toast spam ever
-// becomes a real problem.
+// Global fetch error surface: 5xx and network failures become toasts, and a 401
+// on any `/api/*` call (other than the login call itself) means the session is
+// gone — one event, so the shell can show the login form.
 
 import { reportError } from "./toastBus";
-import { clearToken, getToken, saveToken } from "./token";
 import { BACKGROUND_REQUEST_HEADER } from "./backgroundRequest";
 
-/** Dispatched on `window` when the auth token is rejected or missing. App.tsx
- *  listens for this to show the token entry page instead of just a toast. */
-export const TOKEN_EXPIRED_EVENT = "aoe:token-expired";
+/** Dispatched on `window` when a `/api/*` call comes back 401 — the session is
+ *  gone (restart with a cleared store, revoked login, …). App.tsx listens and
+ *  swaps the shell for the login form. */
+export const AUTH_REQUIRED_EVENT = "patelebot:auth-required";
 
-/** Dispatched on `window` when the token is valid but the passphrase login
- *  session is missing or expired. App.tsx listens to show the LoginPage
- *  instead of the TokenEntryPage, so a valid token isn't wrongly cleared. */
-export const LOGIN_REQUIRED_EVENT = "aoe:login-required";
-
-/** Classify a 401 body as `login_required` or `unauthorized`. Clones the
- *  response so downstream readers (fetchJson, etc.) can still parse the
- *  body. Non-401 returns null. */
-export async function classifyAuthError(
-  res: Response,
-): Promise<"login_required" | "unauthorized" | null> {
-  if (res.status !== 401) return null;
-  try {
-    const data = (await res.clone().json()) as { error?: unknown };
-    if (data && data.error === "login_required") return "login_required";
-  } catch {
-    // Body wasn't JSON or already consumed; fall through to unauthorized.
-  }
-  return "unauthorized";
-}
+/** Path of the login call: its 401 means "wrong password", which belongs in the
+ *  form, not in a global re-login sweep. */
+const LOGIN_PATH = "/api/v1/auth/login";
 
 /**
  * Install a global fetch wrapper that:
- * 1. Injects `Authorization: Bearer <token>` when we have a stored token.
- *    The PWA needs this because iOS `start_url` strips the `?token=` query
- *    param on home-screen relaunch, and cookies can be lost across the
- *    Safari→standalone context switch.
- * 2. Reads `X-Aoe-Token` from same-origin responses and updates localStorage,
- *    so PWA clients stay in sync when the server rotates the token (the
- *    cookie flow gets this via `Set-Cookie`).
- * 3. Clears the stored token on 401 from `/api/*` so the PWA doesn't keep
- *    re-sending a dead token and wedging the user into a silent loop.
- * 4. Surfaces 5xx responses and network failures as user-visible toasts.
- *    4xx is intentionally silent because many endpoints treat client errors
- *    as part of normal validation (e.g. the wizard filesystem browser 400s
- *    on invalid paths while typing).
+ * 1. Reports 5xx and network failures as toasts (4xx stays silent: many
+ *    endpoints use it for ordinary validation).
+ * 2. Turns a 401 on any OTHER `/api/*` call into ONE `AUTH_REQUIRED_EVENT`, so
+ *    the shell can show the login form instead of a half-broken screen.
+ *
+ * There is no token to inject: the browser login is an HttpOnly session cookie,
+ * which `credentials: "same-origin"` (set by the API helpers) carries on its own.
  *
  * Safe to call multiple times; only the first call installs the wrapper.
  */
@@ -68,28 +43,16 @@ export function installFetchErrorToasts(): void {
           : input.url;
     const path = toPath(rawUrl);
     const isApi = path.startsWith("/api/");
-    const sameOrigin = isSameOrigin(rawUrl);
-
-    const patchedInit = attachAuthHeader(sameOrigin, init);
     // SSE streams (createAuthedEventSource) retry with backoff and surface
     // their own lastError — toasting every 5xx/network blip on reconnect
-    // would spam the user (up to 7 session + 7 agents retries).
-    const isEventStream = acceptIsEventStream(patchedInit);
-    const isBackground = requestIsBackground(patchedInit);
+    // would spam the user.
+    const isEventStream = acceptIsEventStream(init);
+    const isBackground = requestIsBackground(init);
 
     try {
-      const res = await original(input, patchedInit);
-      if (sameOrigin) {
-        const rotated = res.headers.get("x-aoe-token");
-        if (rotated) saveToken(rotated);
-      }
-      if (res.status === 401 && isApi) {
-        const authError = await classifyAuthError(res);
-        if (authError === "login_required") {
-          handleLoginRequired();
-        } else {
-          handleTokenAuthFailure();
-        }
+      const res = await original(input, init);
+      if (res.status === 401 && isApi && path !== LOGIN_PATH) {
+        handleAuthRequired();
       }
       if (isApi && res.status >= 500 && !isEventStream && !isBackground) {
         reportError(`Server error ${res.status} from ${path}`);
@@ -104,9 +67,7 @@ export function installFetchErrorToasts(): void {
         throw err;
       }
       if (isApi && !isEventStream && !isBackground) {
-        reportError(
-          `Network error contacting ${path}. Check your connection.`,
-        );
+        reportError(`Network error contacting ${path}. Check your connection.`);
       }
       throw err;
     }
@@ -121,8 +82,7 @@ export function requestIsBackground(init: RequestInit | undefined): boolean {
   return new Headers(init.headers).get(BACKGROUND_REQUEST_HEADER) === "1";
 }
 
-/** True when the request asks for an SSE body (`Accept: text/event-stream`).
- *  Used to suppress reconnect toast spam from long-lived event streams. */
+/** True when the request asks for an SSE body (`Accept: text/event-stream`). */
 function acceptIsEventStream(init: RequestInit | undefined): boolean {
   if (!init?.headers) return false;
   const headers = new Headers(init.headers);
@@ -130,59 +90,17 @@ function acceptIsEventStream(init: RequestInit | undefined): boolean {
   return accept.includes("text/event-stream");
 }
 
-// 401 with no `login_required` body: token is dead, missing, or revoked.
-// Clear localStorage (idempotent if no token) and show the token entry
-// page. Dedupe so a burst of concurrent 401s produces one event.
-let tokenExpiredDispatched = false;
-function handleTokenAuthFailure(): void {
-  clearToken();
-  if (tokenExpiredDispatched) return;
-  tokenExpiredDispatched = true;
-  window.dispatchEvent(new CustomEvent(TOKEN_EXPIRED_EVENT));
+// Dedupe so a burst of concurrent 401s produces one event.
+let authRequiredDispatched = false;
+function handleAuthRequired(): void {
+  if (authRequiredDispatched) return;
+  authRequiredDispatched = true;
+  window.dispatchEvent(new CustomEvent(AUTH_REQUIRED_EVENT));
 }
 
-// On 401 `login_required` the token is fine; only the second factor is
-// missing. Don't clear the token. Dedupe so a burst of concurrent 401s
-// produces one event.
-let loginRequiredDispatched = false;
-function handleLoginRequired(): void {
-  if (loginRequiredDispatched) return;
-  loginRequiredDispatched = true;
-  window.dispatchEvent(new CustomEvent(LOGIN_REQUIRED_EVENT));
-}
-
-/** Reset the dedup flags so a new 401 after re-authentication will be
- *  caught again. Called when the user submits a new token or completes
- *  the passphrase login. */
-export function resetTokenExpired(): void {
-  tokenExpiredDispatched = false;
-  loginRequiredDispatched = false;
-}
-
-// Inject Authorization header without clobbering anything the caller set.
-// Skips cross-origin URLs so we never leak the token off-site.
-function attachAuthHeader(
-  sameOrigin: boolean,
-  init: RequestInit | undefined,
-): RequestInit | undefined {
-  if (!sameOrigin) return init;
-  const token = getToken();
-  if (!token) return init;
-
-  const headers = new Headers(init?.headers);
-  if (!headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-  return { ...(init ?? {}), headers };
-}
-
-function isSameOrigin(url: string): boolean {
-  if (url.startsWith("/")) return true;
-  try {
-    return new URL(url, window.location.origin).origin === window.location.origin;
-  } catch {
-    return false;
-  }
+/** Reset the dedup flag after a successful login, so a LATER 401 is caught. */
+export function resetAuthRequired(): void {
+  authRequiredDispatched = false;
 }
 
 /** Normalize any fetch input to a pathname so `/api/` checks work regardless

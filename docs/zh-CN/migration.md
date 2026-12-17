@@ -11,6 +11,20 @@
 - **CLI**：移除 `--dsh-web-bind`、relay/DSH 参数以及 `dsh-plugins/` 伴生插件包。
 - **环境变量**：只保留 `PATELEBOT_PI_BIN` 作为 agent 二进制覆盖；其它 `*_BIN` 与 vendor 专属变量被忽略。
 
+### 1.1 Web 控制台登录（账号密码，不再是 token）
+
+控制台不再用「粘贴 token」登录。
+
+- **用用户名 + 密码登录。** 全新部署会创建 `patele` / `patele`，首次登录强制改密码。密码以 Argon2id 哈希存储，
+  浏览器只持有 HttpOnly 会话 cookie（7 天）——`localStorage` 里不再存 token，`?token=…` 链接也不再能登录。
+- **`?token=…` 链接失效**：请打开 daemon 打印的 Web 地址，用账号登录。
+- **`~/.patelebot/secrets/web-token` 现在只是「管理员 API 令牌」**（脚本 / CLI 用），不是浏览器登录凭据。
+  首次启动会把它采纳为初始管理员的 API 令牌，已有脚本无需改动；每个账号都可以在
+  **设置 → 账号** 里自行生成/撤销自己的 API 令牌。
+- **不再有「个人登录链接」**：账号在 **设置 → 管理员 → 用户管理** 里创建（用户名 + 交接密码 + 角色），
+  对方首次登录必须改密码。
+- **角色**：`admin` 管理用户、可见全部项目；`member` 只看自己创建的项目与会话。
+
 ## 2. Home 目录
 
 - 当前 home：`~/.patelebot`（可用 `PATELEBOT_HOME` 覆盖）。

@@ -54,6 +54,13 @@ async fn spawn(state: AppState) -> SocketAddr {
 /// edit is the point (it makes silent drift impossible).
 fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
     [
+        // Account logins (password -> session cookie) + personal API tokens.
+        ("POST", "/api/v1/auth/login"),
+        ("POST", "/api/v1/auth/logout"),
+        ("GET", "/api/v1/auth/me"),
+        ("POST", "/api/v1/auth/password"),
+        ("POST", "/api/v1/auth/token"),
+        ("DELETE", "/api/v1/auth/token"),
         ("GET", "/api/v1/capabilities"),
         // Spawn-tuning discovery: per-vendor model ids + effort ladders.
         ("GET", "/api/v1/models"),
@@ -74,7 +81,7 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         ("GET", "/api/v1/users"),
         ("DELETE", "/api/v1/users/{id}"),
         // v0.8.20 F3 — admin re-reveals a tenant's personal login link.
-        ("GET", "/api/v1/users/{id}/link"),
+        ("POST", "/api/v1/users/{id}/password"),
         // v0.8.20 F2 — per-user IM bot config (self-serve + admin).
         ("PUT", "/api/v1/me/im"),
         // The caller's own bots, masked (same shape as GET /config/im).

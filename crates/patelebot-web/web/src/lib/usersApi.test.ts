@@ -46,25 +46,30 @@ describe("usersApi", () => {
     expect(got[0].handle).toBe("alice");
   });
 
-  it("createUser POSTs /api/v1/users with a JSON {handle} body", async () => {
+  it("createUser POSTs the account shape {username, password, role}", async () => {
     const fetchMock = vi.mocked(globalThis.fetch);
     fetchMock.mockResolvedValueOnce(
       jsonResponse(201, {
-        tenant: { id: "u2", handle: "bob", linked_chat: null, created_at: "x" },
-        personal_link: "/?token=patelebot:deadbeef",
+        id: "u2",
+        username: "bob",
+        role: "member",
+        must_change_password: true,
+        has_api_token: true,
+        linked_chat: null,
+        created_at: "x",
       }),
     );
-    const got = await createUser("bob");
+    const got = await createUser("bob", "handover-secret", "member");
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/v1/users",
       expect.objectContaining({
         method: "POST",
         credentials: "same-origin",
-        body: JSON.stringify({ handle: "bob" }),
+        body: JSON.stringify({ username: "bob", password: "handover-secret", role: "member" }),
       }),
     );
-    expect(got.personal_link).toContain("patelebot:");
-    expect(got.tenant.handle).toBe("bob");
+    expect(got.username).toBe("bob");
+    expect(got.must_change_password).toBe(true);
   });
 
   it("deleteUser DELETEs /api/v1/users/{id}", async () => {

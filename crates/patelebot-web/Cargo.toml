@@ -56,6 +56,9 @@ serde_json.workspace = true
 # sha256 the MCP `status` vendor panel does for the same file. (Was dev-only
 # for the marketplace test fixture; the routes now need it at runtime.)
 sha2 = { workspace = true }
+# Account logins: Argon2id PHC hashes for stored passwords (never plaintext,
+# never a fast hash). Pure Rust, no system deps.
+argon2 = "0.5"
 # V0.5.0 F96 — Agent Teams `.claude/agents/<agentType>.md` frontmatter
 # parsing (Anthropic teammate definitions). `subagent_resolver` splits
 # `--- yaml --- body` and feeds the front block through `serde_yaml`.

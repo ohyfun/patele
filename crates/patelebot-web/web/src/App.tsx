@@ -5,11 +5,12 @@
 //   /settings/:tab?  → 设置 (运维总览/接入/通用/账号/管理员)
 // Legacy flat routes redirect to the current IA so old deep links keep working.
 
-import { useEffect } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import ChatConsole from "./pages/ChatConsole";
-import { TokenEntryPage } from "./components/TokenEntryPage";
-import { useAuthState } from "./hooks/useAuthState";
+import { ChangePasswordPage, LoginPage } from "./pages/LoginPage";
+import { fetchMe } from "./lib/authApi";
+import { AUTH_REQUIRED_EVENT } from "./lib/fetchInterceptor";
 import { useWebSettings } from "./hooks/useWebSettings";
 
 /** Keep the `<html>` `.dark` class in sync with the chosen theme (light is
@@ -26,12 +27,72 @@ function useThemeClass() {
   }, [settings.theme]);
 }
 
-/** When the backend says auth is required AND a 401 has been observed on any
- *  /api/* call, swap the entire SPA shell for the token entry page. */
-function TokenEntryGate({ children }: { children: React.ReactNode }) {
-  const { authRequired, saw401 } = useAuthState();
-  if (authRequired && saw401) {
-    return <TokenEntryPage />;
+/** The console is behind an account login.
+ *
+ * Boot asks who we are (`/auth/me`); the answer decides between three states —
+ * signed in, must-change-password (the daemon 403s every data route until it is
+ * done), and signed out. A 401 observed later on any `/api/*` call dispatches
+ * `AUTH_REQUIRED_EVENT`, which drops the shell back to the login form instead of
+ * leaving the user in a half-broken screen.
+ */
+type Gate = "probing" | "login" | "change" | "ready";
+
+function AuthGate({ children }: { children: React.ReactNode }) {
+  const [gate, setGate] = useState<Gate>("probing");
+  const [forced, setForced] = useState(false);
+  const { settings } = useWebSettings();
+
+  // The gate a probe result implies (pure, so the boot effect stays an effect).
+  const applyProbe = useCallback(
+    (res: Awaited<ReturnType<typeof fetchMe>>) => {
+      if (res.ok) {
+        setForced(res.me.must_change_password === true);
+        setGate(res.me.must_change_password ? "change" : "ready");
+        return;
+      }
+      const forcedNow = res.failure.kind === "password_change_required";
+      setForced(forcedNow);
+      setGate(forcedNow ? "change" : "login");
+    },
+    [],
+  );
+
+  /** Re-probe from an event handler (after login / after the change). */
+  const probe = useCallback(() => {
+    setGate("probing");
+    void fetchMe().then(applyProbe);
+  }, [applyProbe]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchMe().then((res) => {
+      if (!cancelled) applyProbe(res);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [applyProbe]);
+
+  useEffect(() => {
+    const onAuthRequired = () => setGate((current) => (current === "ready" ? "login" : current));
+    window.addEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+    return () => window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+  }, []);
+
+  if (gate === "probing") {
+    return (
+      <div className="auth-screen" data-testid="auth-probing">
+        <div className="auth-card">
+          <p>…</p>
+        </div>
+      </div>
+    );
+  }
+  if (gate === "login") {
+    return <LoginPage lang={settings.language} onSignedIn={probe} />;
+  }
+  if (gate === "change") {
+    return <ChangePasswordPage lang={settings.language} forced={forced} onChanged={probe} />;
   }
   return <>{children}</>;
 }
@@ -39,7 +100,7 @@ function TokenEntryGate({ children }: { children: React.ReactNode }) {
 export default function App() {
   useThemeClass();
   return (
-    <TokenEntryGate>
+    <AuthGate>
       <Routes>
         <Route path="/" element={<ChatConsole />} />
         <Route path="/chat" element={<Navigate to="/" replace />} />
@@ -59,6 +120,6 @@ export default function App() {
         <Route path="/agents" element={<Navigate to="/" replace />} />
         <Route path="*" element={<ChatConsole />} />
       </Routes>
-    </TokenEntryGate>
+    </AuthGate>
   );
 }

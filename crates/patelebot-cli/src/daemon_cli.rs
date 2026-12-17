@@ -97,7 +97,6 @@ pub struct LauncherFlags {
     pub web_bind: String,
     pub web_no_auth: bool,
     pub web_token_file: Option<PathBuf>,
-    pub no_clipboard: bool,
 }
 
 impl Default for LauncherFlags {
@@ -108,7 +107,6 @@ impl Default for LauncherFlags {
             web_bind: DEFAULT_WEB_BIND.to_string(),
             web_no_auth: false,
             web_token_file: None,
-            no_clipboard: false,
         }
     }
 }
@@ -136,9 +134,6 @@ pub(crate) fn daemon_run_argv(flags: &LauncherFlags) -> Result<Vec<String>> {
     if let Some(path) = &flags.web_token_file {
         args.push("--web-token-file".to_string());
         args.push(path.display().to_string());
-    }
-    if flags.no_clipboard {
-        args.push("--no-clipboard".to_string());
     }
     Ok(args)
 }
@@ -222,19 +217,14 @@ fn web_console_line(
     if flags.web_no_auth {
         return Some(format!("web console: http://{host}:{port}/"));
     }
+    // The console signs in with an ACCOUNT; the token file is only the admin
+    // API credential for scripts, so it never rides in the printed URL.
     let token_path = flags
         .web_token_file
         .clone()
         .unwrap_or_else(|| patelebot_web::token::default_token_path(paths));
-    if let Ok(hex) = patelebot_web::token::load_existing(&token_path) {
-        Some(format!(
-            "web console: http://{host}:{port}/?token=patelebot:{hex}"
-        ))
-    } else {
-        Some(format!(
-            "web console: http://{host}:{port}/  (run `patelebot status` for the tokenized login link)"
-        ))
-    }
+    let _ = patelebot_web::token::load_existing(&token_path);
+    Some(format!("web console: http://{host}:{port}/"))
 }
 
 fn format_project_line(outcome: &crate::commands::StartProjectOutcome) -> Option<String> {
@@ -1000,7 +990,6 @@ mod tests {
             web_bind: "127.0.0.1:9000".to_string(),
             web_no_auth: true,
             web_token_file: Some(PathBuf::from("/tmp/tok")),
-            no_clipboard: true,
         };
         let argv = daemon_run_argv(&flags).unwrap();
         assert_eq!(
@@ -1015,7 +1004,6 @@ mod tests {
             "--web-no-auth",
             "--web-token-file",
             "/tmp/tok",
-            "--no-clipboard",
         ] {
             assert!(
                 argv.iter().any(|a| a == expected),

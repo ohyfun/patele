@@ -270,14 +270,7 @@ fn start_is_the_launcher_and_returns_without_leaving_a_foreground_process() {
     // Now `start` is the launcher, so the invoked process exits on its
     // own once the detached daemon is ready, and `patelebot stop` works.
     let sb = Sandbox::new();
-    let started = sb.json(&[
-        "start",
-        "--json",
-        "--web-bind",
-        "127.0.0.1:0",
-        "--no-imd",
-        "--no-clipboard",
-    ]);
+    let started = sb.json(&["start", "--json", "--web-bind", "127.0.0.1:0", "--no-imd"]);
     assert_eq!(started["status"], "started", "{started}");
     let pid = started["pid"].as_u64().expect("pid");
 
@@ -315,14 +308,7 @@ fn started_means_the_advertised_mcp_endpoint_already_accepts() {
         .port();
     let bind = format!("127.0.0.1:{port}");
     let out = sb
-        .command(&[
-            "start",
-            "--json",
-            "--web-bind",
-            &bind,
-            "--no-imd",
-            "--no-clipboard",
-        ])
+        .command(&["start", "--json", "--web-bind", &bind, "--no-imd"])
         .env("PATELEBOT_TEST_WEB_PREBIND_DELAY_MS", "1500")
         .output()
         .expect("run patelebot start");
@@ -353,14 +339,7 @@ fn start_auto_registers_cwd_project_and_skips_home() {
 
     // First `patelebot daemon start` inside a project directory registers it and boots the daemon.
     let first = sb
-        .command(&[
-            "daemon",
-            "start",
-            "--web-bind",
-            "127.0.0.1:0",
-            "--no-imd",
-            "--no-clipboard",
-        ])
+        .command(&["daemon", "start", "--web-bind", "127.0.0.1:0", "--no-imd"])
         .current_dir(&app_one)
         .output()
         .expect("run patelebot daemon start in app_one");
@@ -383,14 +362,7 @@ fn start_auto_registers_cwd_project_and_skips_home() {
     // Running `patelebot daemon start` in a second repo while the daemon is already up
     // registers the second repo without restarting the daemon.
     let second = sb
-        .command(&[
-            "daemon",
-            "start",
-            "--web-bind",
-            "127.0.0.1:0",
-            "--no-imd",
-            "--no-clipboard",
-        ])
+        .command(&["daemon", "start", "--web-bind", "127.0.0.1:0", "--no-imd"])
         .current_dir(&app_two)
         .output()
         .expect("run patelebot daemon start in app_two");
@@ -406,14 +378,7 @@ fn start_auto_registers_cwd_project_and_skips_home() {
 
     // Running `patelebot daemon start` in `$HOME` never registers `$HOME` as a project.
     let in_home = sb
-        .command(&[
-            "daemon",
-            "start",
-            "--web-bind",
-            "127.0.0.1:0",
-            "--no-imd",
-            "--no-clipboard",
-        ])
+        .command(&["daemon", "start", "--web-bind", "127.0.0.1:0", "--no-imd"])
         .current_dir(&sb.home)
         .output()
         .expect("run patelebot daemon start in $HOME");

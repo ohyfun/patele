@@ -24,8 +24,7 @@ import { copyText } from "../lib/clipboard";
 import { makeT, type Lang } from "../lib/i18n";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useMe } from "../hooks/useMe";
-import { clearToken, getToken, saveToken } from "../lib/token";
-import { resetToken } from "../lib/meApi";
+import { issueApiToken, logout as apiLogout, revokeApiToken } from "../lib/authApi";
 import { toastBus } from "../lib/toastBus";
 
 export type SettingsTab = "ops" | "access" | "general" | "account" | "admin";
@@ -265,55 +264,69 @@ export function AccountPanel({
 }) {
   const t = makeT(lang);
   const initial = ((displayName || "").trim() || handle || "C").slice(0, 1).toUpperCase();
-  // v0.8.24 — self-serve web-token reset: two-step inline confirm
-  // (arm → confirm), then store the NEW token locally at once (the old one
-  // is already dead server-side; the fetch interceptor picks the new Bearer
-  // up on the next request — session uninterrupted, no re-login).
-  const [resetArmed, setResetArmed] = useState(false);
-  const [resetBusy, setResetBusy] = useState(false);
-  const [, setTokenBump] = useState(0);
-  const doReset = async () => {
-    if (!resetArmed) {
-      setResetArmed(true);
-      return;
-    }
-    setResetBusy(true);
+  // The browser login is a session cookie (not a token in this page). What CAN
+  // be managed here is the account's PERSONAL API token — the credential
+  // scripts and the CLI use. It is shown once, when issued.
+  const [tokenBusy, setTokenBusy] = useState(false);
+  const [revealed, setRevealed] = useState<string | null>(null);
+  const [revokeArmed, setRevokeArmed] = useState(false);
+
+  const doIssue = async () => {
+    setTokenBusy(true);
     try {
-      const { wire_token } = await resetToken();
-      saveToken(wire_token);
-      setTokenBump((n) => n + 1); // re-render the masked token field
-      toastBus.handler?.info(
-        lang === "en"
-          ? "Web token rotated — this browser already uses the new one."
-          : "web token 已重置 —— 本浏览器已自动换用新 token,无需重登。",
-      );
-    } catch (e) {
-      if (!(e instanceof Error && e.message === "UNAUTHENTICATED")) {
-        toastBus.handler?.error(
-          `${lang === "en" ? "Reset failed" : "重置失败"}: ${e instanceof Error ? e.message : "unknown"}`,
+      const res = await issueApiToken();
+      if (res.ok) {
+        setRevealed(res.wireToken);
+        toastBus.handler?.info(
+          lang === "en"
+            ? "New API token issued — copy it now, it is shown once."
+            : "已生成新的 API 令牌 —— 只显示这一次,请立即复制。",
         );
+      } else {
+        toastBus.handler?.error(res.message);
       }
     } finally {
-      setResetBusy(false);
-      setResetArmed(false);
+      setTokenBusy(false);
     }
   };
-  const logout = () => {
-    clearToken();
-    if (typeof window !== "undefined") window.location.reload();
-  };
-  const copyToken = () => {
-    const token = getToken();
-    if (!token) {
-      toastBus.handler?.info(lang === "en" ? "No token stored in this browser" : "本浏览器未存 token");
+
+  const doRevoke = async () => {
+    if (!revokeArmed) {
+      setRevokeArmed(true);
       return;
     }
-    void copyText(token).then((ok) =>
+    setRevokeArmed(false);
+    setTokenBusy(true);
+    try {
+      const res = await revokeApiToken();
+      if (res.ok) {
+        setRevealed(null);
+        toastBus.handler?.info(
+          lang === "en" ? "API token revoked." : "API 令牌已撤销。",
+        );
+      } else {
+        toastBus.handler?.error(res.message);
+      }
+    } finally {
+      setTokenBusy(false);
+    }
+  };
+
+  const copyRevealed = () => {
+    if (!revealed) return;
+    void copyText(revealed).then((ok) =>
       ok
-        ? toastBus.handler?.info(lang === "en" ? "Token copied" : "token 已复制")
+        ? toastBus.handler?.info(lang === "en" ? "Copied" : "已复制")
         : toastBus.handler?.error(lang === "en" ? "Copy failed" : "复制失败"),
     );
   };
+
+  const signOut = () => {
+    void apiLogout().then(() => {
+      if (typeof window !== "undefined") window.location.assign("/app/");
+    });
+  };
+
   return (
     <div data-testid="settings-account" className="flex flex-col gap-5">
       <header>
@@ -365,38 +378,65 @@ export function AccountPanel({
           </div>
         </div>
         <div className="field">
-          <label>{t("accToken")}</label>
-          <input type="password" readOnly value={maskToken(getToken())} data-testid="account-token" />
-          <span className="hint">{t("accTokenHint")}</span>
-          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <button type="button" className="btn ghost mini" onClick={copyToken}>
-              {lang === "en" ? "Copy token" : "复制 token"}
-            </button>
+          <label>{t("accApiToken")}</label>
+          <input
+            type="text"
+            readOnly
+            value={revealed ?? maskToken(null)}
+            data-testid="account-api-token"
+            className="font-mono"
+          />
+          <span className="hint">{t("accApiTokenHint")}</span>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
             <button
               type="button"
-              className={`btn mini ${resetArmed ? "primary" : "ghost"}`}
-              data-testid="account-reset-token"
-              disabled={resetBusy}
-              onClick={() => void doReset()}
+              className="btn ghost mini"
+              data-testid="account-token-issue"
+              disabled={tokenBusy}
+              onClick={() => void doIssue()}
             >
-              {resetBusy
+              {tokenBusy
                 ? lang === "en"
-                  ? "Rotating…"
-                  : "重置中…"
-                : resetArmed
+                  ? "Working…"
+                  : "处理中…"
+                : revealed
                   ? lang === "en"
-                    ? "Confirm reset? (old token dies at once)"
-                    : "确认重置?(旧 token 立即失效)"
+                    ? "Issue another"
+                    : "重新生成"
                   : lang === "en"
-                    ? "Reset token"
-                    : "重置 web token"}
+                    ? "Issue API token"
+                    : "生成 API 令牌"}
             </button>
-            {resetArmed && !resetBusy ? (
+            {revealed ? (
               <button
                 type="button"
                 className="btn ghost mini"
-                data-testid="account-reset-cancel"
-                onClick={() => setResetArmed(false)}
+                data-testid="account-token-copy"
+                onClick={copyRevealed}
+              >
+                {lang === "en" ? "Copy" : "复制"}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className={`btn mini ${revokeArmed ? "primary" : "ghost"}`}
+              data-testid="account-token-revoke"
+              disabled={tokenBusy}
+              onClick={() => void doRevoke()}
+            >
+              {revokeArmed
+                ? lang === "en"
+                  ? "Confirm revoke? scripts stop at once"
+                  : "确认撤销?脚本立即失效"
+                : lang === "en"
+                  ? "Revoke token"
+                  : "撤销令牌"}
+            </button>
+            {revokeArmed ? (
+              <button
+                type="button"
+                className="btn ghost mini"
+                onClick={() => setRevokeArmed(false)}
               >
                 {lang === "en" ? "Cancel" : "取消"}
               </button>
@@ -404,7 +444,7 @@ export function AccountPanel({
           </div>
         </div>
         <div>
-          <button type="button" className="btn ghost" data-testid="account-logout" onClick={logout}>
+          <button type="button" className="btn ghost" data-testid="account-logout" onClick={signOut}>
             {t("logout")}
           </button>
         </div>

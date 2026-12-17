@@ -1,18 +1,17 @@
-//! v0.8.18 档1 — per-user web tenant management (web-first user CRUD).
+//! User management (admin only) — accounts, not tokens.
 //!
-//! - `POST   /api/v1/users`        (admin) → mint a tenant + return its personal link
-//! - `GET    /api/v1/users`        (admin) → list tenants (never the tokens)
-//! - `DELETE /api/v1/users/{id}`   (admin) → remove a tenant
+//! - `GET    /api/v1/users`              → every account (never a password/token)
+//! - `POST   /api/v1/users`              → create `{username, password, role?}`
+//! - `POST   /api/v1/users/{id}/password` → reset a password (forces a change)
+//! - `DELETE /api/v1/users/{id}`         → delete the account + its sessions
 //!
-//! **Admin-gated**: each handler requires the request's [`Identity`] (injected
-//! by [`crate::auth::auth_layer`]) to be the admin/owner (the bootstrap web
-//! token). The runtime user-management WRITE surface lives here on web/REST —
-//! there is deliberately NO `patelebot user` CLI (owner decision: the CLI stays
-//! bootstrap-only; web/IM/REST own runtime writes).
+//! Accounts live one-file-per-user under `~/.patelebot/secrets/users/` (see
+//! `patelebot_core::tenants::Tenant`): the password is an Argon2id hash, the
+//! personal API token is kept for scripts, and the ROLE decides whether the
+//! account runs the instance (`admin`) or only sees what it owns (`member`).
 //!
-//! The per-user **token** is returned ONLY once, at create time, inside the
-//! personal link — it is never re-listed (the admin copies it then). Merged
-//! into the `/api/v1` `OpenApiRouter` so the web-token gate applies.
+//! The runtime user-management surface is web/REST only — there is deliberately
+//! no `patelebot user` CLI (the CLI stays bootstrap-only).
 
 use axum::{
     extract::{Path, Query, State},
@@ -25,15 +24,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
 
-use crate::auth::{deny_non_admin, Identity, TOKEN_PREFIX};
+use crate::auth::{deny_non_admin, Identity};
 use crate::state::AppState;
 
-/// One tenant as the API exposes it — **never** carries the web token (that is
-/// returned once, at create time, in the personal link).
+/// One account as the API exposes it — **never** the password hash and
+/// **never** the API token (that one is shown once, by `/auth/token`).
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct TenantView {
     pub id: String,
-    pub handle: String,
+    pub username: String,
+    /// `admin` (runs the instance) or `member` (sees only what it owns).
+    pub role: &'static str,
+    /// A password change is pending (fresh account / admin reset).
+    pub must_change_password: bool,
+    /// Whether a personal API token exists (the value is never re-listed).
+    pub has_api_token: bool,
     /// Linked IM chat (`"channel:chat_id"`), if any — the same person's IM.
     pub linked_chat: Option<String>,
     pub created_at: String,
@@ -43,7 +48,13 @@ impl From<&Tenant> for TenantView {
     fn from(t: &Tenant) -> Self {
         Self {
             id: t.id.clone(),
-            handle: t.handle.clone(),
+            username: t.handle.clone(),
+            role: match t.role {
+                patelebot_core::tenants::UserRole::Admin => "admin",
+                patelebot_core::tenants::UserRole::Member => "member",
+            },
+            must_change_password: t.must_change_password,
+            has_api_token: !t.web_token.is_empty(),
             linked_chat: t.linked_chat.clone(),
             created_at: t.created_at.to_rfc3339(),
         }
@@ -53,29 +64,26 @@ impl From<&Tenant> for TenantView {
 /// `POST /api/v1/users` body.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateUserForm {
-    pub handle: String,
+    pub username: String,
+    pub password: String,
+    /// `admin` | `member`; absent = `member`.
+    #[serde(default)]
+    pub role: Option<String>,
 }
 
-/// `POST /api/v1/users` response — the new tenant + its **one-time** personal
-/// link (`?token=patelebot:<hex>`). The token is not stored anywhere the admin
-/// can re-read, so the UI must surface this link immediately.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct CreateUserResponse {
-    pub tenant: TenantView,
-    /// Personal entry link — a relative path (`/?token=patelebot:<hex>`) the user
-    /// opens on the web console host to sign in as this tenant.
-    pub personal_link: String,
-}
-
-/// `POST /api/v1/users` — mint a tenant + return its personal link (admin only).
+/// `POST /api/v1/users` — create an account (admin only).
+///
+/// The password is stored as an Argon2id hash and the account is created with
+/// `must_change_password`, so the admin-chosen password is a one-time handover:
+/// the new user is forced to set their own on first login.
 #[utoipa::path(
     post,
     path = "/api/v1/users",
     tag = "users",
-    request_body(content = CreateUserForm, description = "New user `{handle}`"),
+    request_body(content = CreateUserForm, description = "`{username, password, role?}`"),
     responses(
-        (status = 201, description = "Created; `{tenant, personal_link}` (token shown once)", body = CreateUserResponse),
-        (status = 400, description = "Empty handle"),
+        (status = 201, description = "Created account", body = TenantView),
+        (status = 400, description = "Empty username, taken username or weak password"),
         (status = 403, description = "Not the admin/owner"),
         (status = 500, description = "Registry write failed"),
     ),
@@ -88,17 +96,58 @@ pub(crate) async fn handle_create_user(
     if let Some(deny) = deny_non_admin(&identity) {
         return deny;
     }
-    if form.handle.trim().is_empty() {
+    let username = form.username.trim().to_string();
+    if username.is_empty() || username.chars().count() > 32 {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "handle must not be empty"})),
+            Json(json!({"error": "username must be 1-32 characters"})),
         )
             .into_response();
     }
+    if !username
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "username may contain letters, digits, dot, dash, underscore"})),
+        )
+            .into_response();
+    }
+    if let Some(problem) = crate::accounts::password_problem(&username, &form.password) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": problem}))).into_response();
+    }
+    let role = match form.role.as_deref() {
+        None | Some("") | Some("member") => patelebot_core::tenants::UserRole::Member,
+        Some("admin") => patelebot_core::tenants::UserRole::Admin,
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("unknown role `{other}`")})),
+            )
+                .into_response()
+        }
+    };
     let path = app.paths.users_dir();
     let mut reg = TenantRegistry::load(&path);
-    let tenant = reg.add(&form.handle);
-    // Only the new tenant's file — a full sweep here would delete anyone else
+    if reg.handle_taken(&username, None) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "that username is already taken"})),
+        )
+            .into_response();
+    }
+    let Ok(hash) = crate::accounts::hash_password(&form.password) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "could not store the password"})),
+        )
+            .into_response();
+    };
+    let tenant = reg.add(&username);
+    reg.set_role(&tenant.id, role);
+    reg.set_password(&tenant.id, Some(hash), true);
+    // Only the new account's file — a full sweep here would delete anyone else
     // created since this registry was loaded.
     if let Err(err) = reg.save_one(&path, &tenant.id) {
         tracing::error!(%err, "POST /api/v1/users: registry save failed");
@@ -108,24 +157,17 @@ pub(crate) async fn handle_create_user(
         )
             .into_response();
     }
-    let personal_link = format!("/?token={TOKEN_PREFIX}{}", tenant.web_token);
-    (
-        StatusCode::CREATED,
-        Json(CreateUserResponse {
-            tenant: TenantView::from(&tenant),
-            personal_link,
-        }),
-    )
-        .into_response()
+    let created = reg.by_id(&tenant.id).cloned().unwrap_or(tenant);
+    (StatusCode::CREATED, Json(TenantView::from(&created))).into_response()
 }
 
-/// `GET /api/v1/users` — list tenants (admin only; never returns tokens).
+/// `GET /api/v1/users` — every account (admin only; never a password/token).
 #[utoipa::path(
     get,
     path = "/api/v1/users",
     tag = "users",
     responses(
-        (status = 200, description = "Tenants `[{id, handle, linked_chat, created_at}]`", body = Vec<TenantView>),
+        (status = 200, description = "Accounts `[{id, username, role, must_change_password, has_api_token, linked_chat, created_at}]`", body = Vec<TenantView>),
         (status = 403, description = "Not the admin/owner"),
     ),
 )]
@@ -141,58 +183,74 @@ pub(crate) async fn handle_list_users(
     Json(views).into_response()
 }
 
-/// `GET /api/v1/users/{id}/link` response — a tenant's personal entry link,
-/// re-derivable by the admin at any time.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct UserLinkResponse {
-    pub id: String,
-    pub handle: String,
-    /// Personal entry link (`/?token=patelebot:<hex>`) the tenant opens to sign in.
-    pub personal_link: String,
+/// `POST /api/v1/users/{id}/password` body.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ResetPasswordForm {
+    pub password: String,
 }
 
-/// `GET /api/v1/users/{id}/link` — re-reveal a tenant's personal login link
-/// (admin only). v0.8.20 F3 relaxes 档1's "list never returns the token" FOR
-/// THE ADMIN: the owner can re-copy any tenant's link (e.g. to re-send it),
-/// not only at create time. Tenants still never see others' tokens — this is a
-/// SEPARATE admin-gated route, so the list (`GET /api/v1/users`) keeps stripping
-/// the token. 404 if the tenant is unknown.
+/// `POST /api/v1/users/{id}/password` — admin-issued password reset.
+///
+/// Sets a new password and forces a change on the account's next login, so the
+/// admin never knows the password the user ends up with. Every session of that
+/// account is dropped: a reset is what you do when a credential leaked.
 #[utoipa::path(
-    get,
-    path = "/api/v1/users/{id}/link",
+    post,
+    path = "/api/v1/users/{id}/password",
     tag = "users",
-    params(("id" = String, Path, description = "Tenant id")),
+    params(("id" = String, Path, description = "Account id")),
+    request_body = ResetPasswordForm,
     responses(
-        (status = 200, description = "The tenant's personal login link", body = UserLinkResponse),
+        (status = 200, description = "Reset; the user must change it at next login", body = serde_json::Value),
+        (status = 400, description = "Weak password"),
         (status = 403, description = "Not the admin/owner"),
-        (status = 404, description = "Unknown tenant"),
+        (status = 404, description = "Unknown account"),
     ),
 )]
-pub(crate) async fn handle_user_link(
+pub(crate) async fn handle_reset_user_password(
     State(app): State<AppState>,
     Extension(identity): Extension<Identity>,
     Path(id): Path<String>,
+    Json(form): Json<ResetPasswordForm>,
 ) -> Response {
     if let Some(deny) = deny_non_admin(&identity) {
         return deny;
     }
-    let reg = TenantRegistry::load(&app.paths.users_dir());
-    match reg.by_id(&id) {
-        Some(t) => Json(UserLinkResponse {
-            id: t.id.clone(),
-            handle: t.handle.clone(),
-            personal_link: format!("/?token={TOKEN_PREFIX}{}", t.web_token),
-        })
-        .into_response(),
-        None => (
+    let path = app.paths.users_dir();
+    let mut reg = TenantRegistry::load(&path);
+    let Some(tenant) = reg.by_id(&id).cloned() else {
+        return (
             StatusCode::NOT_FOUND,
-            Json(json!({"error": format!("unknown tenant: {id}")})),
+            Json(json!({"error": format!("unknown account: {id}")})),
         )
-            .into_response(),
+            .into_response();
+    };
+    if let Some(problem) = crate::accounts::password_problem(&tenant.handle, &form.password) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": problem}))).into_response();
     }
+    let Ok(hash) = crate::accounts::hash_password(&form.password) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "could not store the password"})),
+        )
+            .into_response();
+    };
+    reg.set_password(&id, Some(hash), true);
+    if let Err(err) = reg.save_one(&path, &id) {
+        tracing::error!(%err, "POST /api/v1/users/:id/password: save failed");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("{err}")})),
+        )
+            .into_response();
+    }
+    app.auth.sessions.destroy_user(&id);
+    Json(json!({"reset": true, "must_change_password": true})).into_response()
 }
 
-/// `DELETE /api/v1/users/{id}` — remove a tenant (admin only). 404 if unknown.
+/// `DELETE /api/v1/users/{id}` — delete an account (admin only). 404 if unknown.
+///
+/// Its sessions are dropped with it: a deleted account must not keep a live tab.
 #[utoipa::path(
     delete,
     path = "/api/v1/users/{id}",
@@ -222,6 +280,7 @@ pub(crate) async fn handle_delete_user(
         )
             .into_response();
     }
+    app.auth.sessions.destroy_user(&id);
     if let Err(err) = reg.save(&path) {
         tracing::error!(%err, "DELETE /api/v1/users: registry save failed");
         return (
@@ -751,13 +810,27 @@ mod tests {
         let mut reg = TenantRegistry::default();
         let t = reg.add("alice");
         let v = TenantView::from(&t);
-        assert_eq!(v.handle, "alice");
+        assert_eq!(v.username, "alice");
+        assert_eq!(v.role, "member");
+        assert!(
+            v.has_api_token,
+            "a created account gets a personal API token"
+        );
         assert_eq!(v.id, t.id);
-        // The view carries NO token (the wire shape must not leak it).
+        // The view carries NO secret: neither the token VALUE nor the password
+        // hash field. (`has_api_token` is a boolean, not the credential.)
         let json = serde_json::to_string(&v).unwrap();
         assert!(
-            !json.contains("token") && !json.contains(&t.web_token),
-            "TenantView must not leak the web token: {json}"
+            !json.contains(&t.web_token),
+            "must not leak the token: {json}"
+        );
+        assert!(
+            !json.contains("password_hash"),
+            "must not leak the hash: {json}"
+        );
+        assert!(
+            !json.contains("web_token"),
+            "must not leak the field: {json}"
         );
     }
 }

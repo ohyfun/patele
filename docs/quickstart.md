@@ -15,7 +15,7 @@ curl -sSL https://raw.githubusercontent.com/firstintent/patelebot/main/install.s
 patelebot daemon start
 ```
 
-Open the login URL printed in your terminal from any desktop or mobile browser. *(If you run `patelebot daemon start` inside a repo, it registers that repo automatically too.)*
+Open the Web address printed in your terminal from any desktop or mobile browser and sign in. A fresh install starts with **`patele` / `patele`**, and the first sign-in asks you to set a new password. *(If you run `patelebot daemon start` inside a repo, it registers that repo automatically too.)*
 
 ---
 
@@ -31,7 +31,7 @@ Open the login URL printed in your terminal from any desktop or mobile browser. 
 ## 3. Daemon Lifecycle & Uninstall
 
 ```bash
-patelebot daemon start     # start in background (prints Web Console login URL)
+patelebot daemon start     # start in background (prints the Web Console URL)
 patelebot daemon status    # check running state and version
 patelebot daemon restart   # restart the daemon
 patelebot daemon stop      # stop the daemon (sessions stay intact)

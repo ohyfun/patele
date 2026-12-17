@@ -4,7 +4,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createAuthedEventSource } from "./authedEventSource";
-import { clearToken, saveToken } from "./token";
 
 function sseBody(frames: string): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -18,7 +17,6 @@ function sseBody(frames: string): ReadableStream<Uint8Array> {
 
 describe("createAuthedEventSource", () => {
   beforeEach(() => {
-    clearToken();
     vi.stubGlobal(
       "window",
       Object.assign(globalThis, {
@@ -40,58 +38,8 @@ describe("createAuthedEventSource", () => {
   });
 
   afterEach(() => {
-    clearToken();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
-  });
-
-  it("sends Authorization Bearer when localStorage has a token", async () => {
-    saveToken("patelebot:deadbeef");
-    let sawAuth: string | null = null;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_url: string, init?: RequestInit) => {
-        const headers = new Headers(init?.headers);
-        sawAuth = headers.get("Authorization");
-        return new Response(sseBody('event: progress\ndata: {"kind":"answer","content":"hi"}\n\n'), {
-          status: 200,
-          headers: { "Content-Type": "text/event-stream" },
-        });
-      }),
-    );
-
-    const events: MessageEvent[] = [];
-    const es = createAuthedEventSource("/api/v1/sessions/s1/events");
-    es.addEventListener("progress", (e) => events.push(e as MessageEvent));
-    es.addEventListener("open", () => {});
-
-    // Wait for the async fetch + stream parse.
-    await vi.waitFor(() => expect(events.length).toBe(1));
-    expect(sawAuth).toBe("Bearer patelebot:deadbeef");
-    expect(events[0].data).toContain("hi");
-    es.close();
-  });
-
-  it("does not attach Bearer on a cross-origin absolute URL", async () => {
-    saveToken("patelebot:deadbeef");
-    let sawAuth: string | null = "sentinel";
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_url: string, init?: RequestInit) => {
-        const headers = new Headers(init?.headers);
-        sawAuth = headers.get("Authorization");
-        return new Response(sseBody("event: progress\ndata: {}\n\n"), {
-          status: 200,
-          headers: { "Content-Type": "text/event-stream" },
-        });
-      }),
-    );
-    const es = createAuthedEventSource("https://evil.example/events");
-    const opened: boolean[] = [];
-    es.addEventListener("open", () => opened.push(true));
-    await vi.waitFor(() => expect(opened.length).toBe(1));
-    expect(sawAuth).toBeNull();
-    es.close();
   });
 
   it("still opens without a token (cookie-only path; credentials same-origin)", async () => {

@@ -219,7 +219,7 @@ describe("GeneralPanel (语言 + 主题 segs)", () => {
 });
 
 describe("AccountPanel (absorbs the old AvatarMenu)", () => {
-  it("renders avatar swatches + name + masked token + logout", () => {
+  it("renders avatar swatches + name + the API-token control + logout", () => {
     const html = renderToString(
       <AccountPanel
         lang="zh"
@@ -233,14 +233,15 @@ describe("AccountPanel (absorbs the old AvatarMenu)", () => {
     );
     expect(html).toContain('data-testid="settings-account"');
     expect(html).toContain('data-testid="account-name"');
-    expect(html).toContain('data-testid="account-token"');
+    expect(html).toContain('data-testid="account-api-token"');
     expect(html).toContain('data-testid="account-logout"');
     expect(html.replace(/<!-- -->/g, "")).toContain("@owner");
-    // The token input is a masked password field, never the raw secret.
-    expect(html).toContain('type="password"');
+    // The API token is only ever rendered once it is issued: an untouched panel
+    // shows a masked placeholder, never a secret.
+    expect(html).toContain("—");
   });
 
-  it("every caller sees the two-step web-token reset button", () => {
+  it("every caller can issue and revoke a personal API token", () => {
     globalThis.fetch = vi.fn().mockReturnValue(new Promise(() => {}));
     const admin = renderToString(
       <AccountPanel
@@ -253,8 +254,9 @@ describe("AccountPanel (absorbs the old AvatarMenu)", () => {
         onAvatar={() => {}}
       />,
     );
-    expect(admin).toContain('data-testid="account-reset-token"');
-    expect(admin).toContain("重置 web token");
+    expect(admin).toContain('data-testid="account-token-issue"');
+    expect(admin).toContain("生成 API 令牌");
+    expect(admin).toContain('data-testid="account-token-revoke"');
 
     const tenant = renderToString(
       <AccountPanel
@@ -267,7 +269,7 @@ describe("AccountPanel (absorbs the old AvatarMenu)", () => {
         onAvatar={() => {}}
       />,
     );
-    expect(tenant).toContain('data-testid="account-reset-token"');
+    expect(tenant).toContain('data-testid="account-token-issue"');
   });
 
   it("tenant account no longer embeds 我的 IM bot (it moved to Access)", () => {

@@ -38,7 +38,7 @@ curl -sSL https://raw.githubusercontent.com/firstintent/patelebot/main/install.s
 patelebot daemon start
 ```
 
-打开终端打印的登录链接（电脑或手机浏览器均可）。添加项目、检查或更新 Pi CLI、接入 Telegram 全部在 Web 控制台内完成。
+打开终端打印的 Web 地址，用账号密码登录（首次部署的初始账号是 `patele` / `patele`，登录后要求改密码）。添加项目、检查或更新 Pi CLI、接入 Telegram 全部在 Web 控制台内完成。
 
 选好项目后直接发消息：
 

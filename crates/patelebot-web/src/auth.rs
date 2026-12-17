@@ -60,9 +60,9 @@ use std::path::Path;
 
 use axum::{
     extract::{Request, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::Next,
-    response::{IntoResponse, Redirect, Response},
+    response::{IntoResponse, Response},
     Json,
 };
 use axum_extra::extract::{
@@ -113,8 +113,16 @@ pub struct AuthState {
     /// If false, the middleware passes every request through (the
     /// loopback default + explicit `--no-auth`).
     pub enabled: bool,
-    /// Hex-encoded token (no `patelebot:` prefix). `None` when disabled.
+    /// Hex-encoded ADMIN API token (no `patelebot:` prefix). Kept for the
+    /// CLI/scripts and the pre-accounts links: a browser logs in with a
+    /// password and gets a session cookie instead.
     token: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    /// Browser logins. Shared by every `AppState` clone (one per request);
+    /// persisted under `secrets/sessions.json` so a daemon restart does not
+    /// sign every tab out.
+    pub sessions: std::sync::Arc<crate::accounts::SessionStore>,
+    /// Failed-login throttle (per username + client).
+    pub limiter: std::sync::Arc<crate::accounts::LoginLimiter>,
 }
 
 impl AuthState {
@@ -123,14 +131,29 @@ impl AuthState {
         Self {
             enabled: false,
             token: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            sessions: std::sync::Arc::new(crate::accounts::SessionStore::in_memory()),
+            limiter: std::sync::Arc::new(crate::accounts::LoginLimiter::default()),
         }
     }
 
-    /// Auth-on with the supplied hex token.
+    /// Auth-on with the supplied admin API token (sessions in memory only —
+    /// for tests and embedded servers).
     pub fn enabled(token: String) -> Self {
         Self {
             enabled: true,
             token: std::sync::Arc::new(std::sync::RwLock::new(Some(token))),
+            sessions: std::sync::Arc::new(crate::accounts::SessionStore::in_memory()),
+            limiter: std::sync::Arc::new(crate::accounts::LoginLimiter::default()),
+        }
+    }
+
+    /// Auth-on with the admin API token AND a persisted session store.
+    pub fn enabled_at(token: String, sessions_path: std::path::PathBuf) -> Self {
+        Self {
+            enabled: true,
+            token: std::sync::Arc::new(std::sync::RwLock::new(Some(token))),
+            sessions: std::sync::Arc::new(crate::accounts::SessionStore::load(sessions_path)),
+            limiter: std::sync::Arc::new(crate::accounts::LoginLimiter::default()),
         }
     }
 
@@ -139,9 +162,8 @@ impl AuthState {
         self.token.read().ok().and_then(|t| t.clone())
     }
 
-    /// v0.8.24 — rotate the in-memory admin token (the caller has already
-    /// persisted the new value to `~/.patelebot/secrets/web-token`). Takes
-    /// effect for the NEXT request on every AppState clone (shared cell).
+    /// Rotate the in-memory admin token (the caller has already persisted the
+    /// new value). Takes effect for the NEXT request on every AppState clone.
     pub fn rotate(&self, new_hex: String) {
         if let Ok(mut guard) = self.token.write() {
             *guard = Some(new_hex);
@@ -154,6 +176,14 @@ impl AuthState {
         self.current_token().map(|t| format!("{TOKEN_PREFIX}{t}"))
     }
 }
+
+/// The ACCOUNT ROW behind an authenticated request (session or API token).
+///
+/// Distinct from [`Identity`] on purpose: an admin account's identity is
+/// `admin` (the owner tag every existing project was created under), while
+/// account-level endpoints (password, API token) must address the row itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedAccount(pub String);
 
 /// v0.8.18 档1 — the resolved identity of an authenticated request, injected
 /// into the request extensions by [`auth_layer`] so handlers can scope to the
@@ -329,9 +359,11 @@ pub fn resolve_identity(bare: &str, admin_hex: &str, tenants_path: &Path) -> Opt
     if session_secret::ct_eq(bare, admin_hex) {
         return Some(Identity::admin());
     }
+    // A user's personal API token. The account's ROLE decides what it may do:
+    // an admin account's token is the instance owner, a member's is a tenant.
     TenantRegistry::load(tenants_path)
         .by_token(bare)
-        .map(|t| Identity::tenant(t.id.clone()))
+        .map(crate::accounts::identity_of)
 }
 
 /// Resolve a web request's cookie/Bearer credentials without the SPA login
@@ -347,19 +379,27 @@ pub fn resolve_strict_web_identity(
     if !auth.enabled {
         return Ok(Some(Identity::admin()));
     }
-    let Some(expected) = auth.current_token() else {
-        return Err("auth misconfigured");
-    };
     let tenants = patelebot_root.join("secrets").join("users");
-    if let Some(cookie_val) = cookie_token(jar) {
-        if let Some(id) = resolve_identity(cookie_val, &expected, &tenants) {
-            return Ok(Some(id));
+    // 1. The browser's login.
+    if let Some(raw) = session_cookie(jar) {
+        if let Some(session) = auth.sessions.resolve(raw) {
+            if let Some(tenant) = TenantRegistry::load(&tenants).by_id(&session.user_id) {
+                return Ok(Some(crate::accounts::identity_of(tenant)));
+            }
         }
     }
+    // 2. A script's personal API token (or the admin one).
     if let Some(h) = headers.get(header::AUTHORIZATION) {
         if let Some(presented) = parse_bearer(h) {
             if let Some(bare) = bare_hex(presented) {
-                if let Some(id) = resolve_identity(bare, &expected, &tenants) {
+                if let Some(expected) = auth.current_token() {
+                    if let Some(id) = resolve_identity(bare, &expected, &tenants) {
+                        return Ok(Some(id));
+                    }
+                } else if let Some(id) = TenantRegistry::load(&tenants)
+                    .by_token(bare)
+                    .map(crate::accounts::identity_of)
+                {
                     return Ok(Some(id));
                 }
             }
@@ -429,163 +469,6 @@ fn parse_bearer(value: &HeaderValue) -> Option<&str> {
     Some(rest.trim())
 }
 
-/// Pull the token from the cookie jar, if present. Returns the bare
-/// hex value (no prefix) since the cookie payload omits the prefix —
-/// keeps the cookie body short + machine-checkable.
-pub fn cookie_token(jar: &CookieJar) -> Option<&str> {
-    jar.get(COOKIE_NAME).map(|c| c.value())
-}
-
-/// Strip the `token` parameter from a request URI's query string.
-/// Used when the URL shim 302-redirects to a clean URL after setting
-/// the cookie.
-fn uri_without_token(uri: &Uri) -> String {
-    let path = uri.path();
-    let Some(query) = uri.query() else {
-        return path.to_string();
-    };
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .filter(|p| {
-            let key = p.split_once('=').map(|(k, _)| k).unwrap_or(p);
-            key != QUERY_PARAM
-        })
-        .collect();
-    if kept.is_empty() {
-        path.to_string()
-    } else {
-        format!("{}?{}", path, kept.join("&"))
-    }
-}
-
-/// Pull `?token=<value>` out of a query string.
-///
-/// Values are **percent-decoded**. The SPA login form navigates to
-/// `/?token=${encodeURIComponent("patelebot:<hex>")}`, which yields
-/// `token=patelebot%3A…` on the wire. Without decoding, [`bare_hex`] fails
-/// (it looks for a literal `patelebot:` prefix), the URL shim never sets the
-/// cookie, and the request falls through to the public-shell 301
-/// `/` → `/app/` — leaving the user on the login page. Unencoded
-/// `patelebot:<hex>` (CLI-printed links, hand-pasted) still works.
-fn query_token(query: &str) -> Option<String> {
-    for part in query.split('&') {
-        if let Some(rest) = part.strip_prefix("token=") {
-            return percent_decode_token(rest);
-        }
-    }
-    None
-}
-
-/// Percent-decode a `token` query value into a UTF-8 string.
-///
-/// Accepts both the SPA form (`patelebot%3A` + hex) and the unencoded CLI
-/// form (`patelebot:` + hex). Invalid percent sequences / non-UTF-8 → `None`
-/// (fail closed; a garbage token must not authenticate).
-fn percent_decode_token(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                // Incomplete or non-hex escape → fail closed (do not treat
-                // a dangling `%` as a literal — callers must present a
-                // well-formed wire token).
-                if i + 2 >= bytes.len() {
-                    return None;
-                }
-                let hi = from_hex_nibble(bytes[i + 1])?;
-                let lo = from_hex_nibble(bytes[i + 2])?;
-                out.push((hi << 4) | lo);
-                i += 3;
-            }
-            // application/x-www-form-urlencoded spaces (not used by our
-            // SPA, but harmless if a proxy rewrites the query that way).
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn from_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Extract the bare hex from a presented `?token=` value.
-/// Accepts wire form `patelebot:<hex>` OR bare hex (the login UI asks for hex
-/// only; CLI personal links use the wire form).
-fn presented_token_hex(presented: &str) -> Option<&str> {
-    if let Some(bare) = bare_hex(presented) {
-        return Some(bare);
-    }
-    if !presented.is_empty() && presented.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Some(presented);
-    }
-    None
-}
-
-/// Where the URL shim should send the browser after setting the cookie.
-/// `/` is rewritten to `/app/` so login lands on the SPA in one hop
-/// (avoids `/` → 301 `/app/` losing cookies on some proxies).
-fn login_redirect_path(uri: &Uri) -> String {
-    let clean = uri_without_token(uri);
-    if clean == "/" {
-        "/app/".to_string()
-    } else {
-        clean
-    }
-}
-
-/// Build the persistent HttpOnly session cookie for a validated bare-hex
-/// token. Shared by the `?token=` URL shim and the Bearer re-mint path so
-/// both keep identical attributes (SameSite=Strict, 7-day Max-Age, Path=/).
-fn mint_session_cookie(bare: &str) -> Cookie<'static> {
-    Cookie::build((COOKIE_NAME, bare.to_string()))
-        .http_only(true)
-        .same_site(SameSite::Strict)
-        .path("/")
-        // Persistent (survives a browser restart) + self-expiring after
-        // COOKIE_MAX_AGE_DAYS — the "stay logged in ≤ 7d" contract.
-        .max_age(cookie::time::Duration::days(COOKIE_MAX_AGE_DAYS))
-        .build()
-}
-
-/// Attach a freshly-minted session cookie to an already-built response.
-/// Used when a request authenticated via `Authorization: Bearer` (no valid
-/// cookie) so cookie-only clients — browser `EventSource` and WebSocket
-/// upgrades, which cannot set an Authorization header — heal on the next
-/// request after any successful Bearer REST call.
-///
-/// ## Pitfalls for future handlers
-///
-/// - **`POST /me/reset-token`**: the middleware re-mints using the *request's*
-///   (now-dead) Bearer hex. The handler returns the NEW token in JSON only —
-///   the Set-Cookie on that response may still hold the old hex until the SPA
-///   saves the new Bearer and the next REST call re-mints. No privilege
-///   issue (old hex no longer resolves), just a dirty intermediate cookie.
-///   Prefer the handler minting the new cookie itself if that UX matters.
-/// - **Future `/logout` that clears the cookie**: if the SPA still injects a
-///   valid Bearer, this function will re-attach a cookie after the handler's
-///   clear (later Set-Cookie wins). Clear the token client-side first, or
-///   skip re-mint when the response already deletes the session cookie.
-fn with_session_cookie(bare: &str, response: Response) -> Response {
-    let jar = CookieJar::new().add(mint_session_cookie(bare));
-    (jar, response).into_response()
-}
-
 /// The middleware itself, plumbed via `from_fn_with_state`.
 ///
 /// Order of checks (v0.8.20 — cookie BEFORE header, the ownership-leak fix):
@@ -627,76 +510,92 @@ pub async fn auth_layer(
         req.extensions_mut().insert(Identity::admin());
         return next.run(req).await;
     }
-    let Some(expected) = auth.current_token() else {
-        // Defensive: enabled=true but no token loaded → fail closed.
-        return (StatusCode::INTERNAL_SERVER_ERROR, "auth misconfigured").into_response();
-    };
-    let expected = expected.as_str();
-    // v0.8.18 档1 — the bootstrap token → admin; per-user tokens → their tenant.
+    // The login call IS the credential exchange — it cannot require one. Every
+    // other auth endpoint works on the session it returns.
+    if req.uri().path() == "/api/v1/auth/login" {
+        return next.run(req).await;
+    }
     let tenants = app.paths.users_dir();
 
-    // 1. URL shim — an explicit `?token=patelebot:<hex>` (or bare hex) login link
-    //    ALWAYS wins: it (re)establishes the session cookie so a fresh login
-    //    replaces a stale one. The cookie stores the BARE hex presented (admin
-    //    OR per-user), so the carry-over below resolves to the SAME identity.
-    //    `query_token` percent-decodes so SPA `encodeURIComponent` (`patelebot%3A…`)
-    //    and CLI unencoded links both resolve. Bare hex is accepted too (the
-    //    login form asks for hex only; a hand-pasted `?token=<hex>` must work).
-    if let Some(q) = req.uri().query() {
-        if let Some(presented) = query_token(q) {
-            if let Some(bare) = presented_token_hex(&presented) {
-                if resolve_identity(bare, expected, &tenants).is_some() {
-                    // Prefer landing on the SPA shell after login: bare `/`
-                    // would 301 → `/app/` as a second hop, which some
-                    // browser/proxy stacks drop Set-Cookie across.
-                    let clean = login_redirect_path(req.uri());
-                    let jar = jar.add(mint_session_cookie(bare));
-                    return (jar, Redirect::to(&clean)).into_response();
-                }
+    // 1. The browser's LOGIN — an opaque session cookie. This is what a person
+    //    gets after POST /api/v1/auth/login; it is checked before the bearer
+    //    branch so a stale API token in an old client cannot shadow the tab.
+    if let Some(raw) = session_cookie(&jar).map(str::to_string) {
+        if let Some(session) = auth.sessions.resolve(&raw) {
+            let registry = TenantRegistry::load(&tenants);
+            let Some(tenant) = registry.by_id(&session.user_id) else {
+                // The account was deleted while this tab was open.
+                auth.sessions.destroy(&raw);
+                return (StatusCode::UNAUTHORIZED, "auth required").into_response();
+            };
+            // A forced first-login change only leaves the account routes open.
+            if tenant.must_change_password && !is_password_change_allowed(req.uri().path()) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "password change required",
+                        "code": "PASSWORD_CHANGE_REQUIRED",
+                    })),
+                )
+                    .into_response();
             }
-        }
-    }
-
-    // 2. Session cookie — the CURRENT login. Checked BEFORE the Authorization
-    //    header so a freshly-set tenant cookie is NOT shadowed by a stale admin
-    //    `Bearer` the SPA fetch shim still injects from a prior login. This is
-    //    the v0.8.20 ownership-leak fix: header-first let a cached admin token
-    //    outrank the fresh tenant cookie → a tenant's new project landed under
-    //    the admin pool (`user:web-api`) instead of `user:<tenant>`.
-    if let Some(cookie_val) = cookie_token(&jar) {
-        if let Some(id) = resolve_identity(cookie_val, expected, &tenants) {
-            let wire = format!("{TOKEN_PREFIX}{cookie_val}");
-            req.extensions_mut().insert(id);
-            req.extensions_mut().insert(PresentedToken(wire));
+            // CSRF: SameSite=Strict already keeps the cookie off cross-site
+            // requests; this is the second lock — a state-changing call that
+            // NAMES a foreign origin is refused even if a browser quirk lets the
+            // cookie through.
+            if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
+                && !same_origin(&req)
+            {
+                return (StatusCode::FORBIDDEN, "cross-origin request refused").into_response();
+            }
+            req.extensions_mut()
+                .insert(AuthenticatedAccount(tenant.id.clone()));
+            req.extensions_mut()
+                .insert(crate::accounts::identity_of(tenant));
             return next.run(req).await;
         }
     }
 
-    // 3. Authorization header — fallback for cookieless clients: API callers
-    //    (curl) and iOS-PWA where the standalone switch drops the cookie and the
-    //    token survives only in localStorage (injected as Bearer by the SPA).
-    //    Reaching here means the cookie was missing or invalid → mint it from
-    //    the Bearer so EventSource / WebSocket (header-less) heal after any
-    //    successful REST call. Host join/agent tokens are NOT web session
-    //    principals and must not receive the SPA cookie.
+    // 2. A script's API token — `Authorization: Bearer patelebot:<hex>`.
+    //    Per-user tokens resolve to that account (role decides admin vs
+    //    tenant); the admin token file still works for the CLI.
     if let Some(h) = req.headers().get(header::AUTHORIZATION) {
         if let Some(presented) = parse_bearer(h) {
             if let Some(bare) = bare_hex(presented) {
-                if let Some(id) = resolve_identity(bare, expected, &tenants) {
-                    // Own the token before the &mut borrow (it borrows req.headers).
-                    let bare = bare.to_string();
-                    let presented = presented.to_string();
+                let bare = bare.to_string();
+                let presented = presented.to_string();
+                let registry = TenantRegistry::load(&tenants);
+                let account_row = registry.by_token(&bare).map(|t| t.id.clone());
+                let api_identity = auth
+                    .current_token()
+                    .and_then(|expected| resolve_identity(&bare, &expected, &tenants))
+                    .or_else(|| registry.by_token(&bare).map(crate::accounts::identity_of));
+                if let Some(id) = api_identity {
+                    // The admin token file has no row of its own: point at the
+                    // admin ACCOUNT so account endpoints still address one.
+                    let row = account_row.or_else(|| {
+                        id.is_admin
+                            .then(|| {
+                                registry
+                                    .list()
+                                    .iter()
+                                    .find(|t| t.role == patelebot_core::tenants::UserRole::Admin)
+                                    .map(|t| t.id.clone())
+                            })
+                            .flatten()
+                    });
+                    if let Some(row) = row {
+                        req.extensions_mut().insert(AuthenticatedAccount(row));
+                    }
                     req.extensions_mut().insert(id);
                     req.extensions_mut().insert(PresentedToken(presented));
-                    let response = next.run(req).await;
-                    return with_session_cookie(&bare, response);
+                    return next.run(req).await;
                 }
                 // v0.8.24 Track D — join-token / satellite agent-token may
                 // authenticate only the host-join + heartbeat surfaces (not
                 // admin). Identity is NOT admin so deny_non_admin still gates
                 // list/mint/register-mcp.
-                if let Some(id) = resolve_host_token(bare, &app.paths.root) {
-                    let presented = presented.to_string();
+                if let Some(id) = resolve_host_token(&bare, &app.paths.root) {
                     req.extensions_mut().insert(id);
                     req.extensions_mut().insert(PresentedToken(presented));
                     return next.run(req).await;
@@ -705,20 +604,84 @@ pub async fn auth_layer(
         }
     }
 
-    // 5. Unauthenticated request for the SPA shell (index.html + hashed bundle +
-    //    the `/` → `/app/` redirect): SERVE it instead of 401. The bundle carries
-    //    no secrets, and the browser MUST load it so the client-side token flow
-    //    (TokenEntryPage) can prompt for a token — otherwise the browser renders
-    //    a raw plain-text "auth required" and the login UI never appears. Every
-    //    `/api/*` route stays gated (not a shell path → falls through to 401
-    //    below), and the `?token=` URL shim (step 1) still runs first, so a login
-    //    link continues to establish the session cookie. GET-only: the shell is
-    //    never mutated.
+    // 3. Unauthenticated request for the SPA shell (index.html + hashed bundle
+    //    + the `/` → `/app/` redirect): SERVE it instead of 401, so the login
+    //    form can render. Every `/api/*` route stays gated. GET-only.
     if req.method() == Method::GET && is_public_shell_path(req.uri().path()) {
         return next.run(req).await;
     }
 
     (StatusCode::UNAUTHORIZED, "auth required").into_response()
+}
+
+/// The session cookie for a freshly minted login. HttpOnly (no JS read),
+/// SameSite=Strict (no cross-site send), Path=/, 7-day Max-Age.
+pub fn session_cookie_value(raw: &str) -> Cookie<'static> {
+    Cookie::build((crate::accounts::SESSION_COOKIE, raw.to_string()))
+        .http_only(true)
+        .same_site(SameSite::Strict)
+        .path("/")
+        .max_age(cookie::time::Duration::days(COOKIE_MAX_AGE_DAYS))
+        .build()
+}
+
+/// The cookie that LOGS OUT (empty value, expires immediately).
+pub fn cleared_session_cookie() -> Cookie<'static> {
+    Cookie::build((crate::accounts::SESSION_COOKIE, String::new()))
+        .http_only(true)
+        .same_site(SameSite::Strict)
+        .path("/")
+        .max_age(cookie::time::Duration::seconds(0))
+        .build()
+}
+
+/// The raw login token from the cookie jar (a *session* token, not an API token).
+pub fn session_cookie(jar: &CookieJar) -> Option<&str> {
+    jar.get(crate::accounts::SESSION_COOKIE)
+        .map(|c| c.value())
+        .filter(|value| !value.is_empty())
+}
+
+/// While a password change is pending, only the account endpoints are open —
+/// the console must be reachable far enough to change the password, and nothing
+/// else.
+fn is_password_change_allowed(path: &str) -> bool {
+    path.starts_with("/api/v1/auth/")
+        || path == "/api/v1/me"
+        || path == "/health"
+        || path == "/"
+        || path.starts_with("/app")
+        || path.starts_with("/assets/")
+}
+
+/// Whether a state-changing request names THIS origin (or names none). Browsers
+/// always send `Origin` on cross-origin POSTs; same-origin fetches from the SPA
+/// send it too, so a mismatch is a real cross-site attempt.
+fn same_origin(req: &Request) -> bool {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
+    let Some(host) = host else {
+        // No Host header (HTTP/1.0 clients, unix sockets): nothing to compare.
+        return true;
+    };
+    for name in [header::ORIGIN, header::REFERER] {
+        let Some(value) = req.headers().get(name).and_then(|v| v.to_str().ok()) else {
+            continue;
+        };
+        let authority = value
+            .split("://")
+            .nth(1)
+            .unwrap_or(value)
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if !authority.is_empty() && authority != host {
+            return false;
+        }
+    }
+    true
 }
 
 /// Paths that make up the public SPA shell — the SPA `index.html` (any
@@ -771,76 +734,6 @@ mod tests {
         assert_eq!(s.wire_token().unwrap(), "patelebot:abc123");
         let off = AuthState::disabled();
         assert!(off.wire_token().is_none());
-    }
-
-    #[test]
-    fn uri_without_token_strips_only_token_param() {
-        let u: Uri = "/foo?token=patelebot:abc&other=1".parse().unwrap();
-        assert_eq!(uri_without_token(&u), "/foo?other=1");
-        let u2: Uri = "/foo?token=patelebot:abc".parse().unwrap();
-        assert_eq!(uri_without_token(&u2), "/foo");
-        let u3: Uri = "/foo".parse().unwrap();
-        assert_eq!(uri_without_token(&u3), "/foo");
-        let u4: Uri = "/foo?other=1&token=abc&another=2".parse().unwrap();
-        assert_eq!(uri_without_token(&u4), "/foo?other=1&another=2");
-    }
-
-    #[test]
-    fn query_token_extracts_value() {
-        assert_eq!(
-            query_token("token=patelebot:abc").as_deref(),
-            Some("patelebot:abc")
-        );
-        assert_eq!(
-            query_token("other=x&token=patelebot:abc").as_deref(),
-            Some("patelebot:abc")
-        );
-        assert_eq!(query_token("other=x"), None);
-    }
-
-    #[test]
-    fn query_token_percent_decodes_spa_encode_uri_component() {
-        // TokenEntryPage: `/?token=${encodeURIComponent("patelebot:<hex>")}`
-        // → wire query `token=patelebot%3A…`. Must become wire-format again.
-        assert_eq!(
-            query_token("token=patelebot%3Adeadbeef").as_deref(),
-            Some("patelebot:deadbeef")
-        );
-        assert_eq!(
-            query_token("token=patelebot%3adeadbeef").as_deref(),
-            Some("patelebot:deadbeef"),
-            "hex digits in percent-escapes are case-insensitive"
-        );
-        assert_eq!(
-            query_token("other=1&token=patelebot%3Aabc&x=y").as_deref(),
-            Some("patelebot:abc")
-        );
-    }
-
-    #[test]
-    fn percent_decode_token_rejects_garbage() {
-        assert!(percent_decode_token("patelebot%ZZ").is_none());
-        assert!(percent_decode_token("patelebot%").is_none());
-        assert!(percent_decode_token("patelebot%3").is_none());
-    }
-
-    #[test]
-    fn presented_token_hex_accepts_wire_and_bare() {
-        assert_eq!(presented_token_hex("patelebot:deadbeef"), Some("deadbeef"));
-        assert_eq!(presented_token_hex("deadbeef"), Some("deadbeef"));
-        assert_eq!(presented_token_hex("Bearer deadbeef"), None);
-        assert_eq!(presented_token_hex(""), None);
-        assert_eq!(presented_token_hex("not-hex!"), None);
-    }
-
-    #[test]
-    fn login_redirect_path_lands_on_spa_from_root() {
-        let root: Uri = "/?token=patelebot:abc".parse().unwrap();
-        assert_eq!(login_redirect_path(&root), "/app/");
-        let nested: Uri = "/project/demo?token=patelebot:abc".parse().unwrap();
-        assert_eq!(login_redirect_path(&nested), "/project/demo");
-        let app: Uri = "/app/?token=patelebot:abc".parse().unwrap();
-        assert_eq!(login_redirect_path(&app), "/app/");
     }
 
     #[test]

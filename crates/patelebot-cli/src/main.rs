@@ -1,6 +1,5 @@
 //! `patelebot` binary entry point.
 
-mod clipboard;
 mod commands;
 // v0.9.7 — `patelebot daemon <start|stop|restart|status|logs>` handlers
 // (pid-detach lifecycle over `patelebot_core::daemon`) + the one-time
@@ -100,9 +99,6 @@ struct DaemonRunArgs {
     /// Read the auth token from this file (default `~/.patelebot/web-token`).
     #[arg(long, value_name = "PATH")]
     web_token_file: Option<PathBuf>,
-    /// Do not copy the web auth token to the clipboard (for CI / headless runs).
-    #[arg(long, default_value_t = false)]
-    no_clipboard: bool,
 }
 
 /// [`DaemonRunArgs`] plus the launcher's own `--json` verdict switch.
@@ -123,7 +119,6 @@ impl DaemonRunArgs {
             web_bind: self.web_bind.clone(),
             web_no_auth: self.web_no_auth,
             web_token_file: self.web_token_file.clone(),
-            no_clipboard: self.no_clipboard,
         }
     }
 }
@@ -1235,7 +1230,6 @@ fn run_internal(cmd: InternalCommand) -> Result<()> {
                 bind: args.web_bind,
                 no_auth: args.web_no_auth,
                 token_file: args.web_token_file,
-                no_clipboard: args.no_clipboard,
             },
             StartImdOpts {
                 disabled: args.no_imd,
@@ -1506,9 +1500,6 @@ struct StartWebOpts {
     bind: String,
     no_auth: bool,
     token_file: Option<PathBuf>,
-    /// When true, skip the clipboard probe in `print_web_banner` and
-    /// just print the token. CI / unattended.
-    no_clipboard: bool,
 }
 
 /// IM supervisor task knobs. Today the only operator switch is
@@ -2238,20 +2229,14 @@ fn print_web_banner(paths: &PatelebotPaths, web: &StartWebOpts) {
             .unwrap_or_else(|| patelebot_web::token::default_token_path(paths));
         match patelebot_web::token::generate_or_load_token(&token_path) {
             Ok(hex) => {
-                eprintln!("│  URL:   {display_url}/?token=patelebot:{hex}");
-                // V0.4.6 F88 — auto-copy the token (full `patelebot:<hex>`
-                // form so it round-trips into a curl `-H` or a
-                // browser URL bar) unless --no-clipboard.
-                let token_str = format!("patelebot:{hex}");
-                let suffix = if web.no_clipboard {
-                    String::new()
-                } else {
-                    match clipboard::copy_to_clipboard(&token_str) {
-                        Some(provider) => format!("  (copied to clipboard via {provider})"),
-                        None => "  (clipboard unavailable; copy manually)".to_string(),
-                    }
-                };
-                eprintln!("│  TOKEN: {token_str}{suffix}");
+                // The browser signs in with an ACCOUNT (username + password);
+                // the token file is the ADMIN API token for scripts/CLI, so it
+                // is named as such and never pasted into a URL bar.
+                eprintln!("│  URL:   {display_url}/");
+                eprintln!(
+                    "│  LOGIN: an account — a fresh install is `patele` / `patele` (change it on first sign-in)"
+                );
+                eprintln!("│  API:   patelebot:{hex}");
                 eprintln!("│  FILE:  {}", token_path.display());
             }
             Err(err) => {

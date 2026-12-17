@@ -39,11 +39,7 @@ vi.mock("../hooks/useMe", () => ({
 }));
 
 import { renderToString } from "react-dom/server";
-import AccessView, {
-  ExternalAgentCard,
-  externalRestSnippet,
-  LoginLinkRow,
-} from "./AccessView";
+import AccessView, { ExternalAgentCard, externalRestSnippet } from "./AccessView";
 
 /** The mint `<button>`'s own attributes, minus `class` — Tailwind ships a
  *  `disabled:` variant in there, which would match any naive substring check. */
@@ -59,8 +55,9 @@ describe("AccessView", () => {
     identity.isAdmin = true;
     projectsState.projects = null;
     projectsState.loading = true;
-    window.localStorage.setItem("aoe_auth_token", "fake-login-token");
-    window.localStorage.setItem("aoe_auth_token_exp", String(Date.now() + 60_000));
+    if (typeof window.localStorage?.removeItem === "function") {
+      window.localStorage.removeItem("aoe_auth_token");
+    }
     globalThis.fetch = vi.fn().mockReturnValue(new Promise(() => {}));
   });
 
@@ -113,7 +110,7 @@ describe("AccessView", () => {
     expect(html).toContain('data-testid="settings-telegram"');
     expect(html).not.toContain('data-testid="settings-lark"');
     expect(html).not.toContain('data-testid="settings-slack"');
-    expect(html).toContain('data-testid="access-login-links"');
+    expect(html).not.toContain('data-testid="access-login-links"');
     expect(html).toContain('data-testid="access-im"');
     expect(html).toContain('data-testid="access-mcp"');
     expect(html).toContain('data-testid="access-api"');
@@ -129,7 +126,7 @@ describe("AccessView", () => {
     // The REST card still inlines the caller's own login token (that IS its
     // credential); the MCP card deliberately does not.
     expect(html).toContain("https://team.example/api/v1");
-    expect(html).toContain("fake-login-token");
+    expect(html).toContain("&lt;your-api-token&gt;");
   });
 
   it("renders the tenant shape without global IM config or login links", () => {
@@ -150,7 +147,7 @@ describe("AccessView", () => {
   it("inlines the real origin and token in the REST example and links the API docs", () => {
     const html = renderToString(<AccessView lang="en" />);
     expect(html).toContain('data-testid="access-api-snippet"');
-    expect(html).toContain("TOKEN=&#x27;fake-login-token&#x27;");
+    expect(html).toContain("TOKEN=&#x27;&lt;your-api-token&gt;&#x27;");
     expect(html).toContain("https://team.example/api/v1/projects/&lt;project-slug&gt;/sessions");
     expect(html).toContain('href="/api/docs"');
     expect(html).toContain('target="_blank"');
@@ -165,12 +162,6 @@ describe("AccessView", () => {
     expect(snippet).toContain("/api/v1/sessions/s42/events");
     expect(snippet).toContain("vendor: pi");
     expect(snippet).toContain('"vendor":"pi"');
-  });
-
-  it("renders a compact tenant row with its copy-login-link action", () => {
-    const html = renderToString(<LoginLinkRow user={{ id: "u1", handle: "alice", linked_chat: null, created_at: "2026-01-01" }} label="复制登录链接" onCopy={() => {}} />);
-    expect(html.replace(/<!-- -->/g, "")).toContain("@alice");
-    expect(html).toContain('data-testid="access-copy-link-u1"');
   });
 
   it("renders bilingual Access headings", () => {

@@ -1,16 +1,10 @@
-// Browser EventSource cannot set Authorization headers. The SPA keeps the
-// auth token in localStorage and injects `Bearer` on every `fetch` (see
-// `fetchInterceptor.ts`); native EventSource only sends the HttpOnly
-// `patelebot_token` cookie. When those two paths desync (cookie missing /
-// expired / blocked while localStorage Bearer still works), REST succeeds
-// but `GET /api/v1/sessions/{sid}/events` 401s forever — chat appears
-// silent until a full page reload re-reads history via REST.
+// An EventSource-shaped stream over `fetch`.
 //
-// This module is a minimal EventSource-shaped stream over `fetch` that
-// carries the same Bearer the REST path uses (and still includes cookies
-// for cookie-only sessions). Drop-in for `new EventSource(url)`.
-
-import { getToken } from "./token";
+// The login is an HttpOnly session cookie, and native `EventSource` sends
+// cookies by itself — so this wrapper exists for what native EventSource cannot
+// do: honour an AbortController, tag the request as a background stream, and
+// expose a 401 to the same error surface as REST. Drop-in for
+// `new EventSource(url)`.
 
 export interface AuthedEventSource {
   addEventListener(type: string, listener: EventListener): void;
@@ -18,27 +12,8 @@ export interface AuthedEventSource {
   readonly url: string;
 }
 
-/** Same-origin check mirroring `fetchInterceptor` — never put the Bearer
- *  on a cross-origin URL (defense in depth if a future caller passes an
- *  absolute off-site URL). */
-export function isSameOriginUrl(url: string): boolean {
-  if (url.startsWith("/")) return true;
-  try {
-    if (typeof window === "undefined" || !window.location) return false;
-    return new URL(url, window.location.origin).origin === window.location.origin;
-  } catch {
-    return false;
-  }
-}
-
-/** Open an SSE stream authenticated like the rest of the SPA.
- *
- *  - Always `credentials: "same-origin"` so a valid `patelebot_token` cookie
- *    still authenticates cookie-only sessions.
- *  - When localStorage has a token AND the URL is same-origin, also send
- *    `Authorization: Bearer …` so a missing cookie no longer bricks the
- *    live stream.
- */
+/** Open an SSE stream that carries the session cookie (same-origin) and can be
+ *  aborted. */
 export function createAuthedEventSource(url: string): AuthedEventSource {
   const listeners = new Map<string, EventListener[]>();
   const abort = new AbortController();
@@ -71,10 +46,6 @@ export function createAuthedEventSource(url: string): AuthedEventSource {
   const headers: Record<string, string> = {
     Accept: "text/event-stream",
   };
-  const token = getToken();
-  if (token && isSameOriginUrl(url)) {
-    headers.Authorization = `Bearer ${token}`;
-  }
 
   // Fire-and-forget; lifecycle is owned by `close()` / abort.
   void (async () => {

@@ -12,8 +12,8 @@ Task source: `TASKS.md` (Wave 0–5). Ledger: `LEDGER.md` (rows `F*`, `G*`, `T-*
 | Format | `cargo fmt --all -- --check` | exit 0 |
 | Check | `cargo check -q --workspace --all-targets` | exit 0 |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | 0 warnings |
-| Rust tests | `make test` + `make test-web` | **135 suites / 2628 passed / 0 failed** (`/tmp/qwenwork/gate12.log`) |
-| SPA lint / unit | `npm run lint` + `npm run test:unit` | eslint clean; **48 files / 569 tests passed / 0 failed** |
+| Rust tests | `make test` + `make test-web` | **136 suites / 2627 passed / 0 failed** (`/tmp/qwenwork/gate_auth5.log`) |
+| SPA lint / unit | `npm run lint` + `npm run test:unit` | eslint clean; **49 files / 567 tests passed / 0 failed** |
 | SPA typecheck | `npx tsc -b` | exit 0, 0 diagnostics |
 | Vendor census | `python3 scripts/vendor-census.py` | production hits 136 = 131 `.claude` contract paths + 5 model ids; **UNCATEGORIZED = 0**; test fixtures 921 |
 | Doctor smoke | `patelebot doctor` (isolated `HOME`/`PATELEBOT_HOME`, stub `pi` on `PATH`) | **8 pass / 1 warn / 2 skip — READY**; `--version` = `0.14.0 (7e8cf38)`, `--help` lists no DSH/relay/vendor flags |
@@ -44,6 +44,7 @@ re-run them on a host that has `pi` + a bot token before shipping.
 - **Wave 7 (W7-*)**: Web console trimmed to Home / Hosts / Session / ChatConsole / Status / Settings / Access — team, marketplace, charter and workflow pages plus their backend routes removed.
 - **Wave 8 (W8-1..W8-4)**: vendor install / quota / usage HTTP surfaces, the pi-only host card, the comment truth pass and the executable census (see §3).
 - **Wave 9 (W9-1..W9-3)**: the two always-empty harness channels (account usage, context breakdown) removed end to end, with examples and docs (see §3).
+- **Wave 17 (W17-1..W17-4)**: the Web Console signs in with an ACCOUNT (Argon2id password → HttpOnly session cookie), with an admin user list, a forced first-login change, per-account API tokens and no token in any URL (see §5).
 - **Wave 10 (W10-1..W10-3)**: web conversation controls — switch model / thinking level mid-chat (both applied in place AND persisted) and a destructive chat delete (records + vendor context + the session record), reachable from the session list (see §4).
 
 ## 3. Wave 8 / 9 — dead product surfaces removed + audit
@@ -141,6 +142,27 @@ session file is the user's data. The SPA reaches it from the session list: every
 hover-revealed trash control that opens an in-app confirm dialog; deleting the open session sends the
 shell home. The earlier "clear but keep the sid" shape was replaced by this after the owner reported
 that a deleted chat still sat in the list.
+
+## 5. Wave 17 — accounts replace token logins
+
+The console used to be "paste the token you found on disk". It now has accounts:
+
+- **Login** — `POST /api/v1/auth/login` verifies an Argon2id hash and returns an opaque session
+  token in an HttpOnly, SameSite=Strict cookie (7 days). The server stores only `sha256(token)`
+  (`secrets/sessions.json`, 0600), so the file cannot be replayed; logout and password changes drop
+  the sessions server-side. Wrong password and unknown user give the same 401 (no enumeration), and
+  five failures in five minutes per username+client are throttled (429).
+- **Bootstrap** — a fresh install creates `patele` / `patele` with `must_change_password`. Until the
+  change is done the middleware answers 403 `PASSWORD_CHANGE_REQUIRED` on every route except the
+  account endpoints, so the first login cannot be skipped. The old `secrets/web-token` is adopted as
+  this account's API token, which is why existing CLI/script invocations keep working.
+- **Users** — `Settings → Admin → Users` lists accounts (role, pending change), creates one with a
+  handover password that must be changed at first login, resets a password (forcing another change
+  and dropping that account's sessions) and deletes an account. `admin` sees every project;
+  `member` sees only what it owns (the existing owner model).
+- **API tokens** — `Settings → Account` issues/revokes the caller's personal token, shown once. The
+  URL `?token=…` shim, the token in `localStorage`, the Bearer injection on every fetch and the
+  per-user "personal links" are all gone.
 
 ## 4. Decisions applied (user: 默认)
 

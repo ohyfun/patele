@@ -38,7 +38,7 @@ curl -sSL https://raw.githubusercontent.com/firstintent/patelebot/main/install.s
 patelebot daemon start
 ```
 
-Open the login URL printed in your terminal (on desktop or phone). Add projects, check or update the Pi CLI, and connect Telegram directly inside the Web Console.
+Open the Web address printed in your terminal and sign in — a fresh install starts with `patele` / `patele` and asks for a new password. Add projects, check or update the Pi CLI, and connect Telegram directly inside the Web Console.
 
 Then pick a project and ask naturally:
 

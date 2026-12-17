@@ -50,14 +50,13 @@ import {
   type ChatIdPollStatus,
   type ImConfigStatus,
 } from "../lib/configApi";
-import { copyText } from "../lib/clipboard";
 import { toastBus } from "../lib/toastBus";
 import {
   createUser,
   deleteUser,
   getMyIm,
   getMyTelegramChatIdCandidates,
-  getUserLink,
+  resetUserPassword,
   listUsers,
   putMyIm,
   putMyRequireMention,
@@ -799,10 +798,15 @@ export function UserManagementSection() {
   const [users, setUsers] = useState<TenantView[] | null>(null);
   const [forbidden, setForbidden] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [handle, setHandle] = useState("");
+  // Create form: username + handover password + role.
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [role, setRole] = useState<"member" | "admin">("member");
   const [creating, setCreating] = useState(false);
-  // The one-time personal link surfaced after a create (token shown once).
-  const [newLink, setNewLink] = useState<{ handle: string; link: string } | null>(null);
+  // Reset: which row is open, and the new handover password typed for it.
+  const [resetFor, setResetFor] = useState<string | null>(null);
+  const [resetPassword, setResetPassword] = useState("");
+  const [resetting, setResetting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
 
   const load = useCallback(() => {
@@ -830,15 +834,17 @@ export function UserManagementSection() {
 
   async function onCreate(e: React.FormEvent) {
     e.preventDefault();
-    const h = handle.trim();
-    if (creating || h.length === 0) return;
+    const name = username.trim();
+    if (creating || name.length === 0 || password.length === 0) return;
     setCreating(true);
     try {
-      const res = await createUser(h);
-      const origin =
-        typeof window !== "undefined" && window.location ? window.location.origin : "";
-      setNewLink({ handle: res.tenant.handle, link: `${origin}${res.personal_link}` });
-      setHandle("");
+      await createUser(name, password, role);
+      toastBus.handler?.info(
+        `已创建 ${name} —— 首次登录会被要求改密码 / Created ${name}; a password change is required at first login.`,
+      );
+      setUsername("");
+      setPassword("");
+      setRole("member");
       load();
     } catch (err) {
       if (err instanceof Error && err.message === "UNAUTHENTICATED") return;
@@ -860,27 +866,23 @@ export function UserManagementSection() {
       });
   }
 
-  function copyLink(link: string) {
-    void copyText(link).then((ok) =>
-      ok
-        ? toastBus.handler?.info("链接已复制 / Link copied")
-        : toastBus.handler?.error("复制失败,请手动复制 / Copy failed, please copy manually"),
-    );
-  }
-
-  // v0.8.20 F3: re-reveal a tenant's personal link on demand (admin only) and
-  // copy it — so the owner can re-send a link without re-creating the user.
-  function revealAndCopy(id: string) {
-    getUserLink(id)
-      .then((res) => {
-        const origin =
-          typeof window !== "undefined" && window.location ? window.location.origin : "";
-        copyLink(`${origin}${res.personal_link}`);
-      })
-      .catch((err) => {
-        if (err instanceof Error && err.message === "UNAUTHENTICATED") return;
-        toastBus.handler?.error(err instanceof Error ? err.message : "reveal failed");
-      });
+  async function onReset(id: string) {
+    if (resetting || resetPassword.length === 0) return;
+    setResetting(true);
+    try {
+      await resetUserPassword(id, resetPassword);
+      toastBus.handler?.info(
+        "密码已重置 —— 该用户下次登录必须修改 / Reset; the user must change it at next login.",
+      );
+      setResetFor(null);
+      setResetPassword("");
+      load();
+    } catch (err) {
+      if (err instanceof Error && err.message === "UNAUTHENTICATED") return;
+      toastBus.handler?.error(err instanceof Error ? err.message : "reset failed");
+    } finally {
+      setResetting(false);
+    }
   }
 
   return (
@@ -892,7 +894,8 @@ export function UserManagementSection() {
           <Badge variant="idle">管理员</Badge>
         </div>
         <p className="text-[11px] text-text-muted">
-          给每个人开独立 web 入口:添加用户 → 复制个人链接发给他;他打开即以自己的身份登录,只看自己的 session。
+          每个账号用自己的用户名 + 密码登录;首次登录(或管理员重置后)必须先改密码。
+          admin 能管理用户与全部项目,member 只看自己创建的项目与会话。
         </p>
       </div>
 
@@ -901,37 +904,10 @@ export function UserManagementSection() {
           data-testid="settings-users-forbidden"
           className="text-[11px] font-mono text-text-dim leading-relaxed"
         >
-          仅 <b className="text-text-primary">管理员(owner token)</b> 可管理用户;你当前以普通用户身份登录。
+          仅 <b className="text-text-primary">管理员</b> 可管理用户;你当前是普通用户。
         </p>
       ) : (
         <div className="flex flex-col gap-3">
-          {newLink ? (
-            <div
-              data-testid="settings-user-newlink"
-              className="flex flex-col gap-1.5 rounded-lg border border-brand-500/30 bg-brand-500/10 px-3 py-2"
-            >
-              <p className="text-[11px] font-mono text-brand-400">
-                <b className="text-text-primary">{newLink.handle}</b> 的个人链接(只显示这一次,复制发给他):
-              </p>
-              <div className="flex items-center gap-2">
-                <code className="flex-1 text-[10px] text-text-secondary break-all bg-surface-950 rounded px-2 py-1 border border-surface-700/60">
-                  {newLink.link}
-                </code>
-                <Button variant="outline" size="sm" onClick={() => copyLink(newLink.link)}>
-                  复制
-                </Button>
-              </div>
-              <Button
-                variant="link"
-                size="sm"
-                onClick={() => setNewLink(null)}
-                className="self-start px-0 text-[10px] text-text-dim no-underline hover:text-text-secondary"
-              >
-                知道了,关闭
-              </Button>
-            </div>
-          ) : null}
-
           <Card className="p-0">
             <table className="w-full border-collapse text-[12px]">
               <thead>
@@ -977,14 +953,17 @@ export function UserManagementSection() {
                     >
                       <td className="px-3 py-2.5">
                         <div className="flex flex-col">
-                          <span className="font-medium text-text-primary">{u.handle}</span>
+                          <span className="font-medium text-text-primary">{u.username}</span>
                           <span className="font-mono text-[10px] text-text-dim">
                             {u.linked_chat ? `IM: ${u.linked_chat}` : "未绑定 IM"}
+                            {u.must_change_password ? " · 待改密" : ""}
                           </span>
                         </div>
                       </td>
                       <td className="px-3 py-2.5">
-                        <Badge variant="accent">tenant</Badge>
+                        <Badge variant={u.role === "admin" ? "accent" : "idle"}>
+                          {u.role}
+                        </Badge>
                       </td>
                       <td className="px-3 py-2.5 font-mono text-[11px] text-text-dim">
                         {u.created_at ? u.created_at.slice(0, 10) : "—"}
@@ -993,17 +972,40 @@ export function UserManagementSection() {
                         {confirmDelete === u.id ? (
                           <span className="inline-flex items-center gap-1.5">
                             <span className="text-[11px] font-mono text-status-error">删除?</span>
-                            <Button
-                              variant="destructive"
-                              size="sm"
-                              onClick={() => onDelete(u.id)}
-                            >
+                            <Button variant="destructive" size="sm" onClick={() => onDelete(u.id)}>
                               确认
+                            </Button>
+                            <Button variant="ghost" size="sm" onClick={() => setConfirmDelete(null)}>
+                              取消
+                            </Button>
+                          </span>
+                        ) : resetFor === u.id ? (
+                          <span className="inline-flex items-center gap-1.5">
+                            <Input
+                              type="password"
+                              data-testid={`settings-user-reset-input-${u.id}`}
+                              value={resetPassword}
+                              placeholder="新临时密码"
+                              autoComplete="new-password"
+                              onChange={(e) => setResetPassword(e.target.value)}
+                              disabled={resetting}
+                              className="w-40 font-mono"
+                            />
+                            <Button
+                              size="sm"
+                              data-testid={`settings-user-reset-go-${u.id}`}
+                              disabled={resetting || resetPassword.length === 0}
+                              onClick={() => void onReset(u.id)}
+                            >
+                              确认重置
                             </Button>
                             <Button
                               variant="ghost"
                               size="sm"
-                              onClick={() => setConfirmDelete(null)}
+                              onClick={() => {
+                                setResetFor(null);
+                                setResetPassword("");
+                              }}
                             >
                               取消
                             </Button>
@@ -1013,13 +1015,19 @@ export function UserManagementSection() {
                             <Button
                               variant="ghost"
                               size="sm"
-                              onClick={() => revealAndCopy(u.id)}
+                              data-testid={`settings-user-reset-${u.id}`}
+                              onClick={() => {
+                                setResetFor(u.id);
+                                setResetPassword("");
+                                setConfirmDelete(null);
+                              }}
                             >
-                              复制链接
+                              重置密码
                             </Button>
                             <Button
                               variant="ghost"
                               size="sm"
+                              data-testid={`settings-user-delete-${u.id}`}
                               onClick={() => setConfirmDelete(u.id)}
                             >
                               删除
@@ -1034,25 +1042,53 @@ export function UserManagementSection() {
             </table>
 
             <div className="border-t border-surface-800 px-3 py-2.5">
-              <form onSubmit={onCreate} className="flex items-end gap-2">
-                <div className="flex flex-1 flex-col gap-1.5">
-                  <Label htmlFor="settings-user-handle">新用户名 / Handle</Label>
+              <form onSubmit={onCreate} className="flex flex-wrap items-end gap-2">
+                <div className="flex flex-1 flex-col gap-1.5 min-w-40">
+                  <Label htmlFor="settings-user-username">用户名 / Username</Label>
                   <Input
-                    id="settings-user-handle"
+                    id="settings-user-username"
                     type="text"
                     autoComplete="off"
-                    value={handle}
-                    onChange={(e) => setHandle(e.target.value)}
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
                     disabled={creating}
                     spellCheck={false}
                     placeholder="alice"
                     className="font-mono"
                   />
                 </div>
+                <div className="flex flex-1 flex-col gap-1.5 min-w-40">
+                  <Label htmlFor="settings-user-password">初始密码 / Password</Label>
+                  <Input
+                    id="settings-user-password"
+                    type="password"
+                    autoComplete="new-password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    disabled={creating}
+                    placeholder="≥ 8 位"
+                    className="font-mono"
+                  />
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="settings-user-role">角色 / Role</Label>
+                  <select
+                    id="settings-user-role"
+                    data-testid="settings-user-role"
+                    value={role}
+                    disabled={creating}
+                    onChange={(e) => setRole(e.target.value === "admin" ? "admin" : "member")}
+                    className="h-9 rounded-md border border-surface-700 bg-surface-900 px-2 text-[12px] text-text-primary"
+                  >
+                    <option value="member">member</option>
+                    <option value="admin">admin</option>
+                  </select>
+                </div>
                 <Button
                   type="submit"
                   size="default"
-                  disabled={creating || handle.trim().length === 0}
+                  data-testid="settings-user-create"
+                  disabled={creating || username.trim().length === 0 || password.length === 0}
                 >
                   {creating ? "…" : "添加用户"}
                 </Button>
@@ -1063,9 +1099,9 @@ export function UserManagementSection() {
           <p className="flex items-start gap-1.5 text-[10px] font-mono text-text-dim leading-relaxed">
             <Link2 className="size-3.5 shrink-0 translate-y-0.5" />
             <span>
-              新增用户铸一次性链接 <span className="text-text-secondary">?token=patelebot:&lt;hex&gt;</span>{" "}
-              —— 只显一次,复制给本人;列表永不回 token。诚实边界:同一台机器、同一个 OS 账号下是
-              <b className="text-text-secondary">软隔离(UX)</b>、不是安全边界。
+              初始密码只用于交接:对方首次登录后必须先改密码(管理员重置同理,并且会立刻踢掉该账号所有登录)。
+              脚本/CLI 用各自账号的 <span className="text-text-secondary">API 令牌</span>(设置 →
+              账号里生成),不共享密码。
             </span>
           </p>
         </div>

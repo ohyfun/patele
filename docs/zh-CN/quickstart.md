@@ -15,7 +15,7 @@ curl -sSL https://raw.githubusercontent.com/firstintent/patelebot/main/install.s
 patelebot daemon start
 ```
 
-在电脑或手机浏览器打开终端打印的登录链接即可。*（在仓库目录里运行 `patelebot daemon start` 也会顺手自动注册该仓库。）*
+在电脑或手机浏览器打开终端打印的 Web 地址，用账号密码登录即可。首次部署的初始账号是 **`patele` / `patele`**，登录后会被要求立即改密码。*（在仓库目录里运行 `patelebot daemon start` 也会顺手自动注册该仓库。）*
 
 ---
 
@@ -31,7 +31,7 @@ patelebot daemon start
 ## 3. Daemon 管理与卸载
 
 ```bash
-patelebot daemon start     # 后台启动（自动打印 Web 控制台登录链接）
+patelebot daemon start     # 后台启动（自动打印 Web 控制台地址）
 patelebot daemon status    # 查看运行状态与版本
 patelebot daemon restart   # 重启守护进程
 patelebot daemon stop      # 停止守护进程（会话与记录保留）

@@ -11,6 +11,22 @@ This fork narrows `ccteam` to **Pi** as the only agent harness and **Telegram** 
 - **CLI**: `--dsh-web-bind`, relay/DSH flags and the `dsh-plugins/` companion package are removed.
 - **Environment**: only `PATELEBOT_PI_BIN` overrides the agent binary. All other `*_BIN` and vendor-specific variables are ignored.
 
+### 1.1 Web Console login (accounts, not tokens)
+
+The console no longer signs people in with a pasted token.
+
+- **Log in with a username and password.** A fresh install creates `patele` / `patele` and forces a
+  password change on the first sign-in. Passwords are stored as Argon2id hashes, and the browser
+  holds an HttpOnly session cookie (7 days) — no token lives in `localStorage` and `?token=…` links
+  no longer authenticate.
+- **`?token=…` URLs stop working.** Use the Web address the daemon prints and sign in.
+- **`~/.patelebot/secrets/web-token` is now the ADMIN API token** (scripts / CLI), not a browser
+  login. It is adopted as the bootstrap admin's API token on first start, so existing scripts keep
+  working. Each account can issue/revoke its own API token in **Settings → Account**.
+- **Per-user "personal links" are gone.** Accounts are created in **Settings → Admin → Users**
+  (username + handover password + role); the new user must change the password at first login.
+- **Roles**: `admin` manages users and sees every project; `member` sees only what it owns.
+
 ## 2. Home directory
 
 - Active home: `~/.patelebot` (override with `PATELEBOT_HOME`).

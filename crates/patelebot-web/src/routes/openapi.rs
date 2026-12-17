@@ -149,6 +149,13 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
     OpenApiRouter::with_openapi(ApiDoc::openapi())
         // capabilities
         .routes(routes!(super::capabilities::handle_capabilities))
+        // Account logins: the browser's way in (password -> session cookie).
+        .routes(routes!(super::auth::handle_login))
+        .routes(routes!(super::auth::handle_logout))
+        .routes(routes!(super::auth::handle_me))
+        .routes(routes!(super::auth::handle_change_password))
+        .routes(routes!(super::auth::handle_issue_api_token))
+        .routes(routes!(super::auth::handle_revoke_api_token))
         // spawn-tuning discovery — the affordance side of `POST .../sessions`
         // taking `model` + `effort` (no project named, so no project ACL).
         .routes(routes!(super::models::handle_models))
@@ -172,8 +179,8 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
             super::users::handle_list_users
         ))
         .routes(routes!(super::users::handle_delete_user))
-        // v0.8.20 F3 — admin re-reveals a tenant's personal login link.
-        .routes(routes!(super::users::handle_user_link))
+        // Admin-issued password reset (forces a change at next login).
+        .routes(routes!(super::users::handle_reset_user_password))
         // v0.8.20 F2 — per-user IM bot config (self-serve `/me/im` + admin).
         .routes(routes!(
             super::users::handle_put_me_im,

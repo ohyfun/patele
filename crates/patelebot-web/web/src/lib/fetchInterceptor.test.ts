@@ -1,5 +1,42 @@
-import { describe, it, expect } from "vitest";
-import { classifyAuthError, requestIsBackground } from "./fetchInterceptor";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+
+vi.hoisted(() => {
+  // The interceptor talks to `window` (fetch + events); the unit env is node.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const g = globalThis as any;
+  if (typeof g.window === "undefined") {
+    const listeners = new Map<string, Set<EventListener>>();
+    g.window = {
+      addEventListener: (type: string, fn: EventListener) => {
+        const set = listeners.get(type) ?? new Set<EventListener>();
+        set.add(fn);
+        listeners.set(type, set);
+      },
+      removeEventListener: (type: string, fn: EventListener) => {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatchEvent: (event: Event) => {
+        for (const fn of listeners.get(event.type) ?? []) fn(event);
+        return true;
+      },
+      fetch: (...args: unknown[]) => (globalThis.fetch as unknown as (...a: unknown[]) => unknown)(...args),
+      location: { origin: "http://localhost" },
+    };
+  }
+  if (typeof g.CustomEvent === "undefined") {
+    g.CustomEvent = class CustomEvent extends Event {
+      constructor(type: string) {
+        super(type);
+      }
+    };
+  }
+});
+import {
+  AUTH_REQUIRED_EVENT,
+  installFetchErrorToasts,
+  requestIsBackground,
+  resetAuthRequired,
+} from "./fetchInterceptor";
 import { BACKGROUND_REQUEST_HEADER } from "./backgroundRequest";
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -9,51 +46,40 @@ function jsonResponse(status: number, body: unknown): Response {
   });
 }
 
-describe("classifyAuthError", () => {
-  it("returns null for non-401 responses", async () => {
-    expect(await classifyAuthError(jsonResponse(200, { ok: true }))).toBeNull();
-    expect(await classifyAuthError(jsonResponse(403, { error: "x" }))).toBeNull();
-    expect(await classifyAuthError(jsonResponse(500, { error: "x" }))).toBeNull();
+/** Drive one `fetch` through the installed wrapper and count the events it
+ *  produces on `window`. */
+async function runFetch(url: string, status: number): Promise<number> {
+  let fired = 0;
+  const onAuth = () => {
+    fired += 1;
+  };
+  window.addEventListener(AUTH_REQUIRED_EVENT, onAuth);
+  const original = globalThis.fetch;
+  globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse(status, { error: "x" })) as never;
+  installFetchErrorToasts();
+  await window.fetch(url);
+  globalThis.fetch = original;
+  window.removeEventListener(AUTH_REQUIRED_EVENT, onAuth);
+  return fired;
+}
+
+describe("a 401 becomes ONE auth-required event", () => {
+  beforeEach(() => resetAuthRequired());
+  afterEach(() => resetAuthRequired());
+
+  it("fires on an /api call", async () => {
+    expect(await runFetch("/api/v1/projects", 401)).toBe(1);
+    // Deduped: a burst of concurrent 401s produces one sign-in prompt.
+    expect(await runFetch("/api/v1/sessions", 401)).toBe(0);
   });
 
-  // Regression: when the server returns 401 with `error: "login_required"`
-  // (token valid, passphrase session missing), the client must NOT treat
-  // this as a token rejection. Without this distinction the user pastes
-  // a fresh token, the server responds login_required, and the SPA loops
-  // them back to the token-entry page with "Invalid token" forever.
-  it("classifies 401 login_required as login_required", async () => {
-    const res = jsonResponse(401, {
-      error: "login_required",
-      message: "Passphrase login required",
-    });
-    expect(await classifyAuthError(res)).toBe("login_required");
+  it("does not fire for the login call itself (that 401 is 'wrong password')", async () => {
+    expect(await runFetch("/api/v1/auth/login", 401)).toBe(0);
   });
 
-  it("classifies 401 unauthorized as unauthorized", async () => {
-    const res = jsonResponse(401, {
-      error: "unauthorized",
-      message: "Invalid or missing auth token",
-    });
-    expect(await classifyAuthError(res)).toBe("unauthorized");
-  });
-
-  it("falls back to unauthorized on non-JSON 401 body", async () => {
-    const res = new Response("not json", { status: 401 });
-    expect(await classifyAuthError(res)).toBe("unauthorized");
-  });
-
-  it("falls back to unauthorized on JSON 401 without an error field", async () => {
-    const res = jsonResponse(401, { message: "no error key" });
-    expect(await classifyAuthError(res)).toBe("unauthorized");
-  });
-
-  // The classifier clones before reading; the original body must remain
-  // readable so downstream handlers (fetchJson, etc.) can still parse it.
-  it("leaves the original response body readable", async () => {
-    const res = jsonResponse(401, { error: "login_required" });
-    await classifyAuthError(res);
-    const body = await res.json();
-    expect(body).toEqual({ error: "login_required" });
+  it("does not fire for non-API paths or non-401 statuses", async () => {
+    expect(await runFetch("/app/", 401)).toBe(0);
+    expect(await runFetch("/api/v1/projects", 500)).toBe(0);
   });
 });
 

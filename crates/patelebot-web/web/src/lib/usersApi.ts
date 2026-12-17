@@ -11,53 +11,54 @@
 import type { ImConfigStatus, ImPlatform } from "./configApi";
 import { httpError } from "./httpError";
 
-/** One tenant as `GET /api/v1/users` returns it — never carries the token. */
+/** One account as `GET /api/v1/users` returns it — never a password or token. */
 export interface TenantView {
   id: string;
-  handle: string;
+  username: string;
+  /** `admin` runs the instance; `member` sees only what it owns. */
+  role: "admin" | "member";
+  /** A password change is pending (fresh account / admin reset). */
+  must_change_password: boolean;
+  /** Whether a personal API token exists (the value is never re-listed). */
+  has_api_token: boolean;
   /** Linked IM chat (`"channel:chat_id"`), if any. */
   linked_chat: string | null;
   created_at: string;
 }
 
-/** `POST /api/v1/users` response — the new tenant + its one-time personal link. */
-export interface CreateUserResponse {
-  tenant: TenantView;
-  /** Relative `/?token=patelebot:<hex>` — shown ONCE; the token is never re-listed. */
-  personal_link: string;
-}
-
-/** `GET /api/v1/users` — list tenants (admin only). */
+/** `GET /api/v1/users` — list accounts (admin only). */
 export function listUsers(): Promise<TenantView[]> {
   return getJson<TenantView[]>("/api/v1/users");
 }
 
-/** `POST /api/v1/users` — mint a tenant (admin only). Returns the one-time link. */
-export function createUser(handle: string): Promise<CreateUserResponse> {
-  return sendJson<CreateUserResponse>("/api/v1/users", "POST", { handle });
+/** `POST /api/v1/users` — create an account (admin only). The password is a
+ *  one-time handover: the user must change it at first login. */
+export function createUser(
+  username: string,
+  password: string,
+  role: "admin" | "member" = "member",
+): Promise<TenantView> {
+  return sendJson<TenantView>("/api/v1/users", "POST", { username, password, role });
 }
 
-/** `DELETE /api/v1/users/{id}` — remove a tenant (admin only). */
+/** `POST /api/v1/users/{id}/password` — admin-issued reset (forces a change). */
+export function resetUserPassword(
+  id: string,
+  password: string,
+): Promise<{ reset: boolean; must_change_password: boolean }> {
+  return sendJson<{ reset: boolean; must_change_password: boolean }>(
+    `/api/v1/users/${encodeURIComponent(id)}/password`,
+    "POST",
+    { password },
+  );
+}
+
+/** `DELETE /api/v1/users/{id}` — delete an account (admin only). */
 export function deleteUser(id: string): Promise<{ removed: boolean }> {
   return sendJson<{ removed: boolean }>(
     `/api/v1/users/${encodeURIComponent(id)}`,
     "DELETE",
   );
-}
-
-/** `GET /api/v1/users/{id}/link` response — a tenant's personal login link. */
-export interface UserLinkResponse {
-  id: string;
-  handle: string;
-  /** Relative `/?token=patelebot:<hex>` the tenant opens to sign in. */
-  personal_link: string;
-}
-
-/** `GET /api/v1/users/{id}/link` — re-reveal a tenant's personal login link
- *  (admin only). v0.8.20 F3: unlike the list (which never carries the token),
- *  this lets the admin re-copy any tenant's link at any time. */
-export function getUserLink(id: string): Promise<UserLinkResponse> {
-  return getJson<UserLinkResponse>(`/api/v1/users/${encodeURIComponent(id)}/link`);
 }
 
 /** `PUT /api/v1/me/im` body — per-platform PATCH semantics: an OMITTED

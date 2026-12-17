@@ -23,6 +23,8 @@ pub mod actions;
 pub mod agents;
 pub mod api_v1;
 pub mod assets;
+// Account logins (password -> session cookie): the console's way in.
+pub mod auth;
 // v0.8.6 W5b ResDisk — resource API: capabilities probe.
 pub mod capabilities;
 // v0.8.18 柱1 — host-keyed agent report (`GET /api/v1/hosts` + `/{host}` +
