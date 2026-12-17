@@ -111,13 +111,11 @@ describe("Sidebar SSR structure", () => {
     expect(historyRows).toHaveLength(2);
   });
 
-  it("puts a one-click sign-out on the account row (and the rail)", () => {
-    const html = renderSidebar([], { onLogout: () => {} });
-    expect(html).toContain('data-testid="side-logout"');
-    expect(html).toContain('aria-label="退出登录"');
-    expect(html).toContain('data-testid="side-logout-rail"');
-    // No hook (an embedding surface) → no control, so nothing dead is painted.
-    expect(renderSidebar([])).not.toContain('data-testid="side-logout"');
+  it("keeps sign-out out of the sidebar (it lives in Settings → Account)", () => {
+    const html = renderSidebar([], {});
+    expect(html).not.toContain('data-testid="side-logout"');
+    expect(html).not.toContain('data-testid="side-logout-rail"');
+    expect(html).not.toContain("退出登录");
   });
 
   it("puts a delete control on every session row", () => {

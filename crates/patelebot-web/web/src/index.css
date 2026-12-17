@@ -353,22 +353,7 @@ button { font-family: inherit; cursor: pointer; }
 .srow .rename-input { flex: 1; }
 .side-bottom { border-top: 1px solid var(--border-soft); padding: 8px 0 10px; display: flex; flex-direction: column; gap: 2px; }
 .side-user { display: flex; align-items: center; gap: 9px; padding: 7px 20px 2px; font-size: 13px; color: var(--text-muted); }
-/* The account row ends with the sign-out control. It is a LABELLED pill (an
-   icon-only control read as decoration), and the first click only arms it. */
 .side-user .side-user-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.side-user .side-logout {
-  margin-left: auto; display: inline-flex; align-items: center; gap: 5px; flex: none;
-  height: 24px; padding: 0 8px; border-radius: 999px; font-size: 12px;
-  color: var(--text-muted); background: none; border: 1px solid transparent; cursor: pointer;
-  transition: background .15s, color .15s, border-color .15s;
-}
-.side-user .side-logout svg { width: 13px; height: 13px; }
-.side-user .side-logout:hover { background: var(--bg-hover); color: var(--text); }
-.side-user .side-logout.armed {
-  color: var(--red-text); background: var(--red-soft);
-  border-color: color-mix(in srgb, var(--red) 35%, var(--border));
-}
-.rail-btn.armed { color: var(--red-text); background: var(--red-soft); }
 
 /* 折叠态:窄图标列(顺序与展开一致:logo→展开→搜索→新建→工作流→会话区空白→设置→账号) */
 .side-mini { display: none; }
