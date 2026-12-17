@@ -3626,6 +3626,7 @@ fn button_action_command(action: &str) -> Option<String> {
         "projects" => "/projects",
         "help" => "/help",
         "model" => "/model",
+        "effort" => "/effort",
         "interrupt" => "/interrupt",
         _ => {
             // `new-effort:<effort>:<vendor>[:<model>]` — the effort leads
@@ -7278,11 +7279,13 @@ impl Gateway {
         match step {
             NextStep::Session | NextStep::SessionControls => {
                 if self.current_session.contains(chat) {
-                    // Status and model are what a thread reaches for; interrupt
-                    // is easy to regret, so it is the smallest, last button.
+                    // Status, model and effort (thinking level) are what a
+                    // thread reaches for; interrupt is easy to regret, so it
+                    // is the smallest, last button.
                     let mut controls = vec![
                         action_option("status", "📊 状态", Primary),
                         action_option("model", "🧠 模型", Primary),
+                        action_option("effort", "🎚️ 思考", Primary),
                     ];
                     controls.extend(lists(Normal));
                     controls.push(action_option("interrupt", "⏹ 中断", Minor));
@@ -31934,6 +31937,7 @@ mod tests {
             vec![
                 "act:status",
                 "act:model",
+                "act:effort",
                 "act:sessions",
                 "act:projects",
                 "act:interrupt"
@@ -32350,6 +32354,7 @@ mod tests {
             vec![
                 "act:status",
                 "act:model",
+                "act:effort",
                 "act:sessions",
                 "act:projects",
                 "act:interrupt"
