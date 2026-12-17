@@ -119,9 +119,6 @@ pub struct AppState {
     /// a standalone/default state gets its own (empty) hub — handlers work,
     /// spawns simply find no connected hosts.
     pub host_hub: Arc<patelebot_harness::HostChannelHub>,
-    /// VENDOR-INSTALL-1 — admin one-click vendor install/update job table
-    /// (process-lifetime; jobs do not survive a daemon restart).
-    pub vendor_installs: Arc<crate::routes::vendor_install::VendorInstallManager>,
     /// Coalesces concurrent daemon-wide status aggregations. The completed
     /// result is never retained after its in-flight computation finishes.
     pub(crate) status_singleflight: crate::routes::status::StatusSingleflight,
@@ -191,9 +188,6 @@ impl AppState {
             mcp_sink: None,
             mcp_pending: None,
             host_hub: Arc::new(patelebot_harness::HostChannelHub::default()),
-            vendor_installs: Arc::new(
-                crate::routes::vendor_install::VendorInstallManager::default(),
-            ),
             status_singleflight: crate::routes::status::StatusSingleflight::default(),
             file_previews: Arc::new(crate::routes::files::PreviewRegistry::default()),
         }

@@ -193,8 +193,8 @@ impl PatelebotPaths {
     }
 
     /// `~/.patelebot/hooks/hook.sh` — V0.6.1 F139 dispatcher script the
-    /// terminal-protocol chat hooks (`claude_tui::ensure_chat_hooks_installed`)
-    /// point at; project creation installs no hooks (docs-local issue #212). The
+    /// terminal-protocol chat hooks point at; project creation installs no
+    /// hooks (docs-local issue #212). The
     /// script POSTs the the agent runtime hook stdin to the long-running
     /// daemon's `/internal/hook/:kind[/:action]` route (fast path) and
     /// falls back to `patelebot internal hook ...` when the daemon is

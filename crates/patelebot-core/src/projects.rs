@@ -490,30 +490,6 @@ fn scaffold_project(paths: &PatelebotPaths, new: &NewProject<'_>) -> Result<NewP
     })
 }
 
-/// Pre-mark `project_dir` as trusted in `~/.claude.json` so the first
-/// `pi --dangerously-skip-permissions` launch in this directory
-/// doesn't sit on the "Trust this folder?" prompt waiting for the
-/// keyboard.
-///
-/// **Test isolation** (two opt-in mechanisms — same shape as
-/// `setup_tool_surface`):
-///
-/// 1. `PATELEBOT_DISABLE_TOOL_SURFACE_BOOTSTRAP=1` → no-op entirely.
-///    Tests that exercise `bootstrap_project` for unrelated assertions
-///    set this via `disable_tool_surface_bootstrap_for_tests()` and
-///    don't want either the agent symlinks or the trust entry leaking
-///    into the developer's real home.
-/// 2. `CLAUDE_CONFIG_HOME=<dir>` → write to `<dir>/../.claude.json`
-///    instead of `$HOME/.claude.json`. Mirrors the resolution
-///    `user_claude_dir()` does for the agents/skills surface so a test
-///    setting just `CLAUDE_CONFIG_HOME=<tmp>/.claude` gets full
-///    redirection across the whole tool surface.
-///
-/// Without these guards, every test invoking `bootstrap_project` would
-/// append a `/tmp/.tmpXXXXXX/projects/<slug>` entry to the developer's
-/// real `~/.claude.json`, eventually bloating the file enough to break
-/// Pi login (regression observed 2026-05-06).
-///
 /// v0.8.24 Q7(默认:仅展示)— best-effort current git branch of a project
 /// working tree. `None` when the dir is not a git repo (or unreadable) —
 /// the UI then hides the branch dimension. Handles both a `.git` DIRECTORY

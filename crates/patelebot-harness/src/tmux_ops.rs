@@ -291,12 +291,11 @@ impl TmuxSession {
     /// needs to compose a multi-step input (e.g. paste text → press a
     /// specific control sequence before Enter).
     ///
-    /// The `ClaudeTuiAdapter::submit_turn` flow is the primary
+    /// The terminal-protocol submit flow is the primary
     /// consumer: user content goes through `send_keys_literal` and the
     /// submit is finalized by [`Self::send_keys_enter`]. Keeping the
     /// two halves separate is what lets `/exit` / `/compact` / `/new`
-    /// flow through Pi transparently (ccgram + OMC verified
-    /// pattern — see `references/oh-my-claudecode/` SessionMonitor).
+    /// flow through Pi transparently.
     pub fn send_keys_literal(&self, text: &str) -> Result<()> {
         if !self.exists() {
             bail!("send_keys_literal: session does not exist: {}", self.name);

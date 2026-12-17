@@ -9,7 +9,7 @@
 //!
 //! Adapted from openai/legacy harness `install-context` (`InstallMethod` enum +
 //! `current()` detection priority), Apache-2.0 — see `LICENSES.md`. The
-//! legacy harness `CodexPackageLayout` / releases / resources machinery is dropped
+//! upstream package-layout / releases / resources machinery is dropped
 //! (patelebot has no managed package tree); patelebot adds a marker-file layer
 //! (`~/.patelebot/install-channel`, written by `install.sh` on a successful
 //! standalone install) that legacy harness has no equivalent of.

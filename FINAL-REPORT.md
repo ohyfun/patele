@@ -1,65 +1,93 @@
 # FINAL REPORT — patelebot pi-only / Telegram-only delivery status
 
-Date: 2026-12-16 (work tree: `/home/f/tmp/tmp/pibot/patelebot`). Updated after Wave 6 cleanup.
-Task source: `TASKS.md` (Wave 0–5). Ledger: `LEDGER.md`.
+Date: 2026-12-17 (work tree: `/data/pibot/patelebot`, git repo rooted at `patelebot/` only —
+`ccteam/` and the planning notes stay out of version control).
+Task source: `TASKS.md` (Wave 0–5). Ledger: `LEDGER.md` (rows `F*`, `G*`, `T-*`, `W6-*`, `W7-*`, `W8-*`).
 
-## 1. Gate results (measured)
+## 1. Gate results (measured in this environment, 2026-12-17)
 
 | Gate | Command | Result |
 |---|---|---|
+| Full gate | `make gate` | **exit 0 — "gate green."** |
 | Format | `cargo fmt --all -- --check` | exit 0 |
 | Check | `cargo check -q --workspace --all-targets` | exit 0 |
-| Clippy | `cargo clippy -q --workspace --all-targets -- -D warnings` | 0 warnings |
-| Docs | `cargo doc -q --workspace --no-deps` | 0 warnings |
-| Workspace tests | `cargo test -q --workspace --no-fail-fast` | **2710 passed / 0 failed / 9 ignored** (`/tmp/ws_test_wave6c.log`) |
-| Frontend | `cd crates/patelebot-web/web && npx tsc -b && npx vitest run` | tsc 0 error; **69 files / 836 tests passed / 0 failed** |
-| Release binary | `cargo build --release -p patelebot-cli` | exit 0 |
-| Binary smoke | `--version`, `--help`, `doctor` (isolated HOME), `daemon start/status/restart/stop` | all exit 0; `doctor` 8 pass / 1 warn / 2 skip READY; `--help` has no DSH/relay/vendor flags |
-| Migration tests | `cargo test -q -p patelebot-core --test migration_compat_test` | 3 passed / 0 failed |
-| Telegram e2e | `cargo test -q -p patelebot-im --test e2e_telegram_manages_pi_session` ×2 | 1 passed ×2 |
+| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | 0 warnings |
+| Rust tests | `make test` + `make test-web` | **135 suites / 2650 passed / 0 failed** (`/tmp/qwenwork/gate2.log`) |
+| SPA lint / unit | `npm run lint` + `npm run test:unit` | eslint clean; **51 files / 609 tests passed / 0 failed** |
+| SPA typecheck | `npx tsc -b` | exit 0, 0 diagnostics |
+| Vendor census | `python3 scripts/vendor-census.py` | production hits 136 = 131 `.claude` contract paths + 5 model ids; **UNCATEGORIZED = 0**; test fixtures 944 |
+| Doctor smoke | `patelebot doctor` (isolated `HOME`/`PATELEBOT_HOME`, stub `pi` on `PATH`) | **8 pass / 1 warn / 2 skip — READY**; `--version` = `0.14.0 (f8b7942)`, `--help` lists no DSH/relay/vendor flags |
 
-## 2. Completed in this pass (TASKS.md)
+Not re-run on this host (no `pi` binary, no Telegram bot token): release-profile build,
+`daemon start/status/restart/stop` smoke, `e2e_telegram_manages_pi_session`, `make perf-gate`.
+Those were measured earlier on the original machine (see `LEDGER.md` `T-T5`, `T-H1`, `CL*`, `RD1`);
+re-run them on a host that has `pi` + a bot token before shipping.
 
-- **T0-1**: `LEDGER.md` repaired to 6 columns (`bad_rows= 0`).
+### Environment notes (reproducing the gate)
+
+- **Node ≥ 20.19 is required** for the SPA build — `crates/patelebot-web/build.rs` shells out to
+  `npm run build`, and Vite aborts on Node 18 (`CustomEvent is not defined`). This host ships
+  Node 18.20.4, so the gate was run with Node 22.14.0 first on `PATH`.
+- **`pi` must be resolvable (`pi --version` → exit 0)** for six MCP spawn tests
+  (`mcp_enroll_test` ×3, `mcp_session_bearer_test` ×3): the `agent` tool now answers
+  `vendor 'pi' is not installed on host 'local'` when the probe fails. A stub script that prints a
+  version is enough for the mock-level gate; a real `pi` is required for the live paths.
+
+## 2. Completed in this pass
+
 - **Wave 1 (T-I1..T-I10)**: docs/README/AGENTS/install/Makefile/scripts/examples/CI scrubbed to Pi + Telegram + Web; `dsh-plugins/` deleted (default decision); `docs/pi-only-contract.md` + `docs/feature-parity-matrix.md` written.
 - **Wave 2 (T-M1..T-M4)**: legacy `~/.ccteam` detection + `patelebot doctor --migrate-legacy-home` + `scripts/migrate_ccteam_home.py --from-legacy`; removed-field scanner + doctor `[WARN] config`; tolerant old progress/turns reading; `docs/migration.md` + zh-CN.
-- **Wave 3 (T-T1..T-T5)**: Pi missing-binary/empty-PATH error tests; Telegram retry/backoff/429/400/5xx tests; new `e2e_telegram_manages_pi_session`; migration fixtures; release binary smoke. Also removed dead vendor modules `auto_critic.rs`, `fallback_quota_test.rs` and the removed-vendor preference knobs (replaced with `check_for_update`), fixing the hygiene gate.
-- **Wave 4 (T-H1..T-H8)**: validated existing Telegram↔Pi command/menu/streaming/HITL/status/file paths and added/ran the required e2e; all green.
-- **Wave 5 (T-J1..T-J6)**: two consecutive full workspace runs green; flaky test `gateway::tests::a_turn_that_says_nothing_still_settles_its_request` root-caused and fixed (test accepted a second request before the first answered row was durably persisted; it now waits for the on-disk `answered` state); frontend green; smoke green.
+- **Wave 3 (T-T1..T-T5)**: Pi missing-binary/empty-PATH error tests; Telegram retry/backoff/429/400/5xx tests; `e2e_telegram_manages_pi_session`; migration fixtures; release binary smoke.
+- **Wave 4 (T-H1..T-H8)**: validated Telegram↔Pi command/menu/streaming/HITL/status/file paths.
+- **Wave 5 (T-J1..T-J6)**: two consecutive full workspace runs green; flaky `gateway::tests::a_turn_that_says_nothing_still_settles_its_request` root-caused (test accepted a second request before the first `answered` row was durable) and fixed.
+- **Wave 6 (T-W6-1..T-W6-6)**: deleted dead vendor-only modules (`vendor_quota`, `memory_bridge`, `plugin_resolution`, `vendor_compat`, `transcript_scanner`, `skill`, `auto_critic`); removed vendor fallback preferences, legacy state fields, Codex progress kinds, dead Claude transcript tailer/Bash wrapper; neutralized 517 vendor-named comment lines; cleared clippy and rustdoc warnings.
+- **Wave 7 (W7-*)**: Web console trimmed to Home / Hosts / Session / ChatConsole / Status / Settings / Access — team, marketplace, charter and workflow pages plus their backend routes removed.
+- **Wave 8 (W8-1..W8-4)**: see §3.
 
-## 3. Residual audit — Wave 6 cleanup + whitelist
+## 3. Wave 8 — install/quota surface removal + audit
 
-Wave 6 removed the remaining production-side vendor code/config surfaces:
+Dead vendor-product surfaces deleted (they had no pi equivalent):
 
-- Deleted dead vendor-only modules: `vendor_quota.rs`, `memory_bridge.rs`, `plugin_resolution.rs`, `vendor_compat.rs` (core+harness), `transcript_scanner.rs`, `skill.rs`, `auto_critic.rs`, `templates/memory_bridge_*.md`.
-- Simplified `GET /api/v1/vendors/quota` to the honest empty list (`pi` has no quota probe); removed `VendorQuotaService`, `quota_probe`, and `AppState.vendor_quotas`.
-- Removed legacy trust-entry writing (`~/.claude.json`), project settings hook scrubbing, and `remove --purge` settings edits; purge now touches only `.patelebot/`.
-- Removed vendor fallback preferences (`OnClaudeQuota`, `CodexFallbackPrefs`, `account_yield_secs`), legacy state fields (`claude_session_id`, `claude_pid`), `claude_md_template`, `DshUpstreamUnready`, Codex progress event kinds, and pinned multi-vendor effort tables.
-- Removed the dead Claude transcript tailer and Claude Bash wrapper parser; `transcript_tail` now only exposes `active_session_id_path`.
-- Neutralized 517 vendor-named comment lines in `crates/*/src`.
-- Updated affected tests rather than deleting behavior silently: `remove_test` now asserts user files survive purge; model-catalog/vendor-panel tests use `pi`/`future`/`other` synthetic vendors; cost/preferences/state tests updated for removed fields.
+- **Backend**: `routes/vendor_install.rs`, `routes/vendor_quota.rs`, `routes/usage.rs` (+ their three
+  test files); the three route registrations and the `usage` OpenAPI tag; the
+  `POST /api/v1/hosts/{host}/register-mcp` endpoint; `AppState` usage/probe fields;
+  `AgentProbeSpec::install_recipe` and its shell-free-argv safety test.
+- **Frontend**: `HostsView` rewritten as a pi-only host card (no eight-vendor table, no install CTA,
+  no quota bars). Orphaned modules deleted after `git grep HEAD` proved zero importers:
+  `AvatarMenu`, `CostPill`, `terminalFocus`, `useEdgeSwipe`, `usePushSubscription`,
+  `useKeyboardShortcuts`, `usePolledSnapshot`, `quotaBars`, `vendorLatest`, `vendorQuotaApi`
+  (removed files are parked in `/data/pibot/.trash/wave8/`, not destroyed).
+- **Comment truth pass**: 24 doc/comment sites still naming deleted symbols
+  (`ClaudeTuiAdapter`, `ClaudeStreamJsonAdapter`, `AcpTransport`, `CodexJsonRpcClient`, `codex_exec`,
+  `CodexPackageLayout`, `references/oh-my-claudecode`, the `~/.claude.json` pre-trust paragraph,
+  `docs/claude-code-tool-surface.md`, `Budgets.claude`, `claude-code` harness ids) rewritten to the
+  pi-only reality.
+- **Audit tooling**: `scripts/vendor-census.py` splits production from test code (inline
+  `#[cfg(test)]`, `crates/*/tests/`, `*.test.ts(x)`, `*.spec.ts`) and classifies every hit as
+  `path` / `model` / `legacy`; an uncategorized production hit exits 1, so the whitelist is now
+  executable rather than prose.
 
-### Residual census (post-Wave 6)
+### Residual census (post-Wave 8)
 
-Command:
-```bash
-grep -rn --binary-files=text -iE "claude|codex|opencode|grok|kimi|dsh_|antigravity|slack|lark|feishu|discord" . \
-  --exclude-dir=.baseline --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist --exclude-dir=.git
-```
-Result: **1569 lines / 220 files**, all in the following whitelist categories:
+`python3 scripts/vendor-census.py` → production 136 hits, test 944 hits:
 
-1. **User-project overlay paths** — `.claude/agents/`, `.claude/skills/`, `.claude/settings.local.json`, `CLAUDE.md` (explicitly preserved by project rules; patelebot must keep reading user files).
-2. **Fixture model IDs** — `claude-sonnet-*`, `claude-opus-*`, `claude-fable-*` data values in tests.
-3. **Migration/detection tokens** — `patelebot-core/src/migration.rs` removed-field scanner token list; `docs/migration.md`, `docs/pi-only-contract.md`, `docs/feature-parity-matrix.md` describe what was removed; `crates/patelebot-core/tests/migration_compat_test.rs` legacy fixtures.
-4. **Generic test fixtures / negative assertions** — tests under `crates/*/tests/` and inline `#[cfg(test)]` modules that use removed vendor names as opaque sample strings or reject-them assertions.
-5. **Planning/ledger history** — `target.md`, `TASKS.md`, `LEDGER.md`, `FINAL-REPORT.md`, `docs/feature-parity-matrix.md` intentionally record the removal scope.
-6. **Frontend fixtures** — `crates/patelebot-web/web/**/*.test.*` / `tests/*.spec.ts` fixture data (production `web/src` is vendor-clean except allowed `.claude/` path strings / model IDs).
+1. **`path` (131)** — `.claude/agents/<role>.md`, `.claude/skills`, `.claude/settings.local.json`,
+   `CLAUDE.md`. These are the agent runtime's real contract; project files are user-owned and must
+   keep being read, never rewritten.
+2. **`model` (5)** — `claude-*` model ids in docs/examples. Model ids stay advisory data; the fork
+   never branches on them.
+3. **Test fixtures (944)** — `crates/*/tests/`, inline `#[cfg(test)]` modules, `web/**/*.test.ts(x)`
+   and `web/tests/*.spec.ts` use retired vendor names as opaque sample strings or as
+   reject-them assertions (e.g. `serde_json::from_str::<AgentVendor>("\"claude\"").is_err()`).
+4. **History** — `LEDGER.md`, `TASKS.md`, `target.md`, `FINAL-REPORT.md`, `docs/{pi-only-contract,
+   feature-parity-matrix,migration}.md` intentionally record what was removed.
 
-Cross-check for un-whitelisted production code: a scan of `crates/*/src` up to the first `#[cfg(test)]` for matching tokens outside comments, excluding `.claude/`, model IDs and `CLAUDE.md`, returns **0 hits**. Therefore production code/config is vendor-clean; only whitelisted test fixtures/comments/history remain. T-T6/T-J2 are now marked **DONE(whitelist documented)**.
+`T-T6` / `T-J2` are closed on that basis (production `UNCATEGORIZED = 0`, exit 0).
 
 ## 4. Decisions applied (user: 默认)
 
-- Discord: removed with non-Telegram providers.
+- Discord / Slack / Lark / Feishu: removed with the non-Telegram providers.
 - `dsh-plugins/`: deleted entirely.
-- Legacy home: detect + warn + explicit migration command/script (no silent use).
-- Phase H: authorized and validated with the new e2e.
+- Legacy home: detect + warn + explicit migration command/script (never silently used).
+- Terminal (tmux/rmux) protocol: maintenance-only, no new dependencies (repo red line).
+- Version control: only `patelebot/` is a git repo; `ccteam/` and planning notes stay untracked.

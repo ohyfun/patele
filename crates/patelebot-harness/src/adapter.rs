@@ -194,11 +194,10 @@ impl PermissionMode {
 /// session is driven.
 ///
 /// - `StreamJson` (default) — the lightweight chat path: a long-running
-///   `pi` child over a bidirectional NDJSON pipe
-///   (`ClaudeStreamJsonAdapter`). No PTY / pane / hook chain.
-/// - `Terminal` — the advanced path: a tmux PTY + `pi` TUI
-///   (`claude_tui::ClaudeTuiAdapter`); needed only when
-///   the user wants the byte-faithful terminal mirror / attach.
+///   `pi` child over a bidirectional NDJSON pipe (the pi RPC adapter). No
+///   PTY / pane / hook chain.
+/// - `Terminal` — the advanced path: a tmux PTY + `pi` TUI; needed only
+///   when the user wants the byte-faithful terminal mirror / attach.
 ///
 /// Named `protocol` (NOT `backend`) per PRD §七 ②: `backend` is reserved for
 /// the v0.9 **host** axis. the legacy harness sessions carry a protocol value too but it
@@ -304,8 +303,7 @@ pub enum EventAttachment {
 /// `mcp_reconnect` was the last candidate and was withdrawn after measurement:
 /// it makes the vendor re-resolve its server list from the machine's global
 /// config and silently replaces the session's own `(sid, secret)` principal
-/// with the machine credential (see
-/// `execution::claude_stream_json::ClaudeStreamJsonAdapter::rebuild_tool_surface`).
+/// with the machine credential.
 /// A vendor that ever gains a real in-place rebuild adds its own variant back;
 /// until then "rebuilt" is not an outcome an adapter can claim by accident.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1883,8 +1881,7 @@ pub struct AgentSpecBrief {
 /// silently degrading (`/cmd` → literal text, `/sessions` → blank).
 #[async_trait::async_trait]
 pub trait HarnessAdapter: Send + Sync {
-    /// Stable identifier, e.g. `"claude-bg"`, `"claude-tui"`,
-    /// `"legacy harness-exec"`.
+    /// Stable identifier, e.g. `"pi-rpc"`, `"legacy harness-exec"`.
     fn name(&self) -> &'static str;
 
     /// Vendor classifier — orchestrator routing + cost pricing key.
@@ -2202,8 +2199,7 @@ pub trait HarnessAdapter: Send + Sync {
 /// Error type returned by every fallible [`HarnessAdapter`] surface.
 ///
 /// V0.6.0 F107 drops the old `&'static str` constraint on
-/// `NotImplemented::reason` so stub adapters (Wave 1
-/// `claude_tui::ClaudeTuiAdapter`) can carry a
+/// `NotImplemented::reason` so stub adapters can carry a
 /// dynamic message naming which wave will fill the gap.
 #[derive(Debug, Error)]
 pub enum HarnessError {

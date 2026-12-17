@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { deleteHost, getHostDetail, getHosts, getJoinToken, mintJoinToken, registerMcp } from "./hostsApi";
+import { deleteHost, getHostDetail, getHosts, getJoinToken, mintJoinToken } from "./hostsApi";
 
 const realFetch = globalThis.fetch;
 
@@ -85,31 +85,6 @@ describe("hostsApi", () => {
     );
     await getHostDetail("local");
     expect(fetchMock).toHaveBeenCalledWith("/api/v1/hosts/local", expect.anything());
-  });
-
-  it("registerMcp POSTs with the optional vendor query", async () => {
-    const fetchMock = vi.mocked(globalThis.fetch);
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse(200, { registered: ["claude"], paths: { claude: "/home/u/.claude.json" } }),
-    );
-    const got = await registerMcp("local", "claude");
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/v1/hosts/local/register-mcp?vendor=claude",
-      expect.objectContaining({ method: "POST", credentials: "same-origin" }),
-    );
-    expect(got.registered).toContain("claude");
-  });
-
-  it("registerMcp without a vendor registers all (no query)", async () => {
-    const fetchMock = vi.mocked(globalThis.fetch);
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse(200, { registered: ["claude", "codex"], paths: {} }),
-    );
-    await registerMcp("local");
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/v1/hosts/local/register-mcp",
-      expect.objectContaining({ method: "POST" }),
-    );
   });
 
   it("getJoinToken GETs /api/v1/hosts/join-token (token may be null)", async () => {

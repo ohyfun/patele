@@ -126,10 +126,9 @@ async fn serve_scalar_js() -> impl IntoResponse {
     tags(
         (name = "capabilities", description = "Harness vendor probe"),
         (name = "models", description = "Spawn-tuning discovery: per-vendor observed model ids + reasoning-effort ladders (advisory affordance, never a spawn allowlist)"),
-        (name = "hosts", description = "Host registry + agent report (local + satellites: join-token/join; reverse control channel + exec dial-back ride WS at /hosts/channel and /hosts/exec/{nonce}; register-mcp)"),
+        (name = "hosts", description = "Host registry + pi report (local + satellites: join-token/join; reverse control channel + exec dial-back ride WS at /hosts/channel and /hosts/exec/{nonce})"),
         (name = "users", description = "档1 per-user web tenant management (admin-gated; web-first, no CLI — mint personal links, list, delete)"),
         (name = "status", description = "Daemon-wide status snapshot (health · sessions live/idle · 24h cost · budget cap · per-session cost)"),
-        (name = "usage", description = "Per-harness ACCOUNT quota windows (5h / 7d / per-model 7d / credits) as the daemon last observed them — cache + live same-harness sessions, no network probe. A harness with no unexpired observation is absent."),
         (name = "projects", description = "Project lifecycle + detail"),
         (name = "roles", description = "Project-scoped agent roles (`.claude/agents/<role>.md`)"),
         (name = "skills", description = "User-level global skill library"),
@@ -153,19 +152,11 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
         // spawn-tuning discovery — the affordance side of `POST .../sessions`
         // taking `model` + `effort` (no project named, so no project ACL).
         .routes(routes!(super::models::handle_models))
-        // v0.8.18 柱1 — host-keyed agent report (list / detail / register-mcp)
+        // Host-keyed pi report (list / detail).
         .routes(routes!(super::hosts::handle_hosts))
         .routes(routes!(super::hosts::handle_host_detail))
-        .routes(routes!(super::hosts::handle_register_mcp))
         // TEAM-5 — deregister a satellite (drop its registry record).
         .routes(routes!(super::hosts::handle_host_remove))
-        // VENDOR-INSTALL-1 — admin one-click vendor install/update jobs on
-        // the local host (202 + job; same-vendor running job dedups).
-        .routes(routes!(super::vendor_install::handle_vendor_install))
-        .routes(routes!(super::vendor_install::handle_vendor_install_job))
-        // VENDOR-QUOTA-1 — per-vendor subscription-quota snapshot (admin;
-        // standalone so the network probes never slow the host detail).
-        .routes(routes!(super::vendor_quota::handle_vendor_quota))
         // v0.8.24 Track D — multi-host join / mint. GET (read newest valid)
         // + POST (mint) share `/hosts/join-token`. (The satellite keepalive
         // is no longer HTTP: reports ride the reverse `patelebot-host.v1` WS
@@ -200,10 +191,6 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
         .routes(routes!(super::users::handle_put_user_im))
         // v0.8.9 Phase 4 — daemon-wide status aggregate (cost pill + Status view)
         .routes(routes!(super::status::handle_status))
-        // Per-harness ACCOUNT quota windows — the script-side twin of the MCP
-        // `status{detail:"usage"}` body. No project named, so no project ACL;
-        // any authenticated identity reads it (machine state, not user data).
-        .routes(routes!(super::usage::handle_usage))
         .routes(routes!(super::api_v1::handle_me))
         // v0.8.24 — admin self-serve web-token rotation (live, atomic).
         .routes(routes!(super::api_v1::handle_reset_token))

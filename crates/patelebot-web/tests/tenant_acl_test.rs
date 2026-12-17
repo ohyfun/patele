@@ -733,7 +733,7 @@ async fn fleet_surfaces_are_owner_scoped() {
         .unwrap();
     assert_eq!(r.status(), 403, "a tenant must not mint a join token");
 
-    // 2. Fleet membership + the vendor-config write.
+    // 2. Fleet membership.
     let r = c
         .delete(format!("http://{addr}/api/v1/hosts/dxa347"))
         .header("Authorization", format!("Bearer patelebot:{tenant_tok}"))
@@ -741,18 +741,6 @@ async fn fleet_surfaces_are_owner_scoped() {
         .await
         .unwrap();
     assert_eq!(r.status(), 403, "a tenant must not deregister a host");
-    let r = c
-        .post(format!("http://{addr}/api/v1/hosts/local/register-mcp"))
-        .header("Authorization", format!("Bearer patelebot:{tenant_tok}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        r.status(),
-        403,
-        "a tenant must not drive the vendor MCP registration write",
-    );
-
     // 3. The host page's CATALOGED project list follows the SAME ownership
     //    policy as `GET /api/v1/projects` — which, for this tenant, is empty.
     //    (Un-cataloged satellite projects are a different thing: nobody owns

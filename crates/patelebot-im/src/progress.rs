@@ -2,7 +2,7 @@
 //!
 //! A turn's tool / reasoning activity is folded into **one** editable
 //! "status" message (mirrors the official telegram plugin UX) rather than
-//! one ping per step. Borrows claude-code's `GroupedToolUseMessage` /
+//! one ping per step. Borrows the upstream `GroupedToolUseMessage` /
 //! `CollapsedReadSearchGroup` (group + count by category) and
 //! `truncateForPreview` (phone-sized arg previews).
 //!
@@ -90,7 +90,7 @@ fn tool_category(name: &str) -> Category {
 }
 
 /// Collapse whitespace + truncate to [`PREVIEW_MAX`] chars with an
-/// ellipsis. Mirrors claude-code `truncateForPreview` — keeps a
+/// ellipsis. Mirrors the upstream `truncateForPreview` — keeps a
 /// `Write(5KB)` / multi-line `Bash(...)` from flooding the status line.
 pub fn truncate_for_preview(s: &str) -> String {
     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");

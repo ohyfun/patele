@@ -77,15 +77,7 @@ pub struct AgentProbeSpec {
     pub default_bin: &'static str,
     /// How patelebot exposes its tools to this vendor.
     pub tool_surface: ToolSurfaceMode,
-    /// Admin one-click install/update recipe (VENDOR-INSTALL-1): the exact
-    /// argv the daemon runs via `std::process::Command::new(argv[0])
-    /// .args(&argv[1..])` — NEVER through a shell, and the package name is
-    /// pinned here in the table, never taken from a request. `None` = no
-    /// supported recipe (pi/pi/agy install manually, see
-    /// `manual_install_url`).
-    pub install_recipe: Option<&'static [&'static str]>,
-    /// Manual-install docs link shown when there is no recipe. `None` for
-    /// recipe-backed vendors (their recipe IS the guidance).
+    /// Manual-install docs link shown when the binary is missing.
     pub manual_install_url: Option<&'static str>,
 }
 
@@ -115,7 +107,6 @@ pub const AGENT_PROBE_SPECS: &[AgentProbeSpec] = &[AgentProbeSpec {
     bin_env: patelebot_harness::PI_BIN_ENV,
     default_bin: "pi",
     tool_surface: ToolSurfaceMode::ManagedSessionBridge,
-    install_recipe: None,
     manual_install_url: Some("https://pi.dev/"),
 }];
 
@@ -1103,7 +1094,6 @@ mod tests {
             bin_env: "PATELEBOT_FUTURE_BIN",
             default_bin: "future",
             tool_surface: ToolSurfaceMode::ManagedSessionBridge,
-            install_recipe: None,
             manual_install_url: None,
         };
         assert_eq!(
@@ -1159,48 +1149,10 @@ mod tests {
     }
 
     #[test]
-    fn install_recipes_are_exact_argv_and_shell_free() {
-        // This fork ships no install recipes (pi installs manually) — but the
-        // safety invariant must hold for any recipe a future spec declares.
-        // Every recipe executes `npm` directly as argv[0] (no shell wrapper)
-        // and every token is a bare word — no metacharacter a shell could
-        // reinterpret, so exec-without-shell is semantics-preserving.
-        for spec in AGENT_PROBE_SPECS {
-            let Some(argv) = spec.install_recipe else {
-                continue;
-            };
-            assert_eq!(argv[0], "npm", "{spec:?}");
-            assert!(argv.len() >= 2, "{spec:?}");
-            for token in argv {
-                assert!(
-                    token
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "-._/@".contains(c)),
-                    "{spec:?}: unsafe token {token:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn install_recipe_absent_means_manual_with_a_link() {
-        // pi has no supported recipe: the UI keeps manual guidance and
-        // the API 400s the install endpoint. The link must be present so the
-        // hint can point at real docs.
-        let vendor = "pi";
-        let spec = AgentProbeSpec::by_vendor(vendor).unwrap();
-        assert!(spec.install_recipe.is_none(), "{vendor}");
-        let url = spec
-            .manual_install_url
-            .unwrap_or_else(|| panic!("{vendor}"));
-        assert!(url.starts_with("https://"), "{vendor}: {url}");
-        // Recipe-backed vendors never carry a manual link (one guidance home).
-        for spec in AGENT_PROBE_SPECS {
-            assert_eq!(
-                spec.install_recipe.is_some(),
-                spec.manual_install_url.is_none(),
-                "{spec:?}"
-            );
-        }
+    fn missing_binary_guidance_points_at_manual_install_docs() {
+        // pi installs manually; the hint must carry a real docs link.
+        let spec = AgentProbeSpec::by_vendor("pi").unwrap();
+        let url = spec.manual_install_url.unwrap_or_else(|| panic!("pi"));
+        assert!(url.starts_with("https://"), "pi: {url}");
     }
 }

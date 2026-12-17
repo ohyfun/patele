@@ -9,8 +9,7 @@
 //! line (running a third-party `install.sh`, building tree-sitter, …).
 //!
 //! Instead patelebot *delegates* to the agent runtime's own plugin installer through
-//! the two settings keys the vendor exposes for exactly this purpose
-//! (`references/claude-code/src/utils/settings/types.ts`):
+//! the two settings keys the agent runtime exposes for exactly this purpose:
 //!
 //! - `extraKnownMarketplaces` — *"Additional marketplaces to make available
 //!   for this repository. Typically used in repository .claude/settings.json

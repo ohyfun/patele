@@ -1,10 +1,8 @@
 //! V0.6.0 Wave 1 — per-vendor budget caps.
 //!
 //! `Budgets` splits the V0.5.x flat `BudgetSpec` into one cap per
-//! vendor so a workflow can run Pi + the legacy harness against independent
-//! ceilings (e.g. "$5/day on Pi, $2/day on the legacy harness"). The V0.5.x
-//! `BudgetSpec` survives as a legacy synonym for `Budgets.claude`;
-//! Wave 2 / V0.7 deprecates the flat path.
+//! vendor. This fork is pi-only, so the struct carries a single `pi` cap;
+//! the V0.5.x `BudgetSpec` survives as a legacy synonym for it.
 //!
 //! `Budgets` is **schema-only** here — the F84 watchdog evaluation
 //! (sum `agent_done.cost_usd` over the rolling window, compare,

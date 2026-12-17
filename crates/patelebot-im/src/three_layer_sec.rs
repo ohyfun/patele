@@ -1,6 +1,6 @@
 //! Three-layer security composition.
 //!
-//! Mirrors `references/oh-my-claudecode/src/notifications/reply-listener.ts`
+//! Mirrors the upstream reply-listener's three-layer security contract
 //! (the shared `RateLimiter` and `sanitizeReplyInput`). All three layers
 //! must pass before the daemon will forward an IM turn to a session.
 

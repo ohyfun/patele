@@ -1037,7 +1037,7 @@ pub fn run_attach(paths: &PatelebotPaths, slug: &str) -> Result<()> {
     // V0.8 W5 — backend-aware interactive attach. Branch on the
     // configured mux backend BEFORE the tmux exists-check: under the
     // rmux backend the tmux session never exists, so falling through to
-    // the tmux / claude-bg paths would always miss. The rmux path
+    // the tmux path would always miss. The rmux path
     // attaches to the patelebot-hosted rmux daemon via rmux-client
     // directly (Path A). The tmux path is unchanged (default).
     let session_name = session_name_for_project(paths, slug);

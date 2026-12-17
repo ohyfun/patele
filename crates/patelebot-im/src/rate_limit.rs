@@ -1,6 +1,6 @@
 //! Per-sender token-bucket rate limiter.
 //!
-//! Mirrors `references/oh-my-claudecode/src/notifications/reply-listener.ts`
+//! Mirrors the upstream reply-listener's rate-limit contract
 //! `RateLimiter` class — sliding 60-second window, simple `Vec<Instant>`
 //! storage (low cardinality: typically <50 entries per sender).
 

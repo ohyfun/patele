@@ -10,14 +10,8 @@
 //! a `ready` / `needs_config` / `not_installed` status with a copy-paste
 //! remediation hint.
 //!
-//! **Writable endpoints**: `POST .../register-mcp` (patelebot writing its OWN
-//! MCP server into the vendor config — the single allowed write to a vendor
-//! footprint; it delegates to `mcp_register`, the same
-//! idempotent seam `patelebot config` uses) and the VENDOR-INSTALL-1 admin
-//! one-click install/update jobs under `.../vendors/{vendor}/install`
-//! ([`super::vendor_install`] — recipe argv pinned in
-//! `AgentProbeSpec::install_recipe`, executed shell-free as the daemon's OS
-//! user; pi/pi stay manual). patelebot still never writes a vendor login/key.
+//! **Read-only**: this fork drives pi only and writes no vendor config, so the
+//! host page is a pure report. patelebot never writes a vendor login/key.
 //!
 //! Merged into the `/api/v1` `OpenApiRouter` (see [`super::openapi`]) so
 //! the shared web-token gate applies for free.
@@ -50,9 +44,9 @@ pub const LOCAL_HOST: &str = "local";
 /// One agent's health on a host.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct AgentHealth {
-    /// Vendor token (`pi` / `legacy harness`).
+    /// Vendor token (`pi`).
     pub vendor: String,
-    /// Harness id (`claude-code` / `legacy harness`).
+    /// Harness id (`pi`).
     pub harness_id: String,
     /// Whether `<bin> --version` ran and exited 0.
     pub installed: bool,
@@ -175,27 +169,18 @@ fn agent_health(
     let registered = mcp_registered(spec.vendor, patelebot_root);
     let status = classify_status(installed, registered, spec.tool_surface);
     let hint: Option<String> = match status {
-        // VENDOR-INSTALL-1 — recipe-backed vendors get the one-click pointer
-        // (admin-only, backend-gated) with the exact manual command alongside;
-        // pi/pi stay manual with their docs link.
-        "not_installed" => Some(match (spec.install_recipe, spec.manual_install_url) {
-            (Some(recipe), _) => format!(
-                "{} not found on PATH — admin: one-click Install here, or run `{}`; or set {}",
-                spec.vendor,
-                recipe.join(" "),
-                spec.bin_env
-            ),
-            (None, Some(url)) => format!(
+        "not_installed" => Some(match spec.manual_install_url {
+            Some(url) => format!(
                 "{} not found on PATH — install it manually ({}) or set {}",
                 spec.vendor, url, spec.bin_env
             ),
-            (None, None) => format!(
+            None => format!(
                 "{} not found on PATH — install it or set {}",
                 spec.vendor, spec.bin_env
             ),
         }),
         "needs_config" => Some(format!(
-            "register the patelebot MCP server: POST /api/v1/hosts/{LOCAL_HOST}/register-mcp?vendor={}",
+            "{} is installed but its MCP surface is not configured; this fork has no config-file registration path",
             spec.vendor
         )),
         _ => None,
@@ -218,8 +203,7 @@ fn agent_health(
 /// the binary isn't runnable; `ready` when it is AND the patelebot MCP is
 /// registered — OR tools arrive via a managed-session bridge, where an
 /// installed binary is all there is to configure; `needs_config`
-/// when installed but the MCP isn't registered yet (the one thing
-/// `register-mcp` fixes).
+/// when installed but its MCP surface is not configured.
 fn classify_status(
     installed: bool,
     registered: bool,
@@ -460,154 +444,6 @@ pub(crate) async fn handle_host_detail(
         )
             .into_response(),
     }
-}
-
-/// Query for `POST .../register-mcp` — optional vendor selector (one of the
-/// vendors advertised by `AGENT_PROBE_SPECS`; omitted ⇒ register all).
-#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
-pub struct RegisterMcpQuery {
-    /// Restrict to one registrable vendor; omit to register all.
-    #[serde(default)]
-    pub vendor: Option<String>,
-}
-
-/// `POST /api/v1/hosts/{host}/register-mcp` — register patelebot's OWN entry
-/// into the vendor's config surface. This fork drives pi only, and pi receives
-/// its tool surface through the managed-session bridge rather than a config
-/// file, so registering pi is rejected with a 400 (its tools are available in
-/// managed sessions with no global write).
-/// **Idempotent** (merge, never clobber), and
-/// only patelebot's own entries. patelebot never writes a vendor login/key; vendor
-/// CLI installs live in the separate VENDOR-INSTALL-1 job surface
-/// (`.../vendors/{vendor}/install`). 404 for a non-`local` host; 400 for an
-/// unknown `vendor`; 500 if the vendor config or credentials cannot be
-/// resolved.
-#[utoipa::path(
-    post,
-    path = "/api/v1/hosts/{host}/register-mcp",
-    tag = "hosts",
-    params(
-        ("host" = String, Path, description = "Host id (`local`)"),
-        RegisterMcpQuery,
-    ),
-    responses(
-        (status = 200, description = "Registered; `{registered:[vendor], paths:{vendor:path}}`", body = serde_json::Value),
-        (status = 400, description = "Unknown vendor"),
-        (status = 403, description = "Not the admin/owner"),
-        (status = 404, description = "Unknown host"),
-        (status = 500, description = "Cannot resolve vendor config or MCP credentials"),
-    ),
-)]
-pub(crate) async fn handle_register_mcp(
-    State(app): State<AppState>,
-    Extension(identity): Extension<Identity>,
-    Path(host): Path<String>,
-    Query(q): Query<RegisterMcpQuery>,
-) -> Response {
-    // Writes the daemon's admin MCP credential into a vendor's GLOBAL config
-    // on this machine — owner-scoped, never a tenant action.
-    if let Some(deny) = deny_non_admin(&identity) {
-        return deny;
-    }
-    if host != LOCAL_HOST {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": format!("unknown host: {host}")})),
-        )
-            .into_response();
-    }
-    let want: Option<String> = match q.vendor.as_deref().map(str::trim) {
-        None | Some("") => None,
-        // A valid vendor whose tools arrive through a managed-session bridge:
-        // Reject explicitly rather than pretending a config file was written,
-        // so the UI/API never presents a register action that does nothing.
-        Some(v)
-            if AGENT_PROBE_SPECS
-                .iter()
-                .any(|s| !s.tool_surface.uses_native_mcp_config() && s.vendor == v) =>
-        {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!(
-                        "vendor {v} has no config-file MCP registration. {}",
-                        AgentProbeSpec::by_vendor(v)
-                            .and_then(AgentProbeSpec::tool_surface_notice)
-                            .unwrap_or_else(|| "Its tools are available only in managed sessions.".to_string())
-                    )
-                })),
-            )
-                .into_response();
-        }
-        Some(v) if AGENT_PROBE_SPECS.iter().any(|s| s.vendor == v) => Some(v.to_string()),
-        Some(other) => {
-            let expected = AGENT_PROBE_SPECS
-                .iter()
-                .map(|spec| spec.vendor)
-                .collect::<Vec<_>>()
-                .join("|");
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!("unknown vendor: {other} (expected {expected})")
-                })),
-            )
-                .into_response();
-        }
-    };
-
-    let paths = app.paths.clone();
-    let mcp_http_url =
-        patelebot_harness::execution::mcp_config::resolve_mcp_http_url(&app.paths.root.join("run"));
-    let result = tokio::task::spawn_blocking(move || {
-        register_mcp_blocking(want.as_deref(), &paths, &mcp_http_url)
-    })
-    .await;
-    match result {
-        Ok(Ok(paths)) => Json(serde_json::json!({
-            "registered": paths.keys().collect::<Vec<_>>(),
-            "paths": paths,
-        }))
-        .into_response(),
-        Ok(Err(err)) => {
-            tracing::warn!(%err, "register-mcp failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("{err}")})),
-            )
-                .into_response()
-        }
-        Err(err) => {
-            tracing::warn!(?err, "register-mcp worker panicked");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "register-mcp worker failed"})),
-            )
-                .into_response()
-        }
-    }
-}
-
-/// Do the (blocking) MCP registration for the requested vendor(s). Returns a
-/// `vendor → written-config-path` map. `want = None` registers every vendor.
-///
-/// The bearer is the machine-user ENROLLMENT credential, resolved once for the
-/// whole batch. A vendor's global config is shared by every process that vendor
-/// ever starts, so it must not carry the admin web token: that made every
-/// hand-started agent the same caller, which is why their children mounted as
-/// roots. `ensure_user_credential` is idempotent, so re-registering does not
-/// invalidate the configs already written.
-fn register_mcp_blocking(
-    _want: Option<&str>,
-    _paths: &patelebot_core::PatelebotPaths,
-    _mcp_http_url: &str,
-) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
-    // This fork drives pi only. pi's tool surface is `ManagedSessionBridge`,
-    // so patelebot writes it no config file, and no native-config vendors are
-    // left to register, so the result is always an empty map. An explicit
-    // `vendor=pi` is rejected by the handler (with pi's tool-surface notice)
-    // before it reaches here; only `want = None` gets this far.
-    Ok(std::collections::BTreeMap::new())
 }
 
 /// Query for `DELETE /api/v1/hosts/{host}` — `?force=true` removes a host
@@ -1228,7 +1064,7 @@ mod tests {
             classify_status(false, true, ToolSurfaceMode::NativeMcpConfig),
             "not_installed"
         );
-        // installed but MCP not registered → needs_config (register-mcp fixes it).
+        // installed but MCP not registered → needs_config.
         assert_eq!(
             classify_status(true, false, ToolSurfaceMode::NativeMcpConfig),
             "needs_config"
@@ -1283,7 +1119,6 @@ mod tests {
             bin_env: "PATELEBOT_TEST_UNSET_BIN_ENV_ZZZ",
             default_bin: "/nonexistent/patelebot-fake-zzz",
             tool_surface: ToolSurfaceMode::NativeMcpConfig,
-            install_recipe: None,
             manual_install_url: None,
         };
         let h = agent_health(
@@ -1294,16 +1129,5 @@ mod tests {
         assert!(!h.installed);
         assert_eq!(h.status, "not_installed");
         assert!(h.hint.is_some());
-    }
-
-    #[test]
-    fn register_mcp_query_rejects_unknown_vendor_token() {
-        // The handler validates against AGENT_PROBE_SPECS; this fork drives
-        // pi only, so pi is the one accepted member and everything else is
-        // rejected with a 400.
-        assert!(AGENT_PROBE_SPECS.iter().any(|s| s.vendor == "pi"));
-        assert!(!AGENT_PROBE_SPECS.iter().any(|s| s.vendor == "claude"));
-        assert!(!AGENT_PROBE_SPECS.iter().any(|s| s.vendor == "codex"));
-        assert!(!AGENT_PROBE_SPECS.iter().any(|s| s.vendor == "gemini"));
     }
 }

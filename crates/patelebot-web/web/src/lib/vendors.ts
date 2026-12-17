@@ -137,18 +137,18 @@ export interface ComposerDraft {
   hitl: boolean;
 }
 
-/** What a fresh pick of `vendor` starts on: its own default (wire nothing).
- *  With a single-vendor registry every opener is the vendor default, so the
- *  body is trivially constant; `_vendor` stays in the signature for
- *  call-site compatibility. */
-export function vendorStartingTuning(_vendor: string): Pick<ComposerDraft, "model" | "effort"> {
+/** What a fresh pick starts on: the vendor default (wire nothing).
+ *  With a single-vendor registry every opener is that default, so the body is
+ *  trivially constant — it stays a named helper so the composer has one place
+ *  to change when a second harness ever returns. */
+export function vendorStartingTuning(): Pick<ComposerDraft, "model" | "effort"> {
   return { model: MODEL_DEFAULT, effort: "" };
 }
 
 export function defaultDraft(): ComposerDraft {
   return {
     vendor: "pi",
-    ...vendorStartingTuning("pi"),
+    ...vendorStartingTuning(),
     protocol: VENDORS[0]!.protocols[0]!.id,
     hitl: false,
   };
@@ -206,7 +206,7 @@ export function switchDraftVendor(draft: ComposerDraft, vendor: string): Compose
   if (draft.vendor === spec.id) return normalizeDraft(draft);
   return {
     vendor: spec.id,
-    ...vendorStartingTuning(spec.id),
+    ...vendorStartingTuning(),
     protocol: spec.protocols[0]!.id,
     hitl: !!draft.hitl,
   };

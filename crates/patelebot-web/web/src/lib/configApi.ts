@@ -210,6 +210,6 @@ export function putRequireMention(
 }
 
 // Re-exported so pages can type candidate pollers without importing both
-// modules (Slack/Lark candidate endpoints are gone — Telegram captures its
+// modules (the multi-IM candidate endpoints are gone — Telegram captures its
 // chat ids through the start/poll pair above).
 export type { SenderCandidatesResponse };

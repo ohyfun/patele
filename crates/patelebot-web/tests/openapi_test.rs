@@ -57,20 +57,11 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         ("GET", "/api/v1/capabilities"),
         // Spawn-tuning discovery: per-vendor model ids + effort ladders.
         ("GET", "/api/v1/models"),
-        // v0.8.18 柱1 — host-keyed agent report (list / detail / register-mcp).
+        // Host-keyed pi report (list / detail).
         ("GET", "/api/v1/hosts"),
         ("GET", "/api/v1/hosts/{host}"),
-        ("POST", "/api/v1/hosts/{host}/register-mcp"),
         // TEAM-5 — deregister a satellite (drop its registry record).
         ("DELETE", "/api/v1/hosts/{host}"),
-        // VENDOR-INSTALL-1 — admin one-click vendor install/update jobs.
-        ("POST", "/api/v1/hosts/{host}/vendors/{vendor}/install"),
-        (
-            "GET",
-            "/api/v1/hosts/{host}/vendors/{vendor}/install/{job_id}",
-        ),
-        // VENDOR-QUOTA-1 — vendor subscription-quota snapshot (admin).
-        ("GET", "/api/v1/vendors/quota"),
         ("POST", "/api/v1/hosts/join-token"),
         ("GET", "/api/v1/hosts/join-token"),
         ("POST", "/api/v1/hosts/join"),
@@ -97,9 +88,6 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         ("PUT", "/api/v1/users/{id}/im"),
         // v0.8.9 Phase 4 — daemon-wide status snapshot (cost pill + Status view).
         ("GET", "/api/v1/status"),
-        // Per-harness ACCOUNT quota windows (script-side twin of the MCP
-        // `status{detail:"usage"}` body); any authenticated identity.
-        ("GET", "/api/v1/usage"),
         // v0.8.18 档1 — caller identity (SPA branches admin-only surfaces).
         ("GET", "/api/v1/me"),
         // v0.8.24 — admin self-serve web-token rotation.

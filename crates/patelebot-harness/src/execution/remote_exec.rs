@@ -5,9 +5,8 @@
 //!
 //! Tech-design §0.4 (transport law): execution location is a **transport
 //! parameter**, never an adapter branch. Every stdio-protocol transport
-//! constructor is already generic over `(reader, writer)`
-//! (`StreamJsonTransport::spawn_from_io`, `AcpTransport::from_halves`,
-//! `CodexJsonRpcClient::spawn`) and holds no `Child`. [`connect`] supplies
+//! constructor is already generic over `(reader, writer)` and holds no
+//! `Child`. [`connect`] supplies
 //! exactly that pair over the [`super::host_channel::ExecBridge`] a
 //! satellite dial-back paired — the adapter's protocol logic is unaware
 //! whether its stdio is a local pipe or a remote byte pump, and the
@@ -164,9 +163,9 @@ impl std::fmt::Debug for RemoteExecTarget {
 
 /// Open an exec dial-back to `target`'s host (via the control channel
 /// rendezvous), send `spec` as the first frame, await [`ExecStarted`],
-/// then hand back a byte-plumbed `(reader, writer)` pair — exactly what
-/// `StreamJsonTransport::spawn_from_io` / `AcpTransport::from_halves` /
-/// `CodexJsonRpcClient::spawn` already accept (tech-design §0.4). An `!ok`
+/// then hand back a byte-plumbed `(reader, writer)` pair — exactly the
+/// `(reader, writer)` shape the stdio transports already accept
+/// (tech-design §0.4). An `!ok`
 /// [`ExecStarted`] or any handshake failure is a readable `Err` — the
 /// caller must not fall back to a local spawn (red line: never silently
 /// respawn locally).

@@ -1,6 +1,6 @@
 //! V0.8 W2c — shared OS-level process-liveness probe.
 //!
-//! Both `ClaudeTuiAdapter` (F164 reattach) and future the legacy harness liveness
+//! Both the terminal-protocol adapter (reattach) and the legacy harness liveness
 //! checks need to answer "is the process behind this mux session's pane
 //! actually the vendor binary we expect?" — distinct from "does the mux
 //! session exist?" (a tmux session can outlive its dead pane via
@@ -21,7 +21,7 @@
 /// Async liveness probe: returns `true` iff any pane PID reported by
 /// `backend.list_pane_pids(id)` has a `ps -p <pid> -o comm=` command
 /// name that **contains** `needle` (e.g. `"pi"` matches `pi`,
-/// `claude-code`, `fake-pi`; `"legacy harness"` matches `legacy harness`).
+/// `fake-pi`; `"legacy harness"` matches `legacy harness`).
 ///
 /// Returns `false` when the session has no panes, all pids are gone, or
 /// none match. PID `0` (the sentinel some tmux states surface) is

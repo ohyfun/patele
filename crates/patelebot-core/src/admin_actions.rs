@@ -11,7 +11,7 @@
 //! **Why agent .md instead of `workflow.yaml`** — the PRD F128 spec
 //! says "workflow.yaml `tools:` append" but the agent runtime reads the
 //! per-agent tool allow-list from the `.md` frontmatter `tools:` line
-//! (see `docs/claude-code-tool-surface.md`). For the user-facing
+//! (`.claude/agents/<role>.md`). For the user-facing
 //! claim "bot picks up the new tool on its next turn" to be true,
 //! we must mutate the file the agent runtime actually consults. The
 //! workflow.yaml mention in the PRD is a doc oversight; the

@@ -1,6 +1,5 @@
-// v0.8.18 柱1 — REST client for the host-keyed agent report
-// (`GET /api/v1/hosts` + `/{host}` + `POST .../register-mcp` +
-// `DELETE /{host}`, the last added TEAM-5/TEAM-6 for satellite removal).
+// REST client for the host-keyed agent report (`GET /api/v1/hosts` +
+// `/{host}` + `DELETE /{host}` + the join-token pair).
 //
 // Backend SoT: `crates/patelebot-web/src/routes/hosts.rs`. Auth + error mapping
 // mirror `statusApi` / `sessionsApi`:
@@ -55,9 +54,6 @@ export interface HostDetail {
   arch: string;
   patelebot_version: string;
   agents: AgentHealth[];
-  /** Whether `npm` runs on this host (local only) — every one-click install
-   *  recipe is npm-based, so a false here disables the button with a hint. */
-  npm_available?: boolean;
   /** Projects registered on THIS host (local: the daemon registry; satellite:
    *  its own `~/.patelebot` registry as reported at heartbeat). A remote spawn
    *  is only possible into a slug listed here. */
@@ -69,45 +65,6 @@ export interface HostProjectView {
   path: string;
   cataloged: boolean;
   catalog_slug: string | null;
-}
-
-/** `POST .../register-mcp` response. */
-export interface RegisterMcpResult {
-  registered: string[];
-  paths: Record<string, string>;
-}
-
-/** VENDOR-INSTALL-1 — one install/update job (`InstallJobView`), returned by
- *  both the POST (202, started or dedup-joined) and the poll GET. */
-export interface InstallJob {
-  job_id: string;
-  vendor: string;
-  /** `running` | `ok` | `failed`. */
-  state: "running" | "ok" | "failed";
-  /** Process exit code once finished; null while running / after a timeout kill. */
-  exit_code: number | null;
-  /** Trailing merged stdout+stderr window (last 24 lines). */
-  output_tail: string;
-}
-
-/** `POST /api/v1/hosts/{host}/vendors/{vendor}/install` — start (or join the
- *  running) one-click install/update job. Admin-only (backend 403s tenants);
- *  400 for a recipe-less vendor, 404 off-local. */
-export function installVendor(host: string, vendor: string): Promise<InstallJob> {
-  return postJson<InstallJob>(
-    `/api/v1/hosts/${encodeURIComponent(host)}/vendors/${encodeURIComponent(vendor)}/install`,
-  );
-}
-
-/** `GET /api/v1/hosts/{host}/vendors/{vendor}/install/{jobId}` — poll one job. */
-export function getInstallJob(
-  host: string,
-  vendor: string,
-  jobId: string,
-): Promise<InstallJob> {
-  return getJson<InstallJob>(
-    `/api/v1/hosts/${encodeURIComponent(host)}/vendors/${encodeURIComponent(vendor)}/install/${encodeURIComponent(jobId)}`,
-  );
 }
 
 /** `GET`/`POST /api/v1/hosts/join-token` response. `token` is
@@ -142,13 +99,6 @@ export function getHosts(): Promise<HostsResponse> {
 export function getHostDetail(host: string, refresh = false): Promise<HostDetail> {
   const q = refresh ? "?refresh=true" : "";
   return getJson<HostDetail>(`/api/v1/hosts/${encodeURIComponent(host)}${q}`);
-}
-
-/** `POST /api/v1/hosts/{host}/register-mcp` — register patelebot's own MCP server
- *  into the vendor config(s). Idempotent. `vendor` omitted ⇒ register all. */
-export function registerMcp(host: string, vendor?: string): Promise<RegisterMcpResult> {
-  const q = vendor ? `?vendor=${encodeURIComponent(vendor)}` : "";
-  return postJson<RegisterMcpResult>(`/api/v1/hosts/${encodeURIComponent(host)}/register-mcp${q}`);
 }
 
 /** `DELETE /api/v1/hosts/{host}` — deregister a satellite (`routes/hosts.rs`

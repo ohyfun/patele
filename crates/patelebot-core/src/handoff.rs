@@ -10,9 +10,8 @@
 //! `{{include_prev_handoffs}}` token 自动注入前序 handoff,
 //! 避免 context compact 后丢决策。
 //!
-//! 借 OMC `.omc/handoffs/<stage>.md` pattern,见
-//! `references/oh-my-claudecode/skills/team/SKILL.md` §"Stage Handoff
-//! Convention"。
+//! 借 OMC `.omc/handoffs/<stage>.md` pattern (upstream team skill
+//! §"Stage Handoff Convention",不随仓库分发)。
 //!
 //! Atomic write semantics: handoff doc 写入 `.tmp.<role>` sibling 后
 //! `std::fs::rename` 原子 swap,与 `progress::append_event` /

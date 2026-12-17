@@ -26,10 +26,10 @@ use utoipa::ToSchema;
 /// One harness entry in the capabilities response.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct HarnessCapability {
-    /// Stable harness id (`claude-code` / `legacy harness`).
+    /// Stable harness id (`pi`).
     pub id: &'static str,
     /// Vendor token matching [`patelebot_harness::AgentVendor`]'s lowercase
-    /// serde form (`pi` / `legacy harness`) — the same string
+    /// serde form (`pi`) — the same string
     /// `POST .../sessions` accepts.
     pub vendor: &'static str,
     /// Whether the vendor binary is on PATH (or its `PATELEBOT_*_BIN`

@@ -18,7 +18,7 @@
 //!
 //! ## Why not push the recovery prompt directly?
 //!
-//! `claude_tui::ClaudeTuiAdapter` owns the tmux +
+//! The terminal-protocol adapter owns the tmux +
 //! send-keys plumbing. This module stays pure (no tmux calls) so unit
 //! tests can verify the prompt shape without spawning real processes;
 //! the adapter wires recovery in by:

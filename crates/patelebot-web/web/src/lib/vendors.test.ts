@@ -313,7 +313,7 @@ describe("draft transitions (catalog is advisory, vendor changes are explicit)",
   it("the starting tune is the vendor default for every pick", () => {
     // With a single-vendor registry every opener is the vendor default —
     // vendorStartingTuning is trivially constant by design.
-    expect(vendorStartingTuning("pi")).toEqual({ model: MODEL_DEFAULT, effort: "" });
+    expect(vendorStartingTuning()).toEqual({ model: MODEL_DEFAULT, effort: "" });
   });
 
   it("the default row names the observed concrete id, else 默认", () => {

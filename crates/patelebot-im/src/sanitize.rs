@@ -1,8 +1,7 @@
 //! Content sanitization for IM → tmux injection.
 //!
-//! Mirrors `references/oh-my-claudecode/src/notifications/reply-listener.ts`
-//! `sanitizeReplyInput()` (see `docs/versions/v0-6-0/wave-2-decisions.md` §4 for
-//! the OMC parity contract).
+//! Mirrors the upstream reply-listener's `sanitizeReplyInput()` contract (see
+//! `docs/versions/v0-6-0/wave-2-decisions.md` §4).
 //!
 //! Two-layer model:
 //!

@@ -66,7 +66,7 @@ pub struct SessionBody {
     /// OS start-time fingerprint of that pid (see [`process_fingerprint`]);
     /// `(pid, fingerprint)` identifies exactly one process incarnation.
     pub fingerprint: String,
-    /// The adapter that spawned it (`claude-stream-json`, `acp-acp`, …).
+    /// The adapter that spawned it (`pi-rpc`, …).
     /// Informational — the gate does not branch on it.
     #[serde(default)]
     pub adapter: String,
