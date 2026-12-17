@@ -13,7 +13,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, oneshot, Mutex, Notify};
 
 use super::protocol::{parse_event, PiEvent, PiResponse};
-use super::spawn_spec::PiSpawnSpec;
+use super::spawn_spec::{spawn_error_message, PiSpawnSpec};
 
 pub const MAX_JSONL_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const STDERR_RING_BYTES: usize = 64 * 1024;
@@ -67,7 +67,7 @@ impl PiTransport {
         }
         let mut child = command
             .spawn()
-            .map_err(|error| format!("spawn {}: {error}", spec.bin))?;
+            .map_err(|error| spawn_error_message(&spec.bin, error))?;
         let stdin = child
             .stdin
             .take()

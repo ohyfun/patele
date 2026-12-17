@@ -36,7 +36,8 @@ use role::resolve_role;
 pub use role::{PiRoleDocument, PiRoleReader};
 pub use spawn_spec::PI_BIN_ENV;
 use spawn_spec::{
-    build_spawn_spec, deterministic_session_id, PiSessionArg, PiSpawnInput, PiSpawnSpec,
+    build_spawn_spec, deterministic_session_id, spawn_error_message, PiSessionArg, PiSpawnInput,
+    PiSpawnSpec,
 };
 use translate::PiTurnTranslator;
 use transport::{PiTransport, PiTransportEvent};
@@ -1738,7 +1739,7 @@ async fn probe_version(bin: &str) -> Result<String, HarnessError> {
         .arg("--version")
         .output()
         .await
-        .map_err(|error| HarnessError::SpawnFailed(format!("run `{bin} --version`: {error}")))?;
+        .map_err(|error| HarnessError::SpawnFailed(spawn_error_message(bin, error)))?;
     if !output.status.success() {
         return Err(HarnessError::SpawnFailed(format!(
             "`{bin} --version` failed: {}",

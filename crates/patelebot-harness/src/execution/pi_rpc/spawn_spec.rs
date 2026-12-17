@@ -40,6 +40,22 @@ pub fn pi_bin() -> String {
     std::env::var(PI_BIN_ENV).unwrap_or_else(|_| "pi".to_string())
 }
 
+/// Map a `pi` child spawn failure to an actionable message. A `NotFound`
+/// (ENOENT) is the single most common operator mistake — the Pi CLI is not on
+/// the daemon's PATH (or `PATELEBOT_PI_BIN` is unset) — so name both remedies
+/// instead of leaking a bare "No such file or directory", which reads like a
+/// transient file error rather than a configuration gap. Any other io error
+/// keeps its original text.
+pub fn spawn_error_message(bin: &str, error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        format!(
+            "找不到 Pi 可执行文件 `{bin}` (No such file or directory) —— 请把 pi 加入 daemon 的 PATH,或设置 {PI_BIN_ENV} 指向它的完整路径;`patelebot doctor` 会给出当前状态"
+        )
+    } else {
+        format!("spawn {bin}: {error}")
+    }
+}
+
 pub fn build_spawn_spec(ctx: &SpawnCtx, input: PiSpawnInput) -> PiSpawnSpec {
     let mut args = vec!["--mode".to_string(), "rpc".to_string()];
     match input.session {
@@ -202,5 +218,32 @@ mod tests {
         let spec = spec(PermissionMode::Skip);
         assert!(spec.args.iter().all(|a| !a.contains("sekret")));
         assert!(spec.args.iter().any(|a| a == "-e"));
+    }
+
+    /// A missing `pi` binary must surface as an ACTIONABLE message naming both
+    /// remedies — not a bare "No such file or directory", which reads like a
+    /// transient file error and hides the real fix.
+    #[test]
+    fn missing_binary_error_names_the_remedy() {
+        let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let msg = spawn_error_message("pi", not_found);
+        assert!(
+            msg.contains(PI_BIN_ENV),
+            "the ENOENT message must name {PI_BIN_ENV}: {msg}"
+        );
+        assert!(
+            msg.contains("PATH"),
+            "the ENOENT message must mention PATH: {msg}"
+        );
+        assert!(
+            msg.contains("doctor"),
+            "the ENOENT message must point at `patelebot doctor`: {msg}"
+        );
+
+        // Any other io error keeps the original text, prefixed with the bin.
+        let other = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "boom");
+        let msg = spawn_error_message("pi", other);
+        assert!(msg.starts_with("spawn pi:"), "{msg}");
+        assert!(msg.contains("boom"), "{msg}");
     }
 }
