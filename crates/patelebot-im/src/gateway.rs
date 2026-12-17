@@ -5651,15 +5651,27 @@ impl Gateway {
         if self.projects.contains_key(slug) {
             return;
         }
-        // Read the hot-reloaded config.yaml (re-parsed only on mtime change);
-        // resolve the Arc before touching self.projects so the borrow on
-        // self.config is released first.
-        let cfg = match self.config.as_ref().map(|c| c.get()) {
-            Some(Ok(cfg)) => cfg,
-            _ => return,
-        };
-        if let Some(entry) = cfg.projects.iter().find(|p| p.slug == slug) {
-            self.projects.insert(slug.to_string(), entry.path.clone());
+        // config.yaml is canonical. Read the hot-reloaded config (re-parsed
+        // only on mtime change); resolve before touching self.projects so the
+        // borrow on self.config is released first.
+        if let Some(entry) = self
+            .config
+            .as_ref()
+            .and_then(|c| c.get().ok())
+            .and_then(|cfg| cfg.projects.iter().find(|p| p.slug == slug).cloned())
+        {
+            self.projects.insert(slug.to_string(), entry.path);
+            return;
+        }
+        // Legacy fallback: a project dir under projects_root with an on-disk
+        // state.json that is not yet in config.yaml. `collect_projects` lists
+        // it (so `visible_project_slugs` shows it), and `/cd` must load it too
+        // — otherwise a listed project is unselectable ("unknown project").
+        if let Some(paths) = &self.project_paths {
+            if patelebot_core::ProjectState::load(&paths.project_state(slug)).is_ok() {
+                self.projects
+                    .insert(slug.to_string(), paths.project_dir(slug));
+            }
         }
     }
 
