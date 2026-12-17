@@ -17868,25 +17868,25 @@ impl Gateway {
         Ok(ModelSwitch { model, applied })
     }
 
-    /// `POST /api/v1/sessions/{sid}/clear` — delete this session's chat
-    /// records AND its vendor context, keeping the sid.
+    /// `DELETE /api/v1/sessions/{sid}` — delete the session: its records, its
+    /// vendor context AND the session record itself.
     ///
-    /// What "deleted" means here, precisely:
-    /// - `turns.jsonl` (the transcript every surface renders) is removed, so
-    ///   the conversation starts empty;
-    /// - the Pi sidecar (`pi-state.json`) is removed, so the next spawn is a
-    ///   FRESH vendor session instead of a `--session` resume — this is the
-    ///   "clear the model's context" half, and it is why the transcript and the
-    ///   context can never drift apart;
-    /// - `status.json` (the last ctx/model snapshot) is removed with it;
-    /// - `meta.vendor_uuid` is cleared (nothing to resume) while the session
-    ///   record itself — sid, role, model, title, cost ledger — stays.
+    /// This is the destructive one, and it is what a user means by "delete
+    /// this chat" (owner 2026-12-17: a list entry has to disappear with it).
+    /// What goes:
+    /// - the vendor process — fenced out of the live map and closed; a body
+    ///   left over from an earlier daemon (detached) is ended the same way, so
+    ///   nothing can write after the removal;
+    /// - the whole `chat/<sid>/` directory: `meta.json` (the session record),
+    ///   `turns.jsonl` (every surface's transcript), `steps.jsonl`, the Pi
+    ///   sidecar `pi-state.json` (so nothing can resume the old context) and
+    ///   the `status.json` snapshot;
+    /// - the in-memory traces: catalog entry, minted principal, focus routes.
     ///
-    /// The process is ended BEFORE anything is deleted, so an in-flight turn is
-    /// cut rather than raced: whatever it had already written is on disk by the
-    /// time the file is removed, and nothing can write afterwards. A body left
-    /// over from an earlier daemon (detached) is ended the same way.
-    pub async fn clear_session_chat_shared(
+    /// The project's own ledger (`progress.jsonl`, cost rows) is NOT touched —
+    /// spend that already happened stays accounted. Pi's native session file is
+    /// the user's own data and is left on disk.
+    pub async fn delete_session_shared(
         gateway: &Arc<tokio::sync::Mutex<Self>>,
         sid: &str,
     ) -> Result<()> {
@@ -17899,42 +17899,33 @@ impl Gateway {
         };
         if let Some((_slug, adapter, thread)) = fenced {
             if let Err(error) = adapter.close_thread(&thread).await {
-                tracing::warn!(%sid, %error, "clear: closing the session process failed");
+                tracing::warn!(%sid, %error, "delete: closing the session process failed");
             }
-        } else {
-            // No thread this daemon holds — but a body can outlive a restart.
-            // End it here too, or it keeps appending to the file we delete.
-            if let Err(error) = Self::end_detached_body_shared(gateway, sid, "clearing").await {
-                tracing::debug!(%sid, %error, "clear: no detached body to end");
-            }
+        } else if let Err(error) = Self::end_detached_body_shared(gateway, sid, "deleting").await {
+            tracing::debug!(%sid, %error, "delete: no detached body to end");
         }
-        let (project_dir, mut meta) = {
+        let project_dir = {
             let guard = gateway.lock().await;
-            let (_, project_dir, meta) = guard.find_meta_for_sid(sid)?;
-            (project_dir, meta)
+            guard.find_meta_for_sid(sid)?.1
         };
         let chat = patelebot_harness::execution::turns_mirror::chat_dir(&project_dir, sid);
-        for path in [
-            patelebot_harness::execution::turns_mirror::turns_jsonl_path(&project_dir, sid),
-            // The step inspector's store lives beside the transcript; leaving it
-            // would let a "cleared" session still open its old tool calls.
-            patelebot_harness::execution::turns_mirror::steps_jsonl_path(&project_dir, sid),
-            chat.join("pi-state.json"),
-            chat.join("status.json"),
-        ] {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    tracing::warn!(%sid, path = %path.display(), %error, "clear: record removal failed");
-                }
+        match std::fs::remove_dir_all(&chat) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                // Report it: a session that still has its meta.json on disk
+                // would reappear in the history list, so "deleted" would be a lie.
+                return Err(anyhow!(
+                    "delete of {sid} failed: removing {} : {error}",
+                    chat.display()
+                ));
             }
         }
-        meta.vendor_uuid.clear();
-        meta.model_pinned_generation = None;
-        meta.last_active = chrono::Utc::now().to_rfc3339();
         let guard = gateway.lock().await;
-        guard.persist_session_meta(&project_dir, &meta)?;
+        guard.session_catalog.forget(sid);
+        guard.principals.forget(sid);
+        guard.current_session.retain_values(|value| value != sid);
+        guard.persist_routing()?;
         Ok(())
     }
 

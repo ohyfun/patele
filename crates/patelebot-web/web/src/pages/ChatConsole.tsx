@@ -29,13 +29,13 @@ import {
   listSessions,
   renameSession as apiRenameSession,
   resumeSession,
-  clearSessionChat as apiClearSessionChat,
+  deleteSession as apiDeleteSession,
   stopSession as apiStopSession,
   type HistorySessionView,
   type SessionView as SessionSummary,
 } from "../lib/sessionsApi";
 import { toastBus } from "../lib/toastBus";
-import { CHAT_CLEARED_EVENT, rowsKeyFor } from "./chatTranscript";
+import { rowsKeyFor } from "./chatTranscript";
 import { t, tStopped } from "../lib/i18n";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useAgentsEvents } from "../hooks/useAgentsEvents";
@@ -380,35 +380,33 @@ export default function ChatConsole() {
   const displayName = (settings.displayName || "").trim() || me?.handle || "user";
   const initial = displayName.slice(0, 1).toUpperCase() || "C";
 
-  // Sidebar row → clear ONE chat's records AND its vendor context, keeping the
-  // sid. The transcript lives in two places the browser owns (the in-memory
-  // view and the per-sid localStorage seed), so both are cleared here too and
-  // the open conversation is told through one event.
-  const clearSession = useCallback(
-    async (clearSid: string): Promise<boolean> => {
+  // Sidebar row → delete ONE chat, session record included, so its list entry
+  // goes with it. The browser also holds a per-sid transcript seed that a
+  // remount would read back, so that is dropped here; deleting the session that
+  // is currently open sends the shell home (its route no longer exists).
+  const deleteSession = useCallback(
+    async (targetSid: string): Promise<boolean> => {
       try {
-        await apiClearSessionChat(clearSid);
+        await apiDeleteSession(targetSid);
         try {
-          localStorage.removeItem(rowsKeyFor(clearSid));
+          localStorage.removeItem(rowsKeyFor(targetSid));
         } catch {
           /* storage is optional */
         }
-        window.dispatchEvent(
-          new CustomEvent(CHAT_CLEARED_EVENT, { detail: { sid: clearSid } }),
-        );
-        toastBus.handler?.info(t(lang, "clearChatDone"));
+        toastBus.handler?.info(t(lang, "deleteChatDone"));
         void refreshSessions();
+        if (sid === targetSid) navigate("/");
         return true;
       } catch (e) {
         if (!(e instanceof Error && e.message === "UNAUTHENTICATED")) {
           toastBus.handler?.error(
-            `${t(lang, "clearChatFailed")}: ${e instanceof Error ? e.message : "unknown"}`,
+            `${t(lang, "deleteChatFailed")}: ${e instanceof Error ? e.message : "unknown"}`,
           );
         }
         return false;
       }
     },
-    [refreshSessions, lang],
+    [refreshSessions, lang, sid, navigate],
   );
 
   // Sidebar ⋯ menu → remove a project FROM PATELEBOT (deregister + stop its live
@@ -471,7 +469,7 @@ export default function ChatConsole() {
         onOpenRow={openRow}
         onStopRow={stopRow}
         onRenameRow={renameRow}
-        onClearRow={clearSession}
+        onDeleteRow={deleteSession}
         onRemoveProject={removeProject}
       />
 

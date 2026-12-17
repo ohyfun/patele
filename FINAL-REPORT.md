@@ -44,7 +44,7 @@ re-run them on a host that has `pi` + a bot token before shipping.
 - **Wave 7 (W7-*)**: Web console trimmed to Home / Hosts / Session / ChatConsole / Status / Settings / Access — team, marketplace, charter and workflow pages plus their backend routes removed.
 - **Wave 8 (W8-1..W8-4)**: vendor install / quota / usage HTTP surfaces, the pi-only host card, the comment truth pass and the executable census (see §3).
 - **Wave 9 (W9-1..W9-3)**: the two always-empty harness channels (account usage, context breakdown) removed end to end, with examples and docs (see §3).
-- **Wave 10 (W10-1..W10-3)**: web conversation controls — switch model mid-chat (applied in place AND persisted) and clear a chat's records together with the vendor context, keeping the sid (see §4).
+- **Wave 10 (W10-1..W10-3)**: web conversation controls — switch model mid-chat (applied in place AND persisted) and a destructive chat delete (records + vendor context + the session record), reachable from the session list (see §4).
 
 ## 3. Wave 8 / 9 — dead product surfaces removed + audit
 
@@ -124,12 +124,15 @@ the next resume. A released session is NOT spawned just to change a string (`app
 pick is recorded for the next resume. In the SPA, `modelPickIntent(locked, hasHook)` is the one
 branch that decides draft / switch / toast, and the conversation header prints the new id at once.
 
-**Clear chat records.** `POST /api/v1/sessions/{sid}/clear` removes `turns.jsonl` (what every
-surface renders), the Pi sidecar (`pi-state.json`, so the next spawn is a fresh vendor session
-rather than a `--session` resume) and `status.json`, then clears `meta.vendor_uuid` while the
-session record — sid, role, model, title, cost ledger — stays. A session mid-turn is refused (409)
-rather than cut, so no answer can land in a transcript that no longer exists. The SPA exposes it as
-a two-step confirm in the conversation header (first press arms, 8 s later it disarms).
+**Delete a chat.** `DELETE /api/v1/sessions/{sid}` ends the process (a detached body too), then removes
+the whole `chat/<sid>/` directory — `meta.json` (the session record, so the list entry disappears),
+`turns.jsonl`, `steps.jsonl`, the Pi sidecar `pi-state.json` (so nothing can resume the old context) and
+`status.json` — plus the catalog entry, principal and focus routes. The project ledger
+(`progress.jsonl`, cost rows) is untouched: spend that already happened stays accounted, and Pi's own
+session file is the user's data. The SPA reaches it from the session list: every row carries a
+hover-revealed trash control that opens an in-app confirm dialog; deleting the open session sends the
+shell home. The earlier "clear but keep the sid" shape was replaced by this after the owner reported
+that a deleted chat still sat in the list.
 
 ## 4. Decisions applied (user: 默认)
 

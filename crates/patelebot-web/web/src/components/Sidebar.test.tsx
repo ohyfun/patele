@@ -111,17 +111,17 @@ describe("Sidebar SSR structure", () => {
     expect(historyRows).toHaveLength(2);
   });
 
-  it("puts a clear-records control on every session row", () => {
+  it("puts a delete control on every session row", () => {
     const html = renderSidebar(
       [row({ sid: "s1", vendor: "pi" }), row({ sid: "s2", vendor: "pi", history: true })],
-      { onClearRow: async () => true },
+      { onDeleteRow: async () => true },
     );
-    expect(html).toContain('data-testid="srow-clear-s1"');
-    expect(html).toContain('data-testid="srow-clear-s2"');
-    expect(html).toContain('aria-label="清空聊天记录 s1"');
+    expect(html).toContain('data-testid="srow-delete-s1"');
+    expect(html).toContain('data-testid="srow-delete-s2"');
+    expect(html).toContain('aria-label="删除会话 s1"');
     // Without the hook (an embedding surface) the affordance is absent.
     expect(renderSidebar([row({ sid: "s9", vendor: "pi" })])).not.toContain(
-      'data-testid="srow-clear-s9"',
+      'data-testid="srow-delete-s9"',
     );
   });
 

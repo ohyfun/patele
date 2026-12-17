@@ -827,11 +827,11 @@ async fn a_model_switch_is_applied_and_persisted() {
     assert_eq!(meta.model.as_deref(), Some("anthropic/claude-opus-5-1"));
 }
 
-/// Clearing deletes the transcript AND the vendor's context, keeping the sid:
-/// afterwards the session is still addressable and a new turn starts a fresh
-/// Pi session instead of resuming the cleared one.
+/// Deleting a chat removes the session WITH its list entry: records, vendor
+/// context and the `meta.json` that every list reads. A second delete is a 404,
+/// and the project's history no longer knows the sid.
 #[tokio::test]
-async fn clearing_a_chat_deletes_records_and_context_but_keeps_the_sid() {
+async fn deleting_a_chat_removes_its_records_and_its_list_entry() {
     let tmp = TempDir::new().unwrap();
     let paths = fake_paths(tmp.path());
     let project_dir = paths.projects_root.join("demo");
@@ -858,7 +858,6 @@ async fn clearing_a_chat_deletes_records_and_context_but_keeps_the_sid() {
         .unwrap()
         .to_string();
 
-    // Both halves of "context" exist on disk before the clear.
     let turns = patelebot_harness::execution::turns_mirror::turns_jsonl_path(&project_dir, &sid);
     let chat = patelebot_harness::execution::turns_mirror::chat_dir(&project_dir, &sid);
     std::fs::create_dir_all(&chat).unwrap();
@@ -866,39 +865,55 @@ async fn clearing_a_chat_deletes_records_and_context_but_keeps_the_sid() {
     std::fs::write(chat.join("pi-state.json"), b"{}").unwrap();
 
     let resp = client
-        .post(format!("{base}/sessions/{sid}/clear"))
+        .delete(format!("{base}/sessions/{sid}"))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["cleared"], true, "{body}");
+    assert_eq!(body["deleted"], true, "{body}");
 
-    assert!(!turns.exists(), "the transcript is gone: {turns:?}");
     assert!(
-        !chat.join("pi-state.json").exists(),
-        "the Pi sidecar is gone, so the next spawn cannot resume the old context"
+        !chat.exists(),
+        "the whole session directory is gone (meta included), so no list can show it: {chat:?}"
     );
-    let meta = patelebot_harness::execution::session_meta::read_session_meta(&project_dir, &sid)
-        .expect("the session record itself survives");
-    assert!(meta.vendor_uuid.is_empty(), "nothing left to resume");
-    assert!(meta.stopped_at.is_none(), "a cleared session is resumable");
 
-    // Still addressable: a new turn lands on the same sid.
-    let resp = client
-        .post(format!("{base}/sessions/{sid}/turn"))
-        .json(&serde_json::json!({"text": "hello again"}))
+    // Gone from the live list AND from the stopped/history list.
+    let live: Value = client
+        .get(format!("{base}/projects/demo/sessions"))
         .send()
+        .await
+        .unwrap()
+        .json()
         .await
         .unwrap();
     assert!(
-        resp.status().is_success(),
-        "a cleared session takes the next message: {}",
-        resp.status()
+        live.as_array().unwrap().is_empty(),
+        "no live row survives: {live}"
     );
+    let history: Value = client
+        .get(format!("{base}/projects/demo/sessions/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        history.as_array().unwrap().is_empty(),
+        "no history row survives: {history}"
+    );
+
+    // Idempotent from the caller's point of view: the sid is simply unknown now.
+    let again = client
+        .delete(format!("{base}/sessions/{sid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 404);
 }
 
-/// End-to-end user flow over a real router + real gateway: create a session
+/// End-to-end user flow over a real router + real gateway: create a session/// End-to-end user flow over a real router + real gateway: create a session
 /// (meta.json lands on disk), stop it (meta.json SURVIVES the stop), the live
 /// list drops it while the history list now shows it, then resume puts it back
 /// into the live list (and out of history). This is the "resume any past

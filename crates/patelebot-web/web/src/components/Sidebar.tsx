@@ -180,7 +180,7 @@ export function Sidebar({
   onOpenRow,
   onStopRow,
   onRenameRow,
-  onClearRow,
+  onDeleteRow,
   onRemoveProject,
   projectPaths = {},
 }: {
@@ -211,10 +211,10 @@ export function Sidebar({
   /** Rename a row's session (live or stopped) — double-click a row, or use
    *  its ✎ button. Optional so embedding surfaces can omit the affordance. */
   onRenameRow?: (sid: string, title: string) => void;
-  /** Clear a row's chat records AND its vendor context, keeping the sid. The
-   *  caller owns the API call + toast + refresh and resolves `true` on success
-   *  (closes the dialog). Omitted ⇒ the row hides the affordance. */
-  onClearRow?: (sid: string) => Promise<boolean>;
+  /** Delete a row's chat: records, vendor context AND the session record, so
+   *  the row disappears. The caller owns the API call + toast + refresh and
+   *  resolves `true` on success (closes the dialog). Omitted ⇒ no affordance. */
+  onDeleteRow?: (sid: string) => Promise<boolean>;
   /** Remove a project FROM PATELEBOT (deregister only — disk untouched). The
    *  caller owns the API call + toast + list refresh and resolves `true` on
    *  success (closes the dialog). Omitted ⇒ the ⋯ menu hides the entry. */
@@ -228,8 +228,8 @@ export function Sidebar({
   /** Project whose ⋯ menu is open (at most one), and the remove-confirm
    *  dialog's target + typed echo + in-flight flag. */
   const [menuFor, setMenuFor] = useState<string | null>(null);
-  const [clearFor, setClearFor] = useState<string | null>(null);
-  const [clearBusy, setClearBusy] = useState(false);
+  const [deleteFor, setDeleteFor] = useState<string | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
   const [removeFor, setRemoveFor] = useState<string | null>(null);
   const [removeTyped, setRemoveTyped] = useState("");
   const [removeBusy, setRemoveBusy] = useState(false);
@@ -243,12 +243,12 @@ export function Sidebar({
     return () => document.removeEventListener("click", close);
   }, [menuFor]);
 
-  const confirmClear = async () => {
-    if (!onClearRow || !clearFor || clearBusy) return;
-    setClearBusy(true);
-    const done = await onClearRow(clearFor);
-    setClearBusy(false);
-    if (done) setClearFor(null);
+  const confirmDelete = async () => {
+    if (!onDeleteRow || !deleteFor || deleteBusy) return;
+    setDeleteBusy(true);
+    const done = await onDeleteRow(deleteFor);
+    setDeleteBusy(false);
+    if (done) setDeleteFor(null);
   };
 
   const confirmRemove = async () => {
@@ -495,16 +495,16 @@ export function Sidebar({
                                   <Pencil />
                                 </button>
                               ) : null}
-                              {onClearRow && renaming !== row.sid ? (
+                              {onDeleteRow && renaming !== row.sid ? (
                                 <button
                                   type="button"
                                   className="stop clear"
-                                  data-testid={`srow-clear-${row.sid}`}
-                                  title={t("clearChat")}
-                                  aria-label={`${t("clearChat")} ${row.sid}`}
+                                  data-testid={`srow-delete-${row.sid}`}
+                                  title={t("deleteChat")}
+                                  aria-label={`${t("deleteChat")} ${row.sid}`}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    setClearFor(row.sid);
+                                    setDeleteFor(row.sid);
                                   }}
                                 >
                                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
@@ -637,34 +637,34 @@ export function Sidebar({
         </button>
       </div>
 
-      {clearFor && onClearRow ? (
+      {deleteFor && onDeleteRow ? (
         <Dialog
           open
           onClose={() => {
-            if (!clearBusy) setClearFor(null);
+            if (!deleteBusy) setDeleteFor(null);
           }}
-          title={`${t("clearChat")} · ${clearFor}`}
+          title={`${t("deleteChat")} · ${deleteFor}`}
           className="max-w-md"
         >
-          <div className="flex flex-col gap-3" data-testid={`clear-chat-dialog-${clearFor}`}>
-            <p className="text-xs leading-relaxed text-text-muted">{t("clearChatHint")}</p>
+          <div className="flex flex-col gap-3" data-testid={`delete-chat-dialog-${deleteFor}`}>
+            <p className="text-xs leading-relaxed text-text-muted">{t("deleteChatHint")}</p>
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
               <button
                 type="button"
                 className="btn ghost mini"
-                onClick={() => setClearFor(null)}
-                disabled={clearBusy}
+                onClick={() => setDeleteFor(null)}
+                disabled={deleteBusy}
               >
                 {t("cancel")}
               </button>
               <button
                 type="button"
                 className="btn danger mini"
-                data-testid="clear-chat-go"
-                disabled={clearBusy}
-                onClick={() => void confirmClear()}
+                data-testid="delete-chat-go"
+                disabled={deleteBusy}
+                onClick={() => void confirmDelete()}
               >
-                {clearBusy ? t("clearChatBusy") : t("clearChatArmed")}
+                {deleteBusy ? t("deleteChatBusy") : t("deleteChatConfirm")}
               </button>
             </div>
           </div>

@@ -478,12 +478,19 @@ export function setSessionModel(
   });
 }
 
-/** `POST /api/v1/sessions/{sid}/clear` — delete this session's chat records AND
- *  its vendor context (`turns.jsonl` + the Pi sidecar + `status.json`), keeping
- *  the sid. The next message starts a FRESH vendor session. Refused (409) while
- *  a turn is running. */
-export function clearSessionChat(sid: string): Promise<{ cleared: boolean }> {
-  return postJson<{ cleared: boolean }>(`${sessionUrl(sid)}/clear`, {});
+/** `DELETE /api/v1/sessions/{sid}` — delete the session itself: its records
+ *  (`turns.jsonl`, `steps.jsonl`), its vendor context (the Pi sidecar) and its
+ *  `meta.json`, so the list entry disappears too. Irreversible. */
+export async function deleteSession(sid: string): Promise<{ deleted: boolean }> {
+  const res = await fetch(sessionUrl(sid), {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: { Accept: "application/json" },
+  });
+  if (res.status === 401) throw new Error("UNAUTHENTICATED");
+  if (res.status === 404) throw new Error("NOT_FOUND");
+  if (!res.ok) throw new Error(await errorMessage(res));
+  return (await res.json()) as { deleted: boolean };
 }
 
 /** Options for {@link createSession}. `permission_mode` defaults to skip

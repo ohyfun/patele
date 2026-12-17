@@ -6,7 +6,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  clearSessionChat,
   createSession,
   getHistory,
   getRoleDetail,
@@ -18,6 +17,7 @@ import {
   projectUploadUrl,
   resolveApproval,
   resumeSession,
+  deleteSession,
   sessionUrl,
   sessionsUrl,
   setSessionModel,
@@ -275,17 +275,22 @@ describe("sessionsApi", () => {
     expect(got).toEqual({ model: "anthropic/claude-opus-5-1", applied: true });
   });
 
-  it("clearSessionChat POSTs to /sessions/{sid}/clear (records + vendor context)", async () => {
+  it("deleteSession DELETEs /sessions/{sid} (records + context + the session)", async () => {
     const fetchMock = vi.mocked(globalThis.fetch);
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, { cleared: true }));
-    const got = await clearSessionChat("s4");
-    expect(fetchMock).toHaveBeenCalledWith("/api/v1/sessions/s4/clear", {
-      method: "POST",
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { deleted: true }));
+    const got = await deleteSession("s4");
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/sessions/s4", {
+      method: "DELETE",
       credentials: "same-origin",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({}),
+      headers: { Accept: "application/json" },
     });
-    expect(got.cleared).toBe(true);
+    expect(got.deleted).toBe(true);
+  });
+
+  it("deleteSession maps 404 to NOT_FOUND (already deleted / unknown)", async () => {
+    const fetchMock = vi.mocked(globalThis.fetch);
+    fetchMock.mockResolvedValueOnce(jsonResponse(404, { error: "unknown session" }));
+    await expect(deleteSession("s9")).rejects.toThrow("NOT_FOUND");
   });
 
   it("resolveApproval POSTs {token,selection} to /sessions/{sid}/resolve (R-H1)", async () => {

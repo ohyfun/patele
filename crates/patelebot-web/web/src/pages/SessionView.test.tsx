@@ -205,15 +205,12 @@ describe("right sidebar layout", () => {
     expect(html).not.toContain('data-testid="context-panel"');
   });
 
-  it("offers a two-step clear-records control, armed only after a press", () => {
+  it("leaves deleting a chat to the session list, not the header", () => {
     const html = render();
-    expect(html).toMatch(/<button[^>]*data-testid="clear-chat"[^>]*aria-pressed="false"/);
-    expect(html).toContain('aria-label="清空聊天记录"');
-    // A LABEL, not a bare icon: the control has to be findable next to the
-    // model name (an icon-only trash was invisible in practice).
-    expect(html).toContain("<span>清空记录</span>");
-    // Nothing is destructive on first paint: the confirm label is not there.
-    expect(html).not.toContain("确认清空");
+    // The list owns the destructive row action; the header keeps no such
+    // control (an icon-only trash there was invisible in practice).
+    expect(html).not.toContain('data-testid="clear-chat"');
+    expect(html).not.toContain("清空记录");
   });
 
   it("still shows the passive model in the conversation head", () => {

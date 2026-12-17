@@ -1825,27 +1825,30 @@ pub struct ModelBody {
     pub model: String,
 }
 
-/// `POST /api/v1/sessions/{sid}/clear` — delete this session's chat records AND
-/// its vendor context, keeping the sid.
+/// `DELETE /api/v1/sessions/{sid}` — delete the session itself.
 ///
-/// Removes `turns.jsonl` (every surface's transcript), `steps.jsonl` (the step
-/// inspector's store), the Pi sidecar (`pi-state.json`, so the next spawn is a
-/// fresh vendor session rather than a resume) and the `status.json` snapshot;
-/// clears `meta.vendor_uuid` while the session record (sid / role / model /
-/// title / cost ledger) stays. The process is ended BEFORE anything is deleted,
-/// so an in-flight turn is cut rather than raced.
+/// The destructive one, and what a user means by "delete this chat": the list
+/// entry has to disappear with it (owner 2026-12-17). Removes the vendor
+/// process (fenced out and closed; a detached body is ended too), the whole
+/// `chat/<sid>/` directory — `meta.json` (the session record), `turns.jsonl`
+/// (every surface's transcript), `steps.jsonl`, the Pi sidecar `pi-state.json`
+/// and `status.json` — and the in-memory traces (catalog entry, principal,
+/// focus routes). The project ledger (`progress.jsonl`, cost rows) is NOT
+/// touched: spend that already happened stays accounted.
+///
+/// 200 `{deleted:true}`; 404 for an unknown (or already deleted) sid.
 #[utoipa::path(
-    post,
-    path = "/api/v1/sessions/{sid}/clear",
+    delete,
+    path = "/api/v1/sessions/{sid}",
     tag = "sessions",
     params(("sid" = String, Path, description = "Gateway session id (`s{n}`)")),
     responses(
-        (status = 200, description = "Records cleared: `{cleared:true}`", body = serde_json::Value),
+        (status = 200, description = "Session deleted: `{deleted:true}`", body = serde_json::Value),
         (status = 404, description = "Unknown session"),
         (status = 503, description = "No live gateway (standalone web)"),
     ),
 )]
-pub(crate) async fn handle_session_clear(
+pub(crate) async fn handle_delete_session(
     State(app): State<AppState>,
     Extension(identity): Extension<crate::auth::Identity>,
     Path(sid): Path<String>,
@@ -1856,14 +1859,14 @@ pub(crate) async fn handle_session_clear(
     let Some(gw) = app.gateway.as_ref() else {
         return no_gateway();
     };
-    match patelebot_im::gateway::Gateway::clear_session_chat_shared(gw, &sid).await {
-        Ok(()) => Json(json!({"cleared": true})).into_response(),
+    match patelebot_im::gateway::Gateway::delete_session_shared(gw, &sid).await {
+        Ok(()) => Json(json!({"deleted": true})).into_response(),
         Err(err) if err.to_string().starts_with("unknown session") => unknown_session(&sid),
         Err(err) => {
-            tracing::warn!(%sid, %err, "clear_session_chat failed");
+            tracing::warn!(%sid, %err, "delete_session failed");
             (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("clear of {sid} failed: {err:#}")})),
+                Json(json!({"error": format!("delete of {sid} failed: {err:#}")})),
             )
                 .into_response()
         }

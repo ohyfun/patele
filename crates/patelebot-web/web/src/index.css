@@ -731,22 +731,6 @@ html.dark .dot.off { background: #4b4e57; }
   .conv-head .title { max-width: min(40%, 180px); }
   .conv-head .rename-input { min-width: 0; width: 140px; }
 }
-/* Clear-records control: a LABELLED pill, not a bare 28px icon — an icon-only
-   trash between the model name and the Files toggle was invisible in practice
-   (owner report), and an armed state has to be readable at a glance. */
-.conv-head .clear-chat {
-  display: inline-flex; align-items: center; gap: 5px; flex: none;
-  height: 26px; padding: 0 10px; border-radius: 999px;
-  font-size: 12.5px; color: var(--text-muted);
-  background: none; border: 1px solid transparent; cursor: pointer;
-  transition: background .15s, color .15s, border-color .15s;
-}
-.conv-head .clear-chat svg { width: 14px; height: 14px; }
-.conv-head .clear-chat:hover { background: var(--bg-soft); color: var(--text); }
-.conv-head .clear-chat.armed {
-  color: var(--red-text); background: var(--red-soft);
-  border-color: color-mix(in srgb, var(--red) 35%, var(--border));
-}
 .conv-head .meta { display: flex; align-items: center; gap: 8px; }
 .reply-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 /* #246: the per-reply footer (time · vendor · sid · model · turn · ctx + copy)

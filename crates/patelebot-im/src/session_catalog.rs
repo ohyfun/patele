@@ -44,6 +44,15 @@ impl SessionCatalog {
             );
     }
 
+    /// Drop a sid from the in-memory map — the session was DELETED, so nothing
+    /// may keep answering for it (the on-disk `meta.json` is already gone).
+    pub(crate) fn forget(&self, sid: &str) {
+        self.entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(sid);
+    }
+
     pub(crate) fn write(&self, project_dir: &Path, meta: &SessionMeta) -> Result<()> {
         write_session_meta(project_dir, meta)?;
         self.insert(project_dir, meta);

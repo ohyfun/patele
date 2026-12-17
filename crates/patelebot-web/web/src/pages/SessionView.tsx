@@ -32,7 +32,6 @@ import {
   Copy,
   FolderTree,
   Pencil,
-  Trash2,
   X,
 } from "lucide-react";
 import { ChatComposer } from "../components/ChatComposer";
@@ -65,7 +64,6 @@ import {
   listScheduled,
   createScheduled,
   cancelScheduled,
-  clearSessionChat as apiClearSessionChat,
   setSessionModel as apiSetSessionModel,
   interruptSession as apiInterruptSession,
   projectUploadUrl,
@@ -77,7 +75,6 @@ import {
   type TurnStatus,
 } from "../lib/sessionsApi";
 import {
-  CHAT_CLEARED_EVENT,
   appendEvent,
   appendRow,
   historyToRows,
@@ -643,64 +640,6 @@ export default function SessionView({
     [sid, pushRow, t],
   );
 
-  // Two-step destructive confirm (an inline "确认清空" re-press, not
-  // window.confirm — same rule the settings panels follow). The first press
-  // arms it, an 8s timer disarms it.
-  const [clearArmed, setClearArmed] = useState(false);
-  const clearTimer = useRef<number | null>(null);
-  const disarmClear = useCallback(() => {
-    setClearArmed(false);
-    if (clearTimer.current !== null) {
-      window.clearTimeout(clearTimer.current);
-      clearTimer.current = null;
-    }
-  }, []);
-  const clearChat = useCallback(() => {
-    if (!clearArmed) {
-      setClearArmed(true);
-      clearTimer.current = window.setTimeout(() => setClearArmed(false), 8000);
-      return;
-    }
-    disarmClear();
-    apiClearSessionChat(sid)
-      .then(() => {
-        // Both copies: the in-memory transcript (what renders) and the
-        // per-sid localStorage seed (what a remount would read back).
-        setRows([]);
-        saveRows(sid, []);
-        setPendingModel(null);
-        toastBus.handler?.info(t("clearChatDone"));
-      })
-      .catch((e) => {
-        const message = e instanceof Error ? e.message : "unknown";
-        // Say which kind of failure it was: "NOT_FOUND" here almost always
-        // means the daemon predates the route, not that the chat is gone.
-        const detail =
-          message === "NOT_FOUND"
-            ? t("clearChatNotFound")
-            : message === "UNAUTHENTICATED"
-              ? t("clearChatAuth")
-              : message;
-        toastBus.handler?.error(`${t("clearChatFailed")}: ${detail}`);
-      });
-  }, [clearArmed, disarmClear, sid, t]);
-
-
-  // Cleared from ANOTHER surface (the sidebar row): this view must drop the
-  // rows it holds too, or the conversation would keep showing a transcript the
-  // daemon has already deleted.
-  useEffect(() => {
-    const onCleared = (event: Event) => {
-      const detail = (event as CustomEvent<{ sid?: string }>).detail;
-      if (detail?.sid !== sid) return;
-      setRows([]);
-      saveRows(sid, []);
-      setPendingModel(null);
-    };
-    window.addEventListener(CHAT_CLEARED_EVENT, onCleared);
-    return () => window.removeEventListener(CHAT_CLEARED_EVENT, onCleared);
-  }, [sid]);
-
   // ---- delayed user-message queue ------------------------------------------
   const [scheduled, setScheduled] = useState<ScheduledItem[]>([]);
   const [daemonTimezone, setDaemonTimezone] = useState("local");
@@ -964,18 +903,6 @@ export default function SessionView({
         <span className="session-model" data-testid="session-model" title={displayStatusModel ?? vendor}>
           {displayStatusModel ?? vendor}
         </span>
-        <button
-          type="button"
-          className={`clear-chat${clearArmed ? " armed" : ""}`}
-          data-testid="clear-chat"
-          title={clearArmed ? t("clearChatConfirm") : t("clearChat")}
-          aria-label={clearArmed ? t("clearChatConfirm") : t("clearChat")}
-          aria-pressed={clearArmed}
-          onClick={clearChat}
-        >
-          <Trash2 />
-          <span>{clearArmed ? t("clearChatArmed") : t("clearChatShort")}</span>
-        </button>
         <div
           className="right-panel-tools"
           role="toolbar"
