@@ -1,0 +1,30 @@
+[Unit]
+# V0.6.1 F130 — `patelebot-im` binary was folded into `patelebot start`.
+# This unit now runs the combined daemon (orchestrator + web + IMD
+# supervisor as 3 tokio tasks in one process). Pass `--no-web` /
+# `--no-imd` on the ExecStart line if you want to trim a task.
+Description=patelebot daemon (orchestrator + web + IM-bot supervisor)
+Documentation=https://github.com/yourorg/patelebot/blob/main/crates/patelebot-im/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/patelebot start
+ExecStop=%h/.cargo/bin/patelebot stop
+Restart=on-failure
+RestartSec=5
+# Don't fight with `patelebot start`'s tmux sessions — supervisor cleanup is graceful.
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+# Allow daemon to read credentials.json + write heartbeat + tmux send-keys.
+ReadWritePaths=%h/.patelebot
+ReadOnlyPaths=%h/.patelebot/im/credentials.json
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

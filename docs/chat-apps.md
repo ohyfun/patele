@@ -1,0 +1,31 @@
+# Telegram
+
+**English** · [简体中文](zh-CN/chat-apps.md)
+
+Steer your Pi coding sessions from your phone with zero public URLs, domains, or webhooks. All setup happens inside the Web Console under **Settings → Access**.
+
+---
+
+## 1. Connect Telegram
+
+1. Create a bot via `@BotFather` and copy the bot token.
+2. Paste it in **Settings → Access → Telegram** and save.
+3. DM your bot once to bind your chat.
+
+---
+
+## 2. Everyday Commands
+
+Plain text, screenshots, and files go straight to your active session. Native agent commands (`/compact`, `/clear`, etc.) pass through directly.
+
+| Command | Action |
+| :--- | :--- |
+| `/new` | Start a new Pi session |
+| `/new hitl` | Start with tap-to-approve prompts before edits or shell commands |
+| `/sessions` | List sessions in the current project |
+| `/use <id>` | Switch to another session |
+| `/cd <project>` | Switch active project |
+
+---
+
+See also: [Quickstart & Web Console](quickstart.md) · [Multi-Agent & MCP](multi-agent.md)

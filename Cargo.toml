@@ -1,0 +1,154 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/patelebot-core",
+    "crates/patelebot-cost",
+    "crates/patelebot-cli",
+    "crates/patelebot-hooks",
+    # V0.6.0 Wave 2 F109/F116 — IM-bot daemon + supervisor.
+    # V0.6.1 F130: library-only (binary folded into `patelebot start`).
+    "crates/patelebot-im",
+    "crates/patelebot-flow",
+    # V0.8 W0 spike — future home of the `ProcessBackend` trait + `RmuxBackend`
+    # impl. Currently a placeholder pinning `rmux-sdk` 0.3 so the
+    # workspace catches any rmux semver drift via `rmux_types_compile_link`
+    # and a `#[ignore]` end-to-end smoke test. Real trait surface lands W1.
+    "crates/patelebot-harness",
+    "crates/patelebot-web",
+]
+
+[workspace.package]
+version = "0.14.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+patelebot-core = { path = "crates/patelebot-core" }
+patelebot-cost = { path = "crates/patelebot-cost" }
+patelebot-hooks = { path = "crates/patelebot-hooks" }
+patelebot-im = { path = "crates/patelebot-im" }
+patelebot-flow = { path = "crates/patelebot-flow" }
+patelebot-harness = { path = "crates/patelebot-harness" }
+patelebot-web = { path = "crates/patelebot-web" }
+
+# rmux — the unified-mux execution surface (tmux-compatible daemon SDK).
+# Pinned at the 0.5 minor (crates.io v0.5.0). The byte-faithful web
+# terminal uses `PaneOutputStream`/`PaneOutputChunk::Bytes` (present since
+# 0.3.1; 0.5 adds window-creation APIs + tmux-compat/terminal-event fixes).
+# Internal crates (rmux-pty / rmux-ipc / rmux-os / rmux-types) flow in
+# transitively — do NOT add them as direct deps. `ratatui-rmux` is
+# intentionally NOT pulled (patelebot owns its own TUI rendering, if any).
+rmux-sdk = "0.5"
+rmux-client = "0.5"
+rmux-server = "0.5"
+rmux-proto = "0.5"
+
+tokio = { version = "1", features = ["full"] }
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+chrono = { version = "0.4", default-features = false, features = ["serde", "clock"] }
+# V0.6.3 F142 — standard 5-field cron parsing for `trigger: schedule`
+# agents. `croner` is maintained (3.x), lightweight, and depends only
+# on `chrono` (already a workspace dep) + build-time derive macros.
+croner = "3"
+# tg-6955 — display-cell width (CJK wide = 2) for the IM picker button
+# labels: width-based trim + tail padding so Telegram's centre-aligned
+# button text reads left-aligned. Already in the graph transitively
+# (0.1.14); pinning the same minor adds no new crate.
+unicode-width = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
+# V0.3.1 F46 — harness adapter error types (HarnessError) use thiserror
+# derive so `&'static str` payloads on `NotImplemented` stay alloc-free
+# and the variant set is exhaustive without per-call format!() boilerplate.
+thiserror = "1"
+
+# V0.6.0 F107 — async trait methods on HarnessAdapter (5-method
+# thread/turn shape). `async fn` in traits requires `async-trait`
+# crate until Rust's native AFIT stabilizes object-safety + dyn use.
+async-trait = "0.1"
+# V0.6.0 F107 — `BoxStream<'static, ThreadEvent>` return for the
+# events() trait method.
+futures = { version = "0.3", default-features = false, features = ["std"] }
+
+# Dynamic-workflow runner (patelebot-flow): an embedded QuickJS interpreter is the
+# only way to give workflow authors real JavaScript control flow (loops,
+# conditionals, top-level await) while keeping the host in charge of every
+# side effect. `futures` wires async host functions (each `agent()` is an A2A
+# hire that awaits a real session turn); `parallel` adds the Send/Sync bounds
+# so a run future can be `tokio::spawn`ed by the daemon later. Default
+# features are off on purpose: no module loader, no dynamic library loading,
+# no `chrono` — a workflow script must not be able to reach the filesystem,
+# the network, or the wall clock.
+rquickjs = { version = "0.12", default-features = false, features = ["std", "futures", "parallel"] }
+
+# V0.3 M5.0 — web UI (axum). Pinned per `docs/versions/v0-3/prd.md`
+# §3.2.2; minor bumps in M5.x must update the table there.
+axum = "0.8"
+# Constant-time token comparison for M5.3 token auth. Pulled in at
+# M5.0 so `ServeOpts::token_file` can carry the knob without dep
+# manifest churn when the auth middleware actually lands.
+subtle = "2.5"
+# v0.8.7 review-fix (R-M1) — OS CSPRNG for the per-session cto-gate secret
+# (`patelebot_core::session_secret::mint`). Already in the tree transitively
+# via `rand 0.8`; pinned at 0.2 (the widely-vendored line) and consumed
+# directly so the secret never relies on a weak time-only token.
+getrandom = "0.2"
+# v0.8.9 Phase 2 — sha256 integrity check on patelebot-hub plugin bodies.
+# `patelebot_im::hub::fetch_plugin_body` verifies `sha256(body) ==
+# plugin.content_sha` before writing, so a tampered/MITM'd hub body is
+# refused (`HubError::ShaMismatch`) rather than written into the project.
+# Already in the tree transitively via `rust-embed-utils` (patelebot-web);
+# pinned at the 0.10 line and consumed directly here.
+sha2 = "0.10"
+flate2 = "1"
+# HTTP client used by patelebot-web integration tests (lib + subprocess).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+
+# v0.8.7 W5 (Item E) — OpenAPI auto-docs for the `/api/v1` resource API.
+# `utoipa` 5.x derives `ToSchema` / `#[utoipa::path]`; `utoipa-axum`
+# 0.2.x is the axum-0.8 binding (the 0.1.x line pinned axum 0.7 and will
+# not compile here) and provides `OpenApiRouter` so the spec is generated
+# from the same route registrations (single source of truth, anti-drift);
+# `utoipa-scalar` 0.3.x serves the Scalar interactive UI. The `axum`
+# feature on utoipa(-extras) wires the `Path`/`Query`/`Json` extractors
+# into the derive; `chrono` teaches the schema layer about `DateTime`.
+utoipa = { version = "5", features = ["axum_extras", "chrono"] }
+utoipa-axum = "0.2"
+utoipa-scalar = { version = "0.3", features = ["axum"] }
+
+# Dev builds are debuginfo-dominated: a single debug binary is ~90% DWARF and
+# every integration-test file links its own copy, so `target/debug` balloons.
+# Trim it so the tree stays lean and links faster WITHOUT losing day-to-day
+# debuggability:
+#   - own crates keep file:line in panics/backtraces (line-tables-only);
+#   - dependencies carry no debuginfo (we never step into tokio/serde/…);
+#   - split-debuginfo keeps DWARF out of the binary file itself (Linux).
+# Need to step into one dependency? add `[profile.dev.package.<dep>] debug = true`.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# `make install` builds this, not `release`: the published binary's fat LTO over
+# one codegen unit runs single-threaded at the very end of the build, which on a
+# dev box is most of the wall time. Thin LTO across parallel codegen units keeps
+# the binary optimized and is several times faster to produce; `release` stays
+# the shipped artifact's profile.
+[profile.local-release]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
