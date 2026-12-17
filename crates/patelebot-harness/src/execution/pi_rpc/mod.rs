@@ -283,15 +283,25 @@ impl PiRpcAdapter {
             Ok(Err(error)) => {
                 let stderr = transport.stderr_tail();
                 let _ = transport.close().await;
+                // The inner error already says WHAT failed (a request timeout,
+                // an invalid model probe, an empty thinking-level probe, …), so
+                // do not blanket it with "requires Pi >= 0.83.0" — that hint is
+                // only true for a version probe and actively misleads for the
+                // common slow-start timeout. A timeout hint goes here instead.
+                let hint = if error.contains("timed out") {
+                    "（pi 可能首次启动较慢，稍后重试即可）"
+                } else {
+                    ""
+                };
                 return Err(HarnessError::SpawnFailed(format!(
-                    "Pi RPC feature handshake failed (requires Pi >= 0.83.0): {error}; stderr: {stderr}"
+                    "Pi RPC 握手失败: {error}{hint}; stderr: {stderr}"
                 )));
             }
             Err(_) => {
                 let stderr = transport.stderr_tail();
                 let _ = transport.close().await;
                 return Err(HarnessError::SpawnFailed(format!(
-                    "Pi RPC feature handshake timed out; stderr: {stderr}"
+                    "Pi RPC 握手超时（30s，pi 可能启动较慢或卡住）; stderr: {stderr}"
                 )));
             }
         };
