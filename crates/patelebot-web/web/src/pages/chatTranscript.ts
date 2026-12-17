@@ -65,6 +65,12 @@ export const ROWS_CAP = 400;
 /** Per-sid localStorage key. Bumping the suffix (`v3` ← `v2` ← the old flat
  *  `patelebot.chat.rows.v1`) abandons the prior buffer; `v3` retires the
  *  one-row-per-activity-step shape in favor of the folded counter row. */
+/** Cross-component signal: a session's chat records were cleared (the daemon
+ *  deleted `turns.jsonl` + the vendor context). The open conversation listens
+ *  and drops the rows it is still holding; the SPA shell also fires it after
+ *  clearing from the sidebar, so both entry points behave identically. */
+export const CHAT_CLEARED_EVENT = "patelebot:chat-cleared";
+
 export function rowsKeyFor(sid: string): string {
   return `patelebot.chat.rows.v3.${sid}`;
 }

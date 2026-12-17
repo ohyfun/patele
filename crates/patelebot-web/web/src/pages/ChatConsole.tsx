@@ -29,11 +29,13 @@ import {
   listSessions,
   renameSession as apiRenameSession,
   resumeSession,
+  clearSessionChat as apiClearSessionChat,
   stopSession as apiStopSession,
   type HistorySessionView,
   type SessionView as SessionSummary,
 } from "../lib/sessionsApi";
 import { toastBus } from "../lib/toastBus";
+import { CHAT_CLEARED_EVENT, rowsKeyFor } from "./chatTranscript";
 import { t, tStopped } from "../lib/i18n";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useAgentsEvents } from "../hooks/useAgentsEvents";
@@ -378,6 +380,37 @@ export default function ChatConsole() {
   const displayName = (settings.displayName || "").trim() || me?.handle || "user";
   const initial = displayName.slice(0, 1).toUpperCase() || "C";
 
+  // Sidebar row → clear ONE chat's records AND its vendor context, keeping the
+  // sid. The transcript lives in two places the browser owns (the in-memory
+  // view and the per-sid localStorage seed), so both are cleared here too and
+  // the open conversation is told through one event.
+  const clearSession = useCallback(
+    async (clearSid: string): Promise<boolean> => {
+      try {
+        await apiClearSessionChat(clearSid);
+        try {
+          localStorage.removeItem(rowsKeyFor(clearSid));
+        } catch {
+          /* storage is optional */
+        }
+        window.dispatchEvent(
+          new CustomEvent(CHAT_CLEARED_EVENT, { detail: { sid: clearSid } }),
+        );
+        toastBus.handler?.info(t(lang, "clearChatDone"));
+        void refreshSessions();
+        return true;
+      } catch (e) {
+        if (!(e instanceof Error && e.message === "UNAUTHENTICATED")) {
+          toastBus.handler?.error(
+            `${t(lang, "clearChatFailed")}: ${e instanceof Error ? e.message : "unknown"}`,
+          );
+        }
+        return false;
+      }
+    },
+    [refreshSessions, lang],
+  );
+
   // Sidebar ⋯ menu → remove a project FROM PATELEBOT (deregister + stop its live
   // sessions; disk untouched). Resolves true on success so the type-to-confirm
   // dialog closes; errors toast and keep it open. The rail refresh also drops
@@ -438,6 +471,7 @@ export default function ChatConsole() {
         onOpenRow={openRow}
         onStopRow={stopRow}
         onRenameRow={renameRow}
+        onClearRow={clearSession}
         onRemoveProject={removeProject}
       />
 

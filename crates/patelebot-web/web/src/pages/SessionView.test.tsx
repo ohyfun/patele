@@ -209,6 +209,9 @@ describe("right sidebar layout", () => {
     const html = render();
     expect(html).toMatch(/<button[^>]*data-testid="clear-chat"[^>]*aria-pressed="false"/);
     expect(html).toContain('aria-label="清空聊天记录"');
+    // A LABEL, not a bare icon: the control has to be findable next to the
+    // model name (an icon-only trash was invisible in practice).
+    expect(html).toContain("<span>清空记录</span>");
     // Nothing is destructive on first paint: the confirm label is not there.
     expect(html).not.toContain("确认清空");
   });

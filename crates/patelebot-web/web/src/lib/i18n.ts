@@ -17,6 +17,9 @@ export const I18N: Record<Lang, Record<string, string>> = {
   zh: {
     rightPanelTools: "右侧工作区",
     clearChat: "清空聊天记录",
+    clearChatShort: "清空记录",
+    clearChatHint: "删除该会话的全部聊天记录,并重置 pi 的上下文(下一条消息从空白开始)。会话本身(sid)、标题与成本账本保留。",
+    clearChatBusy: "清空中…",
     clearChatConfirm: "再次点击:记录与 pi 上下文一起清空",
     clearChatArmed: "确认清空",
     clearChatDone: "已清空:记录已删除,下一条消息开启全新上下文",
@@ -331,6 +334,9 @@ export const I18N: Record<Lang, Record<string, string>> = {
   en: {
     rightPanelTools: "Right workspace",
     clearChat: "Clear chat records",
+    clearChatShort: "Clear",
+    clearChatHint: "Deletes this session's records AND resets the vendor context (the next message starts blank). The session itself (sid), its title and its cost ledger stay.",
+    clearChatBusy: "Clearing…",
     clearChatConfirm: "Click again: records AND the vendor context are deleted",
     clearChatArmed: "Confirm clear",
     clearChatDone: "Cleared: records deleted, the next message starts a fresh context",

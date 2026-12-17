@@ -77,6 +77,7 @@ import {
   type TurnStatus,
 } from "../lib/sessionsApi";
 import {
+  CHAT_CLEARED_EVENT,
   appendEvent,
   appendRow,
   historyToRows,
@@ -685,6 +686,21 @@ export default function SessionView({
   }, [clearArmed, disarmClear, sid, t]);
 
 
+  // Cleared from ANOTHER surface (the sidebar row): this view must drop the
+  // rows it holds too, or the conversation would keep showing a transcript the
+  // daemon has already deleted.
+  useEffect(() => {
+    const onCleared = (event: Event) => {
+      const detail = (event as CustomEvent<{ sid?: string }>).detail;
+      if (detail?.sid !== sid) return;
+      setRows([]);
+      saveRows(sid, []);
+      setPendingModel(null);
+    };
+    window.addEventListener(CHAT_CLEARED_EVENT, onCleared);
+    return () => window.removeEventListener(CHAT_CLEARED_EVENT, onCleared);
+  }, [sid]);
+
   // ---- delayed user-message queue ------------------------------------------
   const [scheduled, setScheduled] = useState<ScheduledItem[]>([]);
   const [daemonTimezone, setDaemonTimezone] = useState("local");
@@ -950,7 +966,7 @@ export default function SessionView({
         </span>
         <button
           type="button"
-          className={`icon-btn sm clear-chat${clearArmed ? " armed" : ""}`}
+          className={`clear-chat${clearArmed ? " armed" : ""}`}
           data-testid="clear-chat"
           title={clearArmed ? t("clearChatConfirm") : t("clearChat")}
           aria-label={clearArmed ? t("clearChatConfirm") : t("clearChat")}
@@ -958,7 +974,7 @@ export default function SessionView({
           onClick={clearChat}
         >
           <Trash2 />
-          {clearArmed ? <span>{t("clearChatArmed")}</span> : null}
+          <span>{clearArmed ? t("clearChatArmed") : t("clearChatShort")}</span>
         </button>
         <div
           className="right-panel-tools"
