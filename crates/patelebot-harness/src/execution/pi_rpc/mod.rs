@@ -34,11 +34,11 @@ use protocol::{
 };
 use role::resolve_role;
 pub use role::{PiRoleDocument, PiRoleReader};
-pub use spawn_spec::PI_BIN_ENV;
 use spawn_spec::{
     build_spawn_spec, deterministic_session_id, spawn_error_message, PiSessionArg, PiSpawnInput,
     PiSpawnSpec,
 };
+pub use spawn_spec::{pi_bin, PI_BIN_ENV};
 use translate::PiTurnTranslator;
 use transport::{PiTransport, PiTransportEvent};
 

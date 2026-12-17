@@ -75,9 +75,10 @@ pub use execution::host_channel::{
     PROJECT_INIT_TIMEOUT, REPORT_PERIOD,
 };
 pub use execution::pi_rpc::{
-    bridge_source as pi_bridge_source, persisted_session_model, PiApprovalDecision, PiDialogKind,
-    PiDialogRequest, PiDialogResponse, PiInteractionResolver, PiRoleDocument, PiRoleReader,
-    PiRpcAdapter, KNOWN_MCP_TOOL_NAMES as PI_KNOWN_MCP_TOOL_NAMES, PI_BIN_ENV, PI_RPC_ADAPTER_NAME,
+    bridge_source as pi_bridge_source, persisted_session_model, pi_bin, PiApprovalDecision,
+    PiDialogKind, PiDialogRequest, PiDialogResponse, PiInteractionResolver, PiRoleDocument,
+    PiRoleReader, PiRpcAdapter, KNOWN_MCP_TOOL_NAMES as PI_KNOWN_MCP_TOOL_NAMES, PI_BIN_ENV,
+    PI_RPC_ADAPTER_NAME,
 };
 pub use execution::remote_exec::{
     connect as remote_exec_connect, ExecExit, ExecFile, ExecSpec, ExecStarted, RemoteExecTarget,

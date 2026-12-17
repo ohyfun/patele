@@ -37,7 +37,55 @@ pub struct PiSpawnSpec {
 }
 
 pub fn pi_bin() -> String {
-    std::env::var(PI_BIN_ENV).unwrap_or_else(|_| "pi".to_string())
+    if let Ok(path) = std::env::var(PI_BIN_ENV) {
+        let path = path.trim();
+        if !path.is_empty() {
+            return path.to_string();
+        }
+    }
+    // Prefer the bare name — it resolves on PATH at spawn time, so a user's
+    // own PATH ordering wins. A detached daemon, however, is frequently
+    // started from a non-interactive shell whose PATH omits `~/.local/bin`
+    // (a standard XDG user install dir), so `pi` lives there yet a bare `pi`
+    // dies with ENOENT. Fall back to that absolute path only when `pi` is NOT
+    // on PATH at all; the bare name stays otherwise so a real failure stays
+    // honest (and [`spawn_error_message`] names both remedies).
+    if is_on_path("pi") {
+        return "pi".to_string();
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let candidate = Path::new(&home).join(".local/bin/pi");
+        if executable_file(&candidate) {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    "pi".to_string()
+}
+
+/// True when `name` is an executable file on any `PATH` entry.
+fn is_on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| executable_file(&dir.join(name)))
+    })
+}
+
+/// True when `path` is a regular file with at least one executable bit.
+fn executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// Map a `pi` child spawn failure to an actionable message. A `NotFound`

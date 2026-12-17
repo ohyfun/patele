@@ -143,6 +143,13 @@ impl AgentProbeSpec {
 /// Resolve a vendor's binary path: the `PATELEBOT_*_BIN` override, else the
 /// `PATH` name. The single resolver every probe call site shares.
 pub fn resolve_bin(spec: &AgentProbeSpec) -> String {
+    // The pi spec shares the harness's single resolution (`PATELEBOT_PI_BIN` →
+    // `pi` on PATH → `~/.local/bin/pi`), so the probe/doctor/availability
+    // answers agree with what the daemon actually spawns. A future vendor
+    // (if ever re-added) keeps the plain env-or-default rule.
+    if spec.bin_env == patelebot_harness::PI_BIN_ENV {
+        return patelebot_harness::pi_bin();
+    }
     std::env::var(spec.bin_env).unwrap_or_else(|_| spec.default_bin.to_string())
 }
 
@@ -280,7 +287,7 @@ pub fn probe_agents() -> Vec<HostAgentReport> {
     AGENT_PROBE_SPECS
         .iter()
         .map(|spec| {
-            let bin = std::env::var(spec.bin_env).unwrap_or_else(|_| spec.default_bin.to_string());
+            let bin = resolve_bin(spec);
             let (installed, version) = probe_bin_version(&bin);
             HostAgentReport {
                 vendor: spec.vendor.to_string(),
