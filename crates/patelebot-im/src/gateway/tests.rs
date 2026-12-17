@@ -13678,6 +13678,58 @@ async fn gateway_needschoice_resolves_by_numeric() {
     );
 }
 
+/// The short aliases `/project`, `/list`, `/thinking` funnel into their
+/// canonical spellings — `/project` == `/projects` and `/list` == `/sessions`
+/// (gateway commands, normalized in `handle_command`), while `/thinking` is a
+/// vendor directive forwarded verbatim as `thinking` (the adapter maps it to
+/// `set_thinking_level`, same as `/effort`).
+#[tokio::test]
+async fn gateway_command_aliases_funnel_to_their_canonical_spellings() {
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let proj = tempfile::TempDir::new().unwrap();
+    let mut gateway = Gateway::new(fake.clone(), "alpha", proj.path());
+    gateway
+        .handle_text("mock", "chat-1", "alice", "/new pi reviewer")
+        .await
+        .unwrap();
+
+    // `/project` and `/projects` are the same project-list reply.
+    let alias = gateway
+        .handle_text("mock", "chat-1", "alice", "/project")
+        .await
+        .unwrap();
+    let canonical = gateway
+        .handle_text("mock", "chat-1", "alice", "/projects")
+        .await
+        .unwrap();
+    assert_eq!(alias, canonical, "/project must equal /projects");
+    assert!(!alias.is_empty(), "/project lists projects");
+
+    // `/list` and `/sessions` are the same session-list reply.
+    let alias = gateway
+        .handle_text("mock", "chat-1", "alice", "/list")
+        .await
+        .unwrap();
+    let canonical = gateway
+        .handle_text("mock", "chat-1", "alice", "/sessions")
+        .await
+        .unwrap();
+    assert_eq!(alias, canonical, "/list must equal /sessions");
+    assert!(!alias.is_empty(), "/list lists sessions");
+
+    // `/thinking` is a vendor passthrough directive named `thinking`.
+    gateway
+        .handle_text("mock", "chat-1", "alice", "/thinking")
+        .await
+        .unwrap();
+    let dirs = fake.directives.lock().await;
+    assert_eq!(
+        dirs.last().unwrap().1.name,
+        "thinking",
+        "bare /thinking is forwarded as a `thinking` directive"
+    );
+}
+
 /// Concept lock (arch-refactor §8-9): a multi-line message that merely
 /// starts with `/` is ordinary text, never a directive.
 #[tokio::test]

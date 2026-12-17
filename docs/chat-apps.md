@@ -22,9 +22,12 @@ Plain text, screenshots, and files go straight to your active session. Native ag
 | :--- | :--- |
 | `/new` | Start a new Pi session |
 | `/new hitl` | Start with tap-to-approve prompts before edits or shell commands |
-| `/sessions` | List sessions in the current project |
+| `/project` | List projects (`/projects` is the same) |
+| `/list` | List sessions in the current project (`/sessions` is the same) |
 | `/use <id>` | Switch to another session |
 | `/cd <project>` | Switch active project |
+| `/model` | List models, then switch the current session |
+| `/thinking` | List thinking levels, then switch the current session (`/effort` is the same) |
 | `/delete <id>` | Delete a session (its records and context; irreversible) |
 
 ---

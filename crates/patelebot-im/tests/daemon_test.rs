@@ -80,13 +80,19 @@ async fn daemon_registers_command_menu_per_channel() {
 
     let expected = menu_command_specs();
     assert!(!expected.is_empty(), "there are in-menu gateway commands");
-    // Only commands flagged `in_menu` in `GATEWAY_COMMANDS` appear —
-    // passthrough vendor slashes must never be advertised.
+    // Commands flagged `in_menu` in `GATEWAY_COMMANDS` appear, plus the two
+    // advertised passthrough pickers (`/model`, `/thinking`). Other
+    // passthrough vendor slashes (`/compact`) must never be advertised.
     assert!(expected.iter().any(|c| c.name == "/sessions"));
+    assert!(expected.iter().any(|c| c.name == "/list"));
+    assert!(expected.iter().any(|c| c.name == "/projects"));
+    assert!(expected.iter().any(|c| c.name == "/project"));
+    assert!(expected.iter().any(|c| c.name == "/model"));
+    assert!(expected.iter().any(|c| c.name == "/thinking"));
     assert!(expected.iter().any(|c| c.name == "/help"));
     assert!(
         !expected.iter().any(|c| c.name == "/compact"),
-        "passthrough vendor slashes must stay out of the menu"
+        "non-advertised passthrough vendor slashes must stay out of the menu"
     );
     // v0.8.23 review §3.2-4 — the multi-session navigation verbs used to be
     // menu-invisible (in_menu:false), hiding the workflow's core verbs behind

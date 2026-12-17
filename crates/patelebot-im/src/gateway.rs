@@ -3434,6 +3434,12 @@ pub const GATEWAY_COMMANDS: &[GatewayCommandSpec] = &[
         in_menu: true,
     },
     GatewayCommandSpec {
+        name: "/list",
+        arg_hint: Some("[all]"),
+        help: "list this project's sessions (`all` = every project)",
+        in_menu: true,
+    },
+    GatewayCommandSpec {
         name: "/sessions",
         arg_hint: Some("[all]"),
         help: "list this project's sessions (`all` = every project)",
@@ -3449,6 +3455,12 @@ pub const GATEWAY_COMMANDS: &[GatewayCommandSpec] = &[
         name: "/inbox",
         arg_hint: Some("[<time> <text>|cancel <dN>]"),
         help: "list, schedule, or cancel delayed user messages",
+        in_menu: true,
+    },
+    GatewayCommandSpec {
+        name: "/project",
+        arg_hint: None,
+        help: "list projects",
         in_menu: true,
     },
     GatewayCommandSpec {
@@ -3529,12 +3541,36 @@ pub const GATEWAY_COMMANDS: &[GatewayCommandSpec] = &[
     },
 ];
 
-/// The [`GATEWAY_COMMANDS`] entries flagged `in_menu`, mapped to the
-/// channel-facing [`crate::transport::CommandSpec`] shape (v0.8.5 P1). The daemon calls this
+/// Vendor passthrough commands patelebot advertises in the channel menu even
+/// though they are NOT gateway commands: they are forwarded to the session's
+/// agent as directives by [`Directive`] handling (`/model` → `set_model`,
+/// `/thinking` → `set_thinking_level`), and a bare `/model` / `/thinking`
+/// opens the same picker the session-control buttons offer. They must stay
+/// OUT of [`GATEWAY_COMMANDS`] — [`Gateway::is_gateway_command`] iterates that
+/// list and would otherwise swallow the command before it reaches the
+/// directive path — so they are merged into the menu / help separately below.
+const PASSTHROUGH_MENU_COMMANDS: &[GatewayCommandSpec] = &[
+    GatewayCommandSpec {
+        name: "/model",
+        arg_hint: None,
+        help: "list models, then switch the current session",
+        in_menu: true,
+    },
+    GatewayCommandSpec {
+        name: "/thinking",
+        arg_hint: None,
+        help: "list thinking levels, then switch the current session",
+        in_menu: true,
+    },
+];
+
+/// The [`GATEWAY_COMMANDS`] entries flagged `in_menu` (plus the advertised
+/// [`PASSTHROUGH_MENU_COMMANDS`]), mapped to the channel-facing
+/// [`crate::transport::CommandSpec`] shape (v0.8.5 P1). The daemon calls this
 /// once at startup and hands the result to each channel's
-/// [`crate::transport::Channel::register_commands`]. Passthrough vendor slashes (`/compact`,
-/// `/model`, …) deliberately stay out of the menu — they are vendor-relative
-/// and would mislead. `name` keeps the leading `/` (each channel strips it
+/// [`crate::transport::Channel::register_commands`]. Other passthrough vendor
+/// slashes (`/compact`, …) deliberately stay out of the menu — they are
+/// vendor-relative and would mislead. `name` keeps the leading `/` (each channel strips it
 /// if its API wants bare names, e.g. Telegram `setMyCommands`).
 ///
 /// v0.8.23 review §3.2-4 — navigation verbs that take an argument (`/use`,
@@ -3546,6 +3582,7 @@ pub const GATEWAY_COMMANDS: &[GatewayCommandSpec] = &[
 pub fn menu_command_specs() -> Vec<crate::transport::CommandSpec> {
     GATEWAY_COMMANDS
         .iter()
+        .chain(PASSTHROUGH_MENU_COMMANDS)
         .filter(|c| c.in_menu)
         .map(|c| crate::transport::CommandSpec {
             name: c.name.to_string(),
@@ -6314,6 +6351,16 @@ impl Gateway {
         }
         let mut parts = trimmed.split_whitespace();
         let cmd = parts.next().unwrap_or_default();
+        // Shorter aliases for the fleet/navigation verbs funnel into the same
+        // arms as their canonical spellings. Both spellings stay registered in
+        // `GATEWAY_COMMANDS` (so `is_gateway_command` recognizes each), and
+        // this normalization is what makes `/project` == `/projects` and
+        // `/list` == `/sessions` at dispatch time.
+        let cmd = match cmd {
+            "/project" => "/projects",
+            "/list" => "/sessions",
+            other => other,
+        };
         match cmd {
             "/inbox" => Ok(Some(self.handle_inbox_command(chat, trimmed)?)),
             "/new" => {
@@ -21150,11 +21197,12 @@ fn render_help() -> String {
     // menu, so most of this need not be typed at all.
     [
         "常用命令",
-        "会话  /new [harness] [model=…] · /use <id> · /sessions · /status",
+        "会话  /new [harness] [model=…] · /use <id> · /list · /status",
+        "切换  /model · /thinking",
         "控制  /interrupt · /stop <id> · /rename <标题> · /role <角色>",
-        "项目  /projects · /cd <项目> · /newproject <slug> <路径>",
+        "项目  /project · /cd <项目> · /newproject <slug> <路径>",
         "定时  /inbox",
-        "其他命令(如 /model /compact)会转给当前会话的 agent。",
+        "其他命令(如 /compact)会转给当前会话的 agent。",
     ]
     .join("\n")
 }
