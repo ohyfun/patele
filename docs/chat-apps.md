@@ -25,6 +25,7 @@ Plain text, screenshots, and files go straight to your active session. Native ag
 | `/sessions` | List sessions in the current project |
 | `/use <id>` | Switch to another session |
 | `/cd <project>` | Switch active project |
+| `/delete <id>` | Delete a session (its records and context; irreversible) |
 
 ---
 

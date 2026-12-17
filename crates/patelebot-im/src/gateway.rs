@@ -3498,6 +3498,12 @@ pub const GATEWAY_COMMANDS: &[GatewayCommandSpec] = &[
         in_menu: true,
     },
     GatewayCommandSpec {
+        name: "/delete",
+        arg_hint: Some("<id>"),
+        help: "delete a session by id (records + vendor context, irreversible)",
+        in_menu: true,
+    },
+    GatewayCommandSpec {
         name: "/interrupt",
         arg_hint: Some("[id]"),
         help: "interrupt the running turn (keeps the session; bare = current)",
@@ -3603,7 +3609,7 @@ impl NextStep {
 fn command_next_step(cmd: &str) -> Option<NextStep> {
     Some(match cmd {
         "/new" | "/use" | "/role" | "/interrupt" | "/account" => NextStep::Session,
-        "/stop" | "/rename" | "/cd" | "/newproject" => NextStep::Sessions,
+        "/stop" | "/delete" | "/rename" | "/cd" | "/newproject" => NextStep::Sessions,
         "/status" => NextStep::SessionControls,
         "/help" => NextStep::Menu,
         _ => return None,
@@ -5758,8 +5764,10 @@ impl Gateway {
     /// `&mut Gateway` (the claim is always taken before the gateway lock).
     /// The daemon asks this so a `/stop` never reaches the inline path.
     pub fn inbound_needs_shared_entry(text: &str) -> bool {
-        matches!(text.split_whitespace().next(), Some("/stop" | "/account"))
-            || Self::is_status_command(text)
+        matches!(
+            text.split_whitespace().next(),
+            Some("/stop" | "/delete" | "/account")
+        ) || Self::is_status_command(text)
     }
 
     /// A button that stands for a command needing the shared entry (an
@@ -6106,6 +6114,11 @@ impl Gateway {
         if let Some(result) = Self::handle_stop_command_shared(&gateway, &chat, text).await {
             return result;
         }
+        // `/delete` follows the same off-lock shape: it fences the session,
+        // closes its process and removes the record in steps.
+        if let Some(result) = Self::handle_delete_command_shared(&gateway, &chat, text).await {
+            return result;
+        }
         // Re-derive the "implicit spawn candidate" decision authoritatively
         // (the daemon's `inbound_may_spawn` call is only a hint to decide
         // inline-vs-background — this is the one that actually acts). Any
@@ -6187,17 +6200,31 @@ impl Gateway {
     /// resolved from their `meta.json` owner — otherwise "stop the thing I'm
     /// talking to" would fail on exactly the sessions whose process was let go.
     fn plan_stop_command(&self, chat: &ChatKey, sid: &str) -> StopCommandPlan {
-        let sid = sid.to_string();
+        match self.authorize_sid_command(chat, sid) {
+            Ok(sid) => {
+                let was_detached = self.is_session_detached(&sid);
+                StopCommandPlan::Stop { sid, was_detached }
+            }
+            Err(error) => StopCommandPlan::Refuse(error.to_string()),
+        }
+    }
+
+    /// Resolve and AUTHORIZE a sid-addressed destructive command (`/stop`,
+    /// `/delete`): own-only — a chat can address only its own session (or the
+    /// shared web-pool session). Not-resident is not not-there: a detached body
+    /// (alive from before a restart) and a RELEASED session are both
+    /// addressable through the same gate, resolved from their `meta.json`
+    /// owner.
+    fn authorize_sid_command(&self, chat: &ChatKey, sid: &str) -> Result<String> {
         let accessible = self
             .sessions
-            .get(&sid)
+            .get(sid)
             .map(|s| self.chat_can_access(chat, s))
-            .unwrap_or_else(|| self.chat_can_access_sid(chat, &sid));
+            .unwrap_or_else(|| self.chat_can_access_sid(chat, sid));
         if !accessible {
-            return StopCommandPlan::Refuse(format!("unknown session for this chat: {sid}"));
+            anyhow::bail!("unknown session for this chat: {sid}");
         }
-        let was_detached = self.is_session_detached(&sid);
-        StopCommandPlan::Stop { sid, was_detached }
+        Ok(sid.to_string())
     }
 
     /// The IM `/stop` leg of [`Self::handle_message_shared`]: plan under a short
@@ -6234,6 +6261,47 @@ impl Gateway {
                 // answers ahead of `handle_command`, so it adds its own.
                 let g = crate::latency::gateway_lock(gateway, "im.stop.next_step").await;
                 Ok(g.reply_with_next_step(chat, reply, command_next_step("/stop")))
+            }
+        })
+    }
+
+    /// The IM `/delete` leg of [`Self::handle_message_shared`]. Deletion is
+    /// destructive and must fence the session out of the live map, close its
+    /// process, then remove the record — [`Self::delete_session_shared`] does
+    /// that three-phase plan → close → forget with the lock dropped between
+    /// steps, so it cannot run under `&mut Gateway`. Handled here, like
+    /// `/stop`, where the lock can be dropped.
+    async fn handle_delete_command_shared(
+        gateway: &Arc<tokio::sync::Mutex<Self>>,
+        chat: &ChatKey,
+        text: &str,
+    ) -> Option<Result<Vec<String>>> {
+        let mut parts = text.split_whitespace();
+        if parts.next() != Some("/delete") {
+            return None;
+        }
+        let Some(sid) = parts.next() else {
+            return Some(Err(anyhow!(
+                "/delete 必须带 session id:/delete <sid>(销毁不可逆,不支持裸 /delete)"
+            )));
+        };
+        // Authorize under a short lock, drop it, then delete through the
+        // shared door (which fences + closes the process + removes the record).
+        let authorized = crate::latency::gateway_lock(gateway, "im.delete.plan")
+            .await
+            .authorize_sid_command(chat, sid);
+        let sid = match authorized {
+            Ok(sid) => sid,
+            // Refusal is an ordinary reply (like `/stop`'s), not an error.
+            Err(error) => return Some(Ok(vec![error.to_string()])),
+        };
+        Some(match Self::delete_session_shared(gateway, &sid).await {
+            Err(error) => Err(error),
+            Ok(()) => {
+                let reply =
+                    format!("deleted session {sid} — records, context and list entry are gone");
+                let g = crate::latency::gateway_lock(gateway, "im.delete.next_step").await;
+                Ok(g.reply_with_next_step(chat, reply, command_next_step("/delete")))
             }
         })
     }
@@ -6356,6 +6424,20 @@ impl Gateway {
                          (it takes the session's delegation claim before the gateway lock)"
                     ),
                 }))
+            }
+
+            "/delete" => {
+                // Same off-lock shape as `/stop`: deletion fences the session
+                // and closes its process, so it is handled in
+                // [`Gateway::handle_message_shared`]. This arm only answers the
+                // inline (mis-routed) case instead of silently swallowing it.
+                let sid = parts.next().ok_or_else(|| {
+                    anyhow!("/delete 必须带 session id:/delete <sid>(销毁不可逆,不支持裸 /delete)")
+                })?;
+                Ok(Some(format!(
+                    "/delete {sid} must be routed through the shared entry point \
+                     (it fences the session and closes its process off the gateway lock)"
+                )))
             }
 
             "/interrupt" => {
@@ -34826,6 +34908,58 @@ mod tests {
         assert_eq!(meta.model.as_deref(), Some("opus"));
         assert_eq!(meta.observed_model.as_deref(), Some("opus"));
         assert_eq!(meta.effort.as_deref(), Some("max"));
+    }
+
+    /// IM `/delete <sid>` removes the session record: `meta.json` (the list
+    /// entry), the live-map entry and the catalog trace are all gone. Mirrors
+    /// the web `DELETE /api/v1/sessions/{sid}` through the shared entry — the
+    /// door the daemon routes `/delete` to (deletion closes the process off
+    /// the gateway lock, so it cannot run inline).
+    #[tokio::test]
+    async fn im_delete_removes_the_session_record() {
+        let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+        let proj = tempfile::TempDir::new().unwrap();
+        let gw = Gateway::new(fake, "alpha", proj.path());
+        let gateway = Arc::new(tokio::sync::Mutex::new(gw));
+
+        gateway
+            .lock()
+            .await
+            .handle_text("mock", "chat-1", "alice", "/new pi reviewer")
+            .await
+            .unwrap();
+        assert!(read_session_meta(proj.path(), "s1").is_ok(), "meta written");
+
+        let replies = Gateway::handle_message_shared(
+            Arc::clone(&gateway),
+            "mock",
+            "chat-1",
+            "alice",
+            None,
+            "m1",
+            "/delete s1",
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            replies[0].contains("deleted session s1"),
+            "receipt: {replies:?}"
+        );
+
+        // The record is gone: no meta.json (the list entry), no live session,
+        // no catalog trace.
+        assert!(
+            read_session_meta(proj.path(), "s1").is_err(),
+            "meta removed"
+        );
+        let guard = gateway.lock().await;
+        assert!(!guard.sessions.contains_key("s1"));
+        assert!(guard
+            .session_catalog
+            .find_or_load("s1", &guard.projects)
+            .is_none());
     }
 
     /// Concept lock (arch-refactor §8-4 + §8-5): a `NeedsChoice` registers a
