@@ -1828,12 +1828,12 @@ pub struct ModelBody {
 /// `POST /api/v1/sessions/{sid}/clear` — delete this session's chat records AND
 /// its vendor context, keeping the sid.
 ///
-/// Removes `turns.jsonl` (every surface's transcript), the Pi sidecar
-/// (`pi-state.json`, so the next spawn is a fresh vendor session rather than a
-/// resume) and the `status.json` snapshot; clears `meta.vendor_uuid` while the
-/// session record (sid / role / model / title / cost ledger) stays. The process
-/// is fenced out and closed first; a session mid-turn is refused with 409 rather
-/// than cut, so no answer can land in a deleted transcript.
+/// Removes `turns.jsonl` (every surface's transcript), `steps.jsonl` (the step
+/// inspector's store), the Pi sidecar (`pi-state.json`, so the next spawn is a
+/// fresh vendor session rather than a resume) and the `status.json` snapshot;
+/// clears `meta.vendor_uuid` while the session record (sid / role / model /
+/// title / cost ledger) stays. The process is ended BEFORE anything is deleted,
+/// so an in-flight turn is cut rather than raced.
 #[utoipa::path(
     post,
     path = "/api/v1/sessions/{sid}/clear",
@@ -1842,7 +1842,6 @@ pub struct ModelBody {
     responses(
         (status = 200, description = "Records cleared: `{cleared:true}`", body = serde_json::Value),
         (status = 404, description = "Unknown session"),
-        (status = 409, description = "The session is working — stop or wait first"),
         (status = 503, description = "No live gateway (standalone web)"),
     ),
 )]
@@ -1860,11 +1859,6 @@ pub(crate) async fn handle_session_clear(
     match patelebot_im::gateway::Gateway::clear_session_chat_shared(gw, &sid).await {
         Ok(()) => Json(json!({"cleared": true})).into_response(),
         Err(err) if err.to_string().starts_with("unknown session") => unknown_session(&sid),
-        Err(err) if err.to_string().contains("is working") => (
-            StatusCode::CONFLICT,
-            Json(json!({"error": err.to_string()})),
-        )
-            .into_response(),
         Err(err) => {
             tracing::warn!(%sid, %err, "clear_session_chat failed");
             (

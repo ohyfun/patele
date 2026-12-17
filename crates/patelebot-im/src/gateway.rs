@@ -17882,20 +17882,16 @@ impl Gateway {
     /// - `meta.vendor_uuid` is cleared (nothing to resume) while the session
     ///   record itself — sid, role, model, title, cost ledger — stays.
     ///
-    /// The session is fenced out of the live map and its process closed first;
-    /// a session mid-turn is REFUSED (`Err`) rather than cut, so an answer can
-    /// never land in a transcript that no longer exists.
+    /// The process is ended BEFORE anything is deleted, so an in-flight turn is
+    /// cut rather than raced: whatever it had already written is on disk by the
+    /// time the file is removed, and nothing can write afterwards. A body left
+    /// over from an earlier daemon (detached) is ended the same way.
     pub async fn clear_session_chat_shared(
         gateway: &Arc<tokio::sync::Mutex<Self>>,
         sid: &str,
     ) -> Result<()> {
         let fenced = {
             let mut guard = gateway.lock().await;
-            if guard.live_turn_for(sid).is_some() {
-                anyhow::bail!(
-                    "session {sid} is working — stop or wait for the turn before clearing its records"
-                );
-            }
             match guard.sessions.get(sid).map(|s| s.generation) {
                 Some(generation) => guard.fence_out_session(sid, generation),
                 None => None,
@@ -17904,6 +17900,12 @@ impl Gateway {
         if let Some((_slug, adapter, thread)) = fenced {
             if let Err(error) = adapter.close_thread(&thread).await {
                 tracing::warn!(%sid, %error, "clear: closing the session process failed");
+            }
+        } else {
+            // No thread this daemon holds — but a body can outlive a restart.
+            // End it here too, or it keeps appending to the file we delete.
+            if let Err(error) = Self::end_detached_body_shared(gateway, sid, "clearing").await {
+                tracing::debug!(%sid, %error, "clear: no detached body to end");
             }
         }
         let (project_dir, mut meta) = {
@@ -17914,6 +17916,9 @@ impl Gateway {
         let chat = patelebot_harness::execution::turns_mirror::chat_dir(&project_dir, sid);
         for path in [
             patelebot_harness::execution::turns_mirror::turns_jsonl_path(&project_dir, sid),
+            // The step inspector's store lives beside the transcript; leaving it
+            // would let a "cleared" session still open its old tool calls.
+            patelebot_harness::execution::turns_mirror::steps_jsonl_path(&project_dir, sid),
             chat.join("pi-state.json"),
             chat.join("status.json"),
         ] {

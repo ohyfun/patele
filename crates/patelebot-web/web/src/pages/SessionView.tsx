@@ -663,14 +663,24 @@ export default function SessionView({
     disarmClear();
     apiClearSessionChat(sid)
       .then(() => {
+        // Both copies: the in-memory transcript (what renders) and the
+        // per-sid localStorage seed (what a remount would read back).
         setRows([]);
+        saveRows(sid, []);
         setPendingModel(null);
         toastBus.handler?.info(t("clearChatDone"));
       })
       .catch((e) => {
-        toastBus.handler?.error(
-          `${t("clearChatFailed")}: ${e instanceof Error ? e.message : "unknown"}`,
-        );
+        const message = e instanceof Error ? e.message : "unknown";
+        // Say which kind of failure it was: "NOT_FOUND" here almost always
+        // means the daemon predates the route, not that the chat is gone.
+        const detail =
+          message === "NOT_FOUND"
+            ? t("clearChatNotFound")
+            : message === "UNAUTHENTICATED"
+              ? t("clearChatAuth")
+              : message;
+        toastBus.handler?.error(`${t("clearChatFailed")}: ${detail}`);
       });
   }, [clearArmed, disarmClear, sid, t]);
 
