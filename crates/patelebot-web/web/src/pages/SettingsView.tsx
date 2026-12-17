@@ -25,6 +25,7 @@ import { makeT, type Lang } from "../lib/i18n";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useMe } from "../hooks/useMe";
 import { issueApiToken, logout as apiLogout, revokeApiToken } from "../lib/authApi";
+import { confirmLabel, useArmedConfirm } from "../hooks/useArmedConfirm";
 import { toastBus } from "../lib/toastBus";
 
 export type SettingsTab = "ops" | "access" | "general" | "account" | "admin";
@@ -267,6 +268,8 @@ export function AccountPanel({
   // The browser login is a session cookie (not a token in this page). What CAN
   // be managed here is the account's PERSONAL API token — the credential
   // scripts and the CLI use. It is shown once, when issued.
+  // Sign-out confirms once, in-app (a stray click must not end the session).
+  const logoutConfirm = useArmedConfirm();
   const [tokenBusy, setTokenBusy] = useState(false);
   const [revealed, setRevealed] = useState<string | null>(null);
   const [revokeArmed, setRevokeArmed] = useState(false);
@@ -444,8 +447,14 @@ export function AccountPanel({
           </div>
         </div>
         <div>
-          <button type="button" className="btn ghost" data-testid="account-logout" onClick={signOut}>
-            {t("logout")}
+          <button
+            type="button"
+            className={`btn ${logoutConfirm.armed ? "danger" : "ghost"}`}
+            data-testid="account-logout"
+            aria-pressed={logoutConfirm.armed}
+            onClick={() => logoutConfirm.press(signOut)}
+          >
+            {confirmLabel(logoutConfirm.armed, t("logout"), t("logoutConfirm"))}
           </button>
         </div>
       </div>

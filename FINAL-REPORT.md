@@ -13,7 +13,7 @@ Task source: `TASKS.md` (Wave 0–5). Ledger: `LEDGER.md` (rows `F*`, `G*`, `T-*
 | Check | `cargo check -q --workspace --all-targets` | exit 0 |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | 0 warnings |
 | Rust tests | `make test` + `make test-web` | **136 suites / 2628 passed / 0 failed** (`/tmp/qwenwork/gate_logout.log`) |
-| SPA lint / unit | `npm run lint` + `npm run test:unit` | eslint clean; **49 files / 568 tests passed / 0 failed** |
+| SPA lint / unit | `npm run lint` + `npm run test:unit` | eslint clean; **50 files / 571 tests passed / 0 failed** |
 | SPA typecheck | `npx tsc -b` | exit 0, 0 diagnostics |
 | Vendor census | `python3 scripts/vendor-census.py` | production hits 136 = 131 `.claude` contract paths + 5 model ids; **UNCATEGORIZED = 0**; test fixtures 921 |
 | Doctor smoke | `patelebot doctor` (isolated `HOME`/`PATELEBOT_HOME`, stub `pi` on `PATH`) | **8 pass / 1 warn / 2 skip — READY**; `--version` = `0.14.0 (7e8cf38)`, `--help` lists no DSH/relay/vendor flags |
@@ -160,9 +160,10 @@ The console used to be "paste the token you found on disk". It now has accounts:
   handover password that must be changed at first login, resets a password (forcing another change
   and dropping that account's sessions) and deletes an account. `admin` sees every project;
   `member` sees only what it owns (the existing owner model).
-- **Sign out** — one click on the sidebar account row (and in Settings → Account): the daemon
-  destroys the session and expires the cookie, then the shell re-probes `/auth/me` and shows the
-  login form. The stored session is gone server-side, so replaying the old cookie value fails.
+- **Sign out** — the sidebar account row (and Settings → Account) carries a labelled button that
+  asks once (`再点一次退出`, disarming after 8 s), then the daemon destroys the session and expires
+  the cookie and the shell re-probes `/auth/me` to show the login form. The stored session is gone
+  server-side, so replaying the old cookie value fails.
 - **API tokens** — `Settings → Account` issues/revokes the caller's personal token, shown once. The
   URL `?token=…` shim, the token in `localStorage`, the Bearer injection on every fetch and the
   per-user "personal links" are all gone.

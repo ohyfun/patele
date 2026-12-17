@@ -29,6 +29,7 @@ import { InlineRename } from "./InlineRename";
 import { VendorChip } from "./VendorChip";
 import { Dialog, Input } from "./ui";
 import { copyText } from "../lib/clipboard";
+import { confirmLabel, useArmedConfirm } from "../hooks/useArmedConfirm";
 import { toastBus } from "../lib/toastBus";
 import { makeT, tShowMore, type Lang } from "../lib/i18n";
 
@@ -232,6 +233,9 @@ export function Sidebar({
   /** Project whose ⋯ menu is open (at most one), and the remove-confirm
    *  dialog's target + typed echo + in-flight flag. */
   const [menuFor, setMenuFor] = useState<string | null>(null);
+  // Sign-out asks once (in-app): a stray click on the account row must not end
+  // the session, and the arming wears off by itself.
+  const logoutConfirm = useArmedConfirm();
   const [deleteFor, setDeleteFor] = useState<string | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [removeFor, setRemoveFor] = useState<string | null>(null);
@@ -567,13 +571,17 @@ export function Sidebar({
             {onLogout ? (
               <button
                 type="button"
-                className="icon-btn sm side-logout"
+                className={`side-logout${logoutConfirm.armed ? " armed" : ""}`}
                 data-testid="side-logout"
-                title={t("logout")}
-                aria-label={t("logout")}
-                onClick={onLogout}
+                title={confirmLabel(logoutConfirm.armed, t("logout"), t("logoutConfirm"))}
+                aria-label={confirmLabel(logoutConfirm.armed, t("logout"), t("logoutConfirm"))}
+                aria-pressed={logoutConfirm.armed}
+                onClick={() => logoutConfirm.press(onLogout)}
               >
                 <LogOut />
+                <span>
+                  {confirmLabel(logoutConfirm.armed, t("logout"), t("logoutConfirm"))}
+                </span>
               </button>
             ) : null}
           </div>
@@ -654,10 +662,11 @@ export function Sidebar({
         {onLogout ? (
           <button
             type="button"
-            className="rail-btn"
-            onClick={onLogout}
-            title={t("logout")}
-            aria-label={t("logout")}
+            className={`rail-btn${logoutConfirm.armed ? " armed" : ""}`}
+            onClick={() => logoutConfirm.press(onLogout)}
+            title={confirmLabel(logoutConfirm.armed, t("logout"), t("logoutConfirm"))}
+            aria-label={confirmLabel(logoutConfirm.armed, t("logout"), t("logoutConfirm"))}
+            aria-pressed={logoutConfirm.armed}
             data-testid="side-logout-rail"
           >
             <LogOut />
