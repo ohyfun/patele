@@ -747,6 +747,157 @@ async fn session_rows_carry_context_pct_once_observed() {
     assert_eq!(after[0]["context_pct"], 63, "{after}");
 }
 
+/// A model switch is BOTH an in-place vendor change and a persisted pick: the
+/// session must come back at the new model after a release/restart, which is
+/// what makes "switch mid-conversation" a property of the SESSION rather than
+/// of one process.
+#[tokio::test]
+async fn a_model_switch_is_applied_and_persisted() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let factory = Arc::new(|vendor, _protocol| {
+        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
+    });
+    let gateway =
+        patelebot_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
+    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+
+    let sid = client
+        .post(format!("{base}/projects/demo/sessions"))
+        .json(&serde_json::json!({"role": "", "vendor": "pi"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["sid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp = client
+        .post(format!("{base}/sessions/{sid}/model"))
+        .json(&serde_json::json!({"model": "anthropic/claude-sonnet-5-5"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["model"], "anthropic/claude-sonnet-5-5");
+    assert_eq!(
+        body["applied"], true,
+        "the resident process is switched: {body}"
+    );
+
+    // The pick survives the process: it is in meta.json, with the generation
+    // pin that keeps a retired thread's `status.json` from outranking it.
+    let meta = patelebot_harness::execution::session_meta::read_session_meta(&project_dir, &sid)
+        .expect("meta.json is on disk");
+    assert_eq!(meta.model.as_deref(), Some("anthropic/claude-sonnet-5-5"));
+    assert_eq!(
+        meta.observed_model.as_deref(),
+        Some("anthropic/claude-sonnet-5-5")
+    );
+    assert!(
+        meta.model_pinned_generation.is_some(),
+        "a request-sourced model must pin its generation"
+    );
+
+    // A released session records the pick without spawning anything.
+    client
+        .post(format!("{base}/sessions/{sid}/stop"))
+        .send()
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{base}/sessions/{sid}/model"))
+        .json(&serde_json::json!({"model": "anthropic/claude-opus-5-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["applied"], false, "no process to switch: {body}");
+    let meta = patelebot_harness::execution::session_meta::read_session_meta(&project_dir, &sid)
+        .expect("meta.json is on disk");
+    assert_eq!(meta.model.as_deref(), Some("anthropic/claude-opus-5-1"));
+}
+
+/// Clearing deletes the transcript AND the vendor's context, keeping the sid:
+/// afterwards the session is still addressable and a new turn starts a fresh
+/// Pi session instead of resuming the cleared one.
+#[tokio::test]
+async fn clearing_a_chat_deletes_records_and_context_but_keeps_the_sid() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let factory = Arc::new(|vendor, _protocol| {
+        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
+    });
+    let gateway =
+        patelebot_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
+    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+
+    let sid = client
+        .post(format!("{base}/projects/demo/sessions"))
+        .json(&serde_json::json!({"role": "", "vendor": "pi"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["sid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Both halves of "context" exist on disk before the clear.
+    let turns = patelebot_harness::execution::turns_mirror::turns_jsonl_path(&project_dir, &sid);
+    let chat = patelebot_harness::execution::turns_mirror::chat_dir(&project_dir, &sid);
+    std::fs::create_dir_all(&chat).unwrap();
+    std::fs::write(&turns, b"{\"turn_id\":\"t1\"}\n").unwrap();
+    std::fs::write(chat.join("pi-state.json"), b"{}").unwrap();
+
+    let resp = client
+        .post(format!("{base}/sessions/{sid}/clear"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["cleared"], true, "{body}");
+
+    assert!(!turns.exists(), "the transcript is gone: {turns:?}");
+    assert!(
+        !chat.join("pi-state.json").exists(),
+        "the Pi sidecar is gone, so the next spawn cannot resume the old context"
+    );
+    let meta = patelebot_harness::execution::session_meta::read_session_meta(&project_dir, &sid)
+        .expect("the session record itself survives");
+    assert!(meta.vendor_uuid.is_empty(), "nothing left to resume");
+    assert!(meta.stopped_at.is_none(), "a cleared session is resumable");
+
+    // Still addressable: a new turn lands on the same sid.
+    let resp = client
+        .post(format!("{base}/sessions/{sid}/turn"))
+        .json(&serde_json::json!({"text": "hello again"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        resp.status().is_success(),
+        "a cleared session takes the next message: {}",
+        resp.status()
+    );
+}
+
 /// End-to-end user flow over a real router + real gateway: create a session
 /// (meta.json lands on disk), stop it (meta.json SURVIVES the stop), the live
 /// list drops it while the history list now shows it, then resume puts it back

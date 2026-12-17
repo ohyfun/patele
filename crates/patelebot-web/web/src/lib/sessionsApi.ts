@@ -463,6 +463,29 @@ export function resolveApproval(
   });
 }
 
+/** `POST /api/v1/sessions/{sid}/model` — switch the session's model IN PLACE.
+ *  The daemon routes it as the vendor's `/model <id>` directive (the adapter
+ *  verifies the effective model afterwards, so a rejected id fails here) and
+ *  PERSISTS the pick in `meta.json`, so a release/restart resumes at it.
+ *  `applied:false` = the session held no process; the pick is recorded for the
+ *  next resume. */
+export function setSessionModel(
+  sid: string,
+  model: string,
+): Promise<{ model: string; applied: boolean }> {
+  return postJson<{ model: string; applied: boolean }>(`${sessionUrl(sid)}/model`, {
+    model,
+  });
+}
+
+/** `POST /api/v1/sessions/{sid}/clear` — delete this session's chat records AND
+ *  its vendor context (`turns.jsonl` + the Pi sidecar + `status.json`), keeping
+ *  the sid. The next message starts a FRESH vendor session. Refused (409) while
+ *  a turn is running. */
+export function clearSessionChat(sid: string): Promise<{ cleared: boolean }> {
+  return postJson<{ cleared: boolean }>(`${sessionUrl(sid)}/clear`, {});
+}
+
 /** Options for {@link createSession}. `permission_mode` defaults to skip
  *  server-side when omitted; pass `"hitl"` to opt the new session into W2
  *  IM-approval prompts for non-allowlist tool calls. */

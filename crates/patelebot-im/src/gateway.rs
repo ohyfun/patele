@@ -2907,6 +2907,16 @@ impl GatewayRequestError {
     }
 }
 
+/// What a model switch did, as the API reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSwitch {
+    /// The model the session is now recorded at (canonical `provider/model`).
+    pub model: String,
+    /// Whether a RESIDENT process was actually switched. `false` = the pick was
+    /// recorded for the next resume (the session held no process).
+    pub applied: bool,
+}
+
 /// Overall queue budget for one externally-entered gateway operation. Vendor
 /// RPCs retain their independent timeout; this deadline only bounds time spent
 /// waiting to reach the vendor phase.
@@ -17802,6 +17812,125 @@ impl Gateway {
         tokio::spawn(async move { Self::stop_session_owned(&gateway, &sid).await })
             .await
             .unwrap_or_else(|join| Err(anyhow!("stop task failed: {join}")))
+    }
+
+    /// `POST /api/v1/sessions/{sid}/model` — switch ONE session's model in
+    /// place and PERSIST the pick.
+    ///
+    /// The vendor is the only thing that can say whether an id is real, so the
+    /// switch is the ordinary `/model <id>` directive (which the adapter maps
+    /// to `set_model` and then verifies against the vendor's own state). The
+    /// patelebot half is the record: `meta.model` (what a resume replays) and
+    /// `meta.observed_model` (what the UI shows) both move to the new id, and
+    /// `model_pinned_generation` is stamped with this thread's generation so a
+    /// `status.json` written by the retired thread can never outrank it
+    /// ([`respawn_tuning`] prefers a recent observation).
+    ///
+    /// A session that is not resident is NOT spawned just to change a string:
+    /// the pick is recorded and the next resume spawns at it.
+    pub async fn set_session_model_shared(
+        gateway: &Arc<tokio::sync::Mutex<Self>>,
+        sid: &str,
+        model: &str,
+        web_chat_id: &str,
+        deadline: GatewayDeadline,
+    ) -> Result<ModelSwitch> {
+        let model = model.trim().to_string();
+        if model.is_empty() {
+            anyhow::bail!("model must not be empty");
+        }
+        let applied = {
+            let guard = deadline.lock(gateway).await?;
+            guard.sessions.contains_key(sid)
+        };
+        if applied {
+            Self::submit_web_sid_shared(
+                Arc::clone(gateway),
+                sid,
+                format!("/model {model}"),
+                web_chat_id,
+                deadline,
+            )
+            .await?;
+        }
+        let (project_dir, mut meta, generation) = {
+            let guard = gateway.lock().await;
+            let (_, project_dir, meta) = guard.find_meta_for_sid(sid)?;
+            let generation = guard.sessions.get(sid).map(|s| s.generation);
+            (project_dir, meta, generation)
+        };
+        meta.model = Some(model.clone());
+        meta.observed_model = Some(model.clone());
+        meta.model_pinned_generation = generation;
+        meta.last_active = chrono::Utc::now().to_rfc3339();
+        let guard = gateway.lock().await;
+        guard.persist_session_meta(&project_dir, &meta)?;
+        Ok(ModelSwitch { model, applied })
+    }
+
+    /// `POST /api/v1/sessions/{sid}/clear` — delete this session's chat
+    /// records AND its vendor context, keeping the sid.
+    ///
+    /// What "deleted" means here, precisely:
+    /// - `turns.jsonl` (the transcript every surface renders) is removed, so
+    ///   the conversation starts empty;
+    /// - the Pi sidecar (`pi-state.json`) is removed, so the next spawn is a
+    ///   FRESH vendor session instead of a `--session` resume — this is the
+    ///   "clear the model's context" half, and it is why the transcript and the
+    ///   context can never drift apart;
+    /// - `status.json` (the last ctx/model snapshot) is removed with it;
+    /// - `meta.vendor_uuid` is cleared (nothing to resume) while the session
+    ///   record itself — sid, role, model, title, cost ledger — stays.
+    ///
+    /// The session is fenced out of the live map and its process closed first;
+    /// a session mid-turn is REFUSED (`Err`) rather than cut, so an answer can
+    /// never land in a transcript that no longer exists.
+    pub async fn clear_session_chat_shared(
+        gateway: &Arc<tokio::sync::Mutex<Self>>,
+        sid: &str,
+    ) -> Result<()> {
+        let fenced = {
+            let mut guard = gateway.lock().await;
+            if guard.live_turn_for(sid).is_some() {
+                anyhow::bail!(
+                    "session {sid} is working — stop or wait for the turn before clearing its records"
+                );
+            }
+            match guard.sessions.get(sid).map(|s| s.generation) {
+                Some(generation) => guard.fence_out_session(sid, generation),
+                None => None,
+            }
+        };
+        if let Some((_slug, adapter, thread)) = fenced {
+            if let Err(error) = adapter.close_thread(&thread).await {
+                tracing::warn!(%sid, %error, "clear: closing the session process failed");
+            }
+        }
+        let (project_dir, mut meta) = {
+            let guard = gateway.lock().await;
+            let (_, project_dir, meta) = guard.find_meta_for_sid(sid)?;
+            (project_dir, meta)
+        };
+        let chat = patelebot_harness::execution::turns_mirror::chat_dir(&project_dir, sid);
+        for path in [
+            patelebot_harness::execution::turns_mirror::turns_jsonl_path(&project_dir, sid),
+            chat.join("pi-state.json"),
+            chat.join("status.json"),
+        ] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(%sid, path = %path.display(), %error, "clear: record removal failed");
+                }
+            }
+        }
+        meta.vendor_uuid.clear();
+        meta.model_pinned_generation = None;
+        meta.last_active = chrono::Utc::now().to_rfc3339();
+        let guard = gateway.lock().await;
+        guard.persist_session_meta(&project_dir, &meta)?;
+        Ok(())
     }
 
     async fn stop_session_owned(

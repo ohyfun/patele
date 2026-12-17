@@ -12,8 +12,8 @@ Task source: `TASKS.md` (Wave 0–5). Ledger: `LEDGER.md` (rows `F*`, `G*`, `T-*
 | Format | `cargo fmt --all -- --check` | exit 0 |
 | Check | `cargo check -q --workspace --all-targets` | exit 0 |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | 0 warnings |
-| Rust tests | `make test` + `make test-web` | **135 suites / 2625 passed / 0 failed** (`/tmp/qwenwork/gate5.log`) |
-| SPA lint / unit | `npm run lint` + `npm run test:unit` | eslint clean; **48 files / 559 tests passed / 0 failed** |
+| Rust tests | `make test` + `make test-web` | **135 suites / 2627 passed / 0 failed** (`/tmp/qwenwork/gate7.log`) |
+| SPA lint / unit | `npm run lint` + `npm run test:unit` | eslint clean; **48 files / 565 tests passed / 0 failed** |
 | SPA typecheck | `npx tsc -b` | exit 0, 0 diagnostics |
 | Vendor census | `python3 scripts/vendor-census.py` | production hits 136 = 131 `.claude` contract paths + 5 model ids; **UNCATEGORIZED = 0**; test fixtures 921 |
 | Doctor smoke | `patelebot doctor` (isolated `HOME`/`PATELEBOT_HOME`, stub `pi` on `PATH`) | **8 pass / 1 warn / 2 skip — READY**; `--version` = `0.14.0 (eff2a95)`, `--help` lists no DSH/relay/vendor flags |
@@ -44,6 +44,7 @@ re-run them on a host that has `pi` + a bot token before shipping.
 - **Wave 7 (W7-*)**: Web console trimmed to Home / Hosts / Session / ChatConsole / Status / Settings / Access — team, marketplace, charter and workflow pages plus their backend routes removed.
 - **Wave 8 (W8-1..W8-4)**: vendor install / quota / usage HTTP surfaces, the pi-only host card, the comment truth pass and the executable census (see §3).
 - **Wave 9 (W9-1..W9-3)**: the two always-empty harness channels (account usage, context breakdown) removed end to end, with examples and docs (see §3).
+- **Wave 10 (W10-1..W10-3)**: web conversation controls — switch model mid-chat (applied in place AND persisted) and clear a chat's records together with the vendor context, keeping the sid (see §4).
 
 ## 3. Wave 8 / 9 — dead product surfaces removed + audit
 
@@ -110,6 +111,25 @@ matrix.
    feature-parity-matrix,migration}.md` intentionally record what was removed.
 
 `T-T6` / `T-J2` are closed on that basis (production `UNCATEGORIZED = 0`, exit 0).
+
+## 4. Wave 10 — two conversation controls the web console was missing
+
+**Switch model mid-chat.** `/model <id>` already existed as a vendor directive (the adapter applies
+it and then re-reads `get_state`, so a rejected id fails instead of silently running the old model),
+but the web composer locked the menu and the pick was never recorded. `POST
+/api/v1/sessions/{sid}/model` now does both halves: a resident session receives the directive, and
+`meta.model` / `meta.observed_model` move with it — `model_pinned_generation` is stamped with the
+thread's generation so a `status.json` written by the retired thread cannot outrank the request on
+the next resume. A released session is NOT spawned just to change a string (`applied:false`), the
+pick is recorded for the next resume. In the SPA, `modelPickIntent(locked, hasHook)` is the one
+branch that decides draft / switch / toast, and the conversation header prints the new id at once.
+
+**Clear chat records.** `POST /api/v1/sessions/{sid}/clear` removes `turns.jsonl` (what every
+surface renders), the Pi sidecar (`pi-state.json`, so the next spawn is a fresh vendor session
+rather than a `--session` resume) and `status.json`, then clears `meta.vendor_uuid` while the
+session record — sid, role, model, title, cost ledger — stays. A session mid-turn is refused (409)
+rather than cut, so no answer can land in a transcript that no longer exists. The SPA exposes it as
+a two-step confirm in the conversation header (first press arms, 8 s later it disarms).
 
 ## 4. Decisions applied (user: 默认)
 

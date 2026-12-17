@@ -142,6 +142,9 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         ("DELETE", "/api/v1/sessions/{sid}/scheduled/{id}"),
         // v0.8.19 — interrupt the running turn (non-destructive; keeps session).
         ("POST", "/api/v1/sessions/{sid}/interrupt"),
+        // Mid-conversation model switch (persisted) + chat-record clearing.
+        ("POST", "/api/v1/sessions/{sid}/model"),
+        ("POST", "/api/v1/sessions/{sid}/clear"),
         // v0.8.21 — history resume.
         ("GET", "/api/v1/projects/{slug}/sessions/history"),
         ("POST", "/api/v1/projects/{slug}/sessions/{sid}/resume"),

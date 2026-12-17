@@ -23,6 +23,7 @@ import {
   ChatComposer,
   datetimeLocalToMs,
   fetchSkillLists,
+  modelPickIntent,
   scheduleWhenPreview,
   shouldSubmitOnEnter,
   SkillMenuSections,
@@ -32,6 +33,21 @@ import type { LibrarySkillSummary, SkillSummary } from "../lib/attachmentsApi";
 import { defaultDraft } from "../lib/vendors";
 
 const base = { key: "Enter", shiftKey: false, isComposing: false, keyCode: 13 };
+
+describe("modelPickIntent", () => {
+  it("a new-session composer edits the draft", () => {
+    expect(modelPickIntent(false, false)).toBe("draft");
+    expect(modelPickIntent(false, true)).toBe("draft");
+  });
+
+  it("a live conversation switches in place when the parent can apply it", () => {
+    expect(modelPickIntent(true, true)).toBe("switch");
+  });
+
+  it("a live conversation without a switch hook keeps the fixed-at-spawn toast", () => {
+    expect(modelPickIntent(true, false)).toBe("locked");
+  });
+});
 
 describe("shouldSubmitOnEnter", () => {
   it("sends on a plain Enter for a finished line", () => {

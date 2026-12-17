@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  clearSessionChat,
   createSession,
   getHistory,
   getRoleDetail,
@@ -19,6 +20,7 @@ import {
   resumeSession,
   sessionUrl,
   sessionsUrl,
+  setSessionModel,
   stopSession,
   submitTurn,
   type HistorySessionView,
@@ -256,6 +258,34 @@ describe("sessionsApi", () => {
       body: JSON.stringify({}),
     });
     expect(got.interrupted).toBe(true);
+  });
+
+  it("setSessionModel POSTs {model} to /sessions/{sid}/model (in place + persisted)", async () => {
+    const fetchMock = vi.mocked(globalThis.fetch);
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, { model: "anthropic/claude-opus-5-1", applied: true }),
+    );
+    const got = await setSessionModel("s4", "anthropic/claude-opus-5-1");
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/sessions/s4/model", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ model: "anthropic/claude-opus-5-1" }),
+    });
+    expect(got).toEqual({ model: "anthropic/claude-opus-5-1", applied: true });
+  });
+
+  it("clearSessionChat POSTs to /sessions/{sid}/clear (records + vendor context)", async () => {
+    const fetchMock = vi.mocked(globalThis.fetch);
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { cleared: true }));
+    const got = await clearSessionChat("s4");
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/sessions/s4/clear", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(got.cleared).toBe(true);
   });
 
   it("resolveApproval POSTs {token,selection} to /sessions/{sid}/resolve (R-H1)", async () => {

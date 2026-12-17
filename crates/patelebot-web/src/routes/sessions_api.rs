@@ -1758,6 +1758,124 @@ pub(crate) async fn handle_session_interrupt(
     }
 }
 
+/// `POST /api/v1/sessions/{sid}/model` — switch this session's model IN PLACE.
+///
+/// The body is `{"model": "<canonical provider/model>"}`. A resident session is
+/// switched through the vendor's own `/model` directive (the adapter verifies
+/// the effective model afterwards, so a rejected id fails here instead of
+/// silently running the old one). Either way the pick is PERSISTED in
+/// `meta.json`, so an idle release or a daemon restart resumes at it — the
+/// difference between "this process runs opus" and "this session is an opus
+/// session". 200 `{model, applied}`; `applied:false` = the session held no
+/// process and the pick is recorded for the next resume.
+#[utoipa::path(
+    post,
+    path = "/api/v1/sessions/{sid}/model",
+    tag = "sessions",
+    params(("sid" = String, Path, description = "Gateway session id (`s{n}`)")),
+    responses(
+        (status = 200, description = "Model switched and/or recorded: `{model, applied}`", body = serde_json::Value),
+        (status = 400, description = "The vendor rejected the model id"),
+        (status = 404, description = "Unknown session"),
+        (status = 503, description = "No live gateway (standalone web)"),
+    ),
+)]
+pub(crate) async fn handle_session_model(
+    State(app): State<AppState>,
+    Extension(identity): Extension<crate::auth::Identity>,
+    Path(sid): Path<String>,
+    Json(body): Json<ModelBody>,
+) -> Response {
+    if let Some(deny) = gate_sid(&app, &identity, &sid).await {
+        return deny;
+    }
+    let Some(gw) = app.gateway.as_ref() else {
+        return no_gateway();
+    };
+    let deadline = patelebot_im::gateway::GatewayDeadline::start();
+    match patelebot_im::gateway::Gateway::set_session_model_shared(
+        gw,
+        &sid,
+        &body.model,
+        &identity.web_chat_id(),
+        deadline,
+    )
+    .await
+    {
+        Ok(switched) => Json(json!({
+            "model": switched.model,
+            "applied": switched.applied,
+        }))
+        .into_response(),
+        Err(err) if err.to_string().starts_with("unknown session") => unknown_session(&sid),
+        Err(err) => {
+            tracing::warn!(%sid, %err, "set_session_model failed");
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("model switch for {sid} failed: {err:#}")})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Body for [`handle_session_model`]: the canonical `provider/model` id.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ModelBody {
+    pub model: String,
+}
+
+/// `POST /api/v1/sessions/{sid}/clear` — delete this session's chat records AND
+/// its vendor context, keeping the sid.
+///
+/// Removes `turns.jsonl` (every surface's transcript), the Pi sidecar
+/// (`pi-state.json`, so the next spawn is a fresh vendor session rather than a
+/// resume) and the `status.json` snapshot; clears `meta.vendor_uuid` while the
+/// session record (sid / role / model / title / cost ledger) stays. The process
+/// is fenced out and closed first; a session mid-turn is refused with 409 rather
+/// than cut, so no answer can land in a deleted transcript.
+#[utoipa::path(
+    post,
+    path = "/api/v1/sessions/{sid}/clear",
+    tag = "sessions",
+    params(("sid" = String, Path, description = "Gateway session id (`s{n}`)")),
+    responses(
+        (status = 200, description = "Records cleared: `{cleared:true}`", body = serde_json::Value),
+        (status = 404, description = "Unknown session"),
+        (status = 409, description = "The session is working — stop or wait first"),
+        (status = 503, description = "No live gateway (standalone web)"),
+    ),
+)]
+pub(crate) async fn handle_session_clear(
+    State(app): State<AppState>,
+    Extension(identity): Extension<crate::auth::Identity>,
+    Path(sid): Path<String>,
+) -> Response {
+    if let Some(deny) = gate_sid(&app, &identity, &sid).await {
+        return deny;
+    }
+    let Some(gw) = app.gateway.as_ref() else {
+        return no_gateway();
+    };
+    match patelebot_im::gateway::Gateway::clear_session_chat_shared(gw, &sid).await {
+        Ok(()) => Json(json!({"cleared": true})).into_response(),
+        Err(err) if err.to_string().starts_with("unknown session") => unknown_session(&sid),
+        Err(err) if err.to_string().contains("is working") => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": err.to_string()})),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::warn!(%sid, %err, "clear_session_chat failed");
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("clear of {sid} failed: {err:#}")})),
+            )
+                .into_response()
+        }
+    }
+}
+
 /// `GET /api/v1/sessions/{sid}/steps/{step_id}`
 ///
 /// One finished step of the session in full — a tool call's input and

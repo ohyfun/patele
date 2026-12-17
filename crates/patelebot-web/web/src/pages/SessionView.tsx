@@ -32,6 +32,7 @@ import {
   Copy,
   FolderTree,
   Pencil,
+  Trash2,
   X,
 } from "lucide-react";
 import { ChatComposer } from "../components/ChatComposer";
@@ -39,6 +40,7 @@ import { createFilePreviewResolver, type FileTarget } from "../lib/filesApi";
 import "../components/fileWorkspace.css";
 import { InlineRename } from "../components/InlineRename";
 import { copyText } from "../lib/clipboard";
+import { toastBus } from "../lib/toastBus";
 import type { TurnAttachment } from "../lib/attachmentsApi";
 import { Markdown } from "../components/Markdown";
 import { StepInspector } from "../components/StepInspector";
@@ -63,6 +65,8 @@ import {
   listScheduled,
   createScheduled,
   cancelScheduled,
+  clearSessionChat as apiClearSessionChat,
+  setSessionModel as apiSetSessionModel,
   interruptSession as apiInterruptSession,
   projectUploadUrl,
   resolveApproval as apiResolveApproval,
@@ -601,13 +605,75 @@ export default function SessionView({
   const latestEventStatus = [...events]
     .reverse()
     .find((event) => event.kind === "answer" && event.status)?.status;
-  const displayStatusModel =
+  const reportedModel =
     latestEventStatus?.model ?? latestTurnStatus?.model ?? statusModel ?? session?.model;
   const pushRow = useCallback((row: Omit<TranscriptRow, "id">) => {
     setRows((current) =>
       appendRow(current, { ...row, id: nextRowId(row.kind) }),
     );
   }, []);
+
+  // ---- model switch + record clearing (both act on the SESSION) -------------
+  // A live conversation can change model in place (`/model` is a vendor
+  // directive): the pick is applied to the running process AND persisted, so a
+  // release or a daemon restart resumes at it. `pendingModel` prints the new id
+  // immediately — the vendor's own status catches up on its next report.
+  const [pendingModel, setPendingModel] = useState<string | null>(null);
+  const switchModel = useCallback(
+    (model: string) => {
+      setPendingModel(model);
+      apiSetSessionModel(sid, model)
+        .then((res) => {
+          setPendingModel(res.model);
+          pushRow({
+            kind: "system",
+            content: res.applied
+              ? `${t("modelSwitched")}: ${res.model}`
+              : `${t("modelRecorded")}: ${res.model}`,
+          });
+        })
+        .catch((e) => {
+          setPendingModel(null);
+          toastBus.handler?.error(
+            `${t("modelSwitchFailed")}: ${e instanceof Error ? e.message : "unknown"}`,
+          );
+        });
+    },
+    [sid, pushRow, t],
+  );
+
+  // Two-step destructive confirm (an inline "确认清空" re-press, not
+  // window.confirm — same rule the settings panels follow). The first press
+  // arms it, an 8s timer disarms it.
+  const [clearArmed, setClearArmed] = useState(false);
+  const clearTimer = useRef<number | null>(null);
+  const disarmClear = useCallback(() => {
+    setClearArmed(false);
+    if (clearTimer.current !== null) {
+      window.clearTimeout(clearTimer.current);
+      clearTimer.current = null;
+    }
+  }, []);
+  const clearChat = useCallback(() => {
+    if (!clearArmed) {
+      setClearArmed(true);
+      clearTimer.current = window.setTimeout(() => setClearArmed(false), 8000);
+      return;
+    }
+    disarmClear();
+    apiClearSessionChat(sid)
+      .then(() => {
+        setRows([]);
+        setPendingModel(null);
+        toastBus.handler?.info(t("clearChatDone"));
+      })
+      .catch((e) => {
+        toastBus.handler?.error(
+          `${t("clearChatFailed")}: ${e instanceof Error ? e.message : "unknown"}`,
+        );
+      });
+  }, [clearArmed, disarmClear, sid, t]);
+
 
   // ---- delayed user-message queue ------------------------------------------
   const [scheduled, setScheduled] = useState<ScheduledItem[]>([]);
@@ -795,12 +861,16 @@ export default function SessionView({
   const title = pendingTitle ?? serverTitle;
   const vendor = session?.vendor ?? "pi";
 
-  // The conversation composer reflects this session's FIXED spawn parameters
-  // (locked: picking toasts; /model via the input still works). What the live
+  // The conversation composer reflects this session's spawn parameters: the
+  // vendor and effort are fixed, the MODEL is not — picking it calls the
+  // in-place `/model` switch (`onSwitchModel`) and is persisted. What the live
   // session REPORTS rides the display props (`modelLabel` / `effortLabel`)
   // rather than the draft, because the draft is menu state — normalizeDraft
   // holds it to rows the menu offers, while the pill must print the session's
   // own tokens verbatim (unreported ⇒ 默认 / `default`, never a made-up 中).
+  // A switch the user just made prints at once; the vendor's own status
+  // catches up on its next report and then wins.
+  const displayStatusModel = pendingModel ?? reportedModel;
   const lockedDraft: ComposerDraft = useMemo(
     () =>
       normalizeDraft({
@@ -868,6 +938,18 @@ export default function SessionView({
         <span className="session-model" data-testid="session-model" title={displayStatusModel ?? vendor}>
           {displayStatusModel ?? vendor}
         </span>
+        <button
+          type="button"
+          className={`icon-btn sm clear-chat${clearArmed ? " armed" : ""}`}
+          data-testid="clear-chat"
+          title={clearArmed ? t("clearChatConfirm") : t("clearChat")}
+          aria-label={clearArmed ? t("clearChatConfirm") : t("clearChat")}
+          aria-pressed={clearArmed}
+          onClick={clearChat}
+        >
+          <Trash2 />
+          {clearArmed ? <span>{t("clearChatArmed")}</span> : null}
+        </button>
         <div
           className="right-panel-tools"
           role="toolbar"
@@ -1266,6 +1348,7 @@ export default function SessionView({
                     draft={lockedDraft}
                     onDraftChange={() => {}}
                     locked
+                    onSwitchModel={switchModel}
                     modelLabel={displayStatusModel ?? ""}
                     effortLabel={statusEffort ?? ""}
                     uploadSlug={session?.project}

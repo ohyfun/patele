@@ -355,6 +355,23 @@ function loadDraft(key: string): string {
 let attachmentSeq = 0;
 const nextAttachmentId = () => `att-${++attachmentSeq}`;
 
+/** What a model pick means for THIS composer.
+ *
+ * `draft` — a new-session composer: the pick is menu state, sent with the spawn.
+ * `switch` — a live conversation: `/model` is a vendor directive applied in
+ *            place, so the pick is a command, not a draft edit.
+ * `locked` — a live conversation with no switch hook: the old "fixed at spawn"
+ *            toast is the only honest answer.
+ */
+// eslint-disable-next-line react-refresh/only-export-components -- pure helper co-located for unit tests.
+export function modelPickIntent(
+  locked: boolean,
+  hasSwitchHook: boolean,
+): "draft" | "switch" | "locked" {
+  if (!locked) return "draft";
+  return hasSwitchHook ? "switch" : "locked";
+}
+
 export function ChatComposer({
   draftKey,
   lang,
@@ -368,6 +385,7 @@ export function ChatComposer({
   modelLabel,
   effortLabel,
   locked,
+  onSwitchModel,
   allowedVendors,
   catalog: catalogOverride,
   topSlot,
@@ -404,6 +422,10 @@ export function ChatComposer({
   effortLabel?: string;
   /** Conversation: spawn parameters are fixed → picking toasts instead. */
   locked?: boolean;
+  /** Conversation: the model is the ONE axis that can still move — picking it
+   *  calls this (the parent sends the vendor's `/model <id>` and persists it)
+   *  instead of toasting. Without it, `locked` still freezes the menu. */
+  onSwitchModel?: (model: string) => void;
   /** Vendors installed on the target host (Home 主机绑定 vendor) — the menu
    *  only offers these. Omit to offer the full registry. */
   allowedVendors?: VendorId[];
@@ -761,17 +783,33 @@ export function ChatComposer({
   };
 
   const pickModel = (vendor: string, model: string) => {
-    if (locked) {
+    const intent = modelPickIntent(!!locked, !!onSwitchModel);
+    setMenuOpen(false);
+    if (intent === "locked") {
       toastBus.handler?.info(
         lang === "en"
           ? "Model/protocol are fixed for this session — use /model or a new session."
           : "本会话模型/协议已固定 —— 可发 /model 或新建会话。",
       );
-      setMenuOpen(false);
+      return;
+    }
+    if (intent === "switch") {
+      // A live conversation CAN change model ("/model" is a vendor directive
+      // the session applies in place) — the parent owns that call and the
+      // persistence behind it. "Default" is not a switch this control can
+      // express (it names no id), so it stays a hint.
+      if (model === MODEL_DEFAULT) {
+        toastBus.handler?.info(
+          lang === "en"
+            ? "Send /model to let the vendor pick its own default."
+            : "要回到 vendor 默认模型,请直接发 /model。",
+        );
+        return;
+      }
+      onSwitchModel?.(model);
       return;
     }
     onDraftChange(selectDraftModel(draft, vendor, model, catalog));
-    setMenuOpen(false);
   };
 
   const pickVendor = (vendor: VendorId) => {

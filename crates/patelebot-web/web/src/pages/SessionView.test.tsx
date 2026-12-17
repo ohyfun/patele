@@ -205,6 +205,14 @@ describe("right sidebar layout", () => {
     expect(html).not.toContain('data-testid="context-panel"');
   });
 
+  it("offers a two-step clear-records control, armed only after a press", () => {
+    const html = render();
+    expect(html).toMatch(/<button[^>]*data-testid="clear-chat"[^>]*aria-pressed="false"/);
+    expect(html).toContain('aria-label="清空聊天记录"');
+    // Nothing is destructive on first paint: the confirm label is not there.
+    expect(html).not.toContain("确认清空");
+  });
+
   it("still shows the passive model in the conversation head", () => {
     vi.spyOn(globalThis.localStorage, "getItem").mockImplementation((k) =>
       k === rowsKeyFor("s9")
