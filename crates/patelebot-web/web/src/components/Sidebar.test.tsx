@@ -111,6 +111,15 @@ describe("Sidebar SSR structure", () => {
     expect(historyRows).toHaveLength(2);
   });
 
+  it("puts a one-click sign-out on the account row (and the rail)", () => {
+    const html = renderSidebar([], { onLogout: () => {} });
+    expect(html).toContain('data-testid="side-logout"');
+    expect(html).toContain('aria-label="退出登录"');
+    expect(html).toContain('data-testid="side-logout-rail"');
+    // No hook (an embedding surface) → no control, so nothing dead is painted.
+    expect(renderSidebar([])).not.toContain('data-testid="side-logout"');
+  });
+
   it("puts a delete control on every session row", () => {
     const html = renderSidebar(
       [row({ sid: "s1", vendor: "pi" }), row({ sid: "s2", vendor: "pi", history: true })],

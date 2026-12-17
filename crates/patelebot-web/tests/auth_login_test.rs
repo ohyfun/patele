@@ -257,6 +257,83 @@ async fn admin_creates_a_user_who_must_change_the_handover_password() {
     assert_eq!(denied.status(), 403, "members cannot list accounts");
 }
 
+/// Logout must actually END the session: the cookie is cleared AND the stored
+/// session is dropped, so replaying the old cookie value fails.
+#[tokio::test]
+async fn logout_drops_the_session_and_clears_the_cookie() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    std::fs::create_dir_all(paths.secrets_dir()).unwrap();
+    std::fs::write(paths.web_token_path(), ADMIN_HEX).unwrap();
+    patelebot_web::accounts::ensure_bootstrap_admin(&paths.users_dir(), &paths.web_token_path())
+        .unwrap();
+    let state = AppState::with_auth(
+        paths.clone(),
+        AuthState::enabled_at(ADMIN_HEX.into(), paths.secrets_dir().join("sessions.json")),
+    );
+    let addr = spawn(state).await;
+    let c = client();
+    let base = format!("http://{addr}/api/v1");
+
+    let resp = c
+        .post(format!("{base}/auth/login"))
+        .json(&serde_json::json!({"username": "patele", "password": "patele"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let cookie = resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .expect("a session cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Signed in.
+    let me = c
+        .get(format!("{base}/auth/me"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), 200);
+
+    // Log out: the response expires the cookie…
+    let out = c
+        .post(format!("{base}/auth/logout"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(out.status(), 200);
+    let cleared = out
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        cleared.contains("patelebot_session=") && cleared.contains("Max-Age=0"),
+        "the cookie is expired: {cleared}"
+    );
+
+    // …and the OLD cookie value is dead server-side (a stolen copy cannot
+    // replay it, and a shared browser cannot get back in with it).
+    let replay = c
+        .get(format!("{base}/auth/me"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        replay.status(),
+        401,
+        "the session is gone, not just the cookie"
+    );
+}
+
 #[tokio::test]
 async fn five_failed_logins_are_throttled() {
     let tmp = TempDir::new().unwrap();

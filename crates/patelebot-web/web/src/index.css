@@ -353,6 +353,10 @@ button { font-family: inherit; cursor: pointer; }
 .srow .rename-input { flex: 1; }
 .side-bottom { border-top: 1px solid var(--border-soft); padding: 8px 0 10px; display: flex; flex-direction: column; gap: 2px; }
 .side-user { display: flex; align-items: center; gap: 9px; padding: 7px 20px 2px; font-size: 13px; color: var(--text-muted); }
+/* The account row ends with the sign-out control: one click, no menu. */
+.side-user .side-user-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-user .side-logout { margin-left: auto; }
+.side-user .side-logout svg { width: 14px; height: 14px; }
 
 /* 折叠态:窄图标列(顺序与展开一致:logo→展开→搜索→新建→工作流→会话区空白→设置→账号) */
 .side-mini { display: none; }

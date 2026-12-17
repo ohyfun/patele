@@ -35,6 +35,7 @@ import {
   type SessionView as SessionSummary,
 } from "../lib/sessionsApi";
 import { toastBus } from "../lib/toastBus";
+import { logout as apiLogout } from "../lib/authApi";
 import { rowsKeyFor } from "./chatTranscript";
 import { t, tStopped } from "../lib/i18n";
 import { useWebSettings } from "../hooks/useWebSettings";
@@ -380,6 +381,15 @@ export default function ChatConsole() {
   const displayName = (settings.displayName || "").trim() || me?.handle || "user";
   const initial = displayName.slice(0, 1).toUpperCase() || "C";
 
+  // Sign out: the daemon drops the session (the cookie is cleared on the
+  // response), then a full navigation re-probes /auth/me and lands on the login
+  // form — no half-authenticated shell left behind.
+  const signOut = useCallback(() => {
+    void apiLogout().then(() => {
+      window.location.assign("/app/");
+    });
+  }, []);
+
   // Sidebar row → delete ONE chat, session record included, so its list entry
   // goes with it. The browser also holds a per-sid transcript seed that a
   // remount would read back, so that is dropped here; deleting the session that
@@ -470,6 +480,7 @@ export default function ChatConsole() {
         onStopRow={stopRow}
         onRenameRow={renameRow}
         onDeleteRow={deleteSession}
+        onLogout={signOut}
         onRemoveProject={removeProject}
       />
 

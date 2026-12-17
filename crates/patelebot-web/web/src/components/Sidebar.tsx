@@ -17,6 +17,7 @@ import {
   Copy,
   Folder,
   FolderMinus,
+  LogOut,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -181,6 +182,7 @@ export function Sidebar({
   onStopRow,
   onRenameRow,
   onDeleteRow,
+  onLogout,
   onRemoveProject,
   projectPaths = {},
 }: {
@@ -215,6 +217,8 @@ export function Sidebar({
    *  the row disappears. The caller owns the API call + toast + refresh and
    *  resolves `true` on success (closes the dialog). Omitted ⇒ no affordance. */
   onDeleteRow?: (sid: string) => Promise<boolean>;
+  /** Sign out of the console (the session cookie is dropped server-side). */
+  onLogout?: () => void;
   /** Remove a project FROM PATELEBOT (deregister only — disk untouched). The
    *  caller owns the API call + toast + list refresh and resolves `true` on
    *  success (closes the dialog). Omitted ⇒ the ⋯ menu hides the entry. */
@@ -559,7 +563,19 @@ export function Sidebar({
             <span className="avatar" style={{ width: 26, height: 26, fontSize: 11, ...avatarStyle }}>
               {userInitial}
             </span>
-            {userName}
+            <span className="side-user-name">{userName}</span>
+            {onLogout ? (
+              <button
+                type="button"
+                className="icon-btn sm side-logout"
+                data-testid="side-logout"
+                title={t("logout")}
+                aria-label={t("logout")}
+                onClick={onLogout}
+              >
+                <LogOut />
+              </button>
+            ) : null}
           </div>
           <button
             type="button"
@@ -635,6 +651,18 @@ export function Sidebar({
         >
           <Settings />
         </button>
+        {onLogout ? (
+          <button
+            type="button"
+            className="rail-btn"
+            onClick={onLogout}
+            title={t("logout")}
+            aria-label={t("logout")}
+            data-testid="side-logout-rail"
+          >
+            <LogOut />
+          </button>
+        ) : null}
       </div>
 
       {deleteFor && onDeleteRow ? (
