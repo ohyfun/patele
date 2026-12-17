@@ -1777,7 +1777,6 @@ dependencies = [
  "patelebot-core",
  "patelebot-cost",
  "regex",
- "rmux-proto",
  "rmux-sdk",
  "rmux-server",
  "serde",

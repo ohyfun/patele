@@ -12,7 +12,6 @@ description = "patelebot mux abstraction — ProcessBackend trait + tmux/inproc 
 # drift is caught by `rmux_types_compile_link`.
 rmux-sdk = { workspace = true }
 rmux-server = { workspace = true }
-rmux-proto = { workspace = true }
 
 patelebot-cost.workspace = true
 
