@@ -28,6 +28,7 @@ Plain text, screenshots, and files go straight to your active session. Native ag
 | `/cd <project>` | Switch active project |
 | `/model` | List models, then switch the current session |
 | `/thinking` | List thinking levels, then switch the current session (`/effort` is the same) |
+| `/history [id]` | Show a session's recent transcript (bare = current session) |
 | `/delete <id>` | Delete a session (its records and context; irreversible) |
 
 ---

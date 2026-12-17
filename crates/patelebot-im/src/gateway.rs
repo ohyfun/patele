@@ -3516,6 +3516,12 @@ pub const GATEWAY_COMMANDS: &[GatewayCommandSpec] = &[
         in_menu: true,
     },
     GatewayCommandSpec {
+        name: "/history",
+        arg_hint: Some("[<id>]"),
+        help: "show a session's recent transcript (bare = current session)",
+        in_menu: true,
+    },
+    GatewayCommandSpec {
         name: "/interrupt",
         arg_hint: Some("[id]"),
         help: "interrupt the running turn (keeps the session; bare = current)",
@@ -6486,6 +6492,24 @@ impl Gateway {
                     "/delete {sid} must be routed through the shared entry point \
                      (it fences the session and closes its process off the gateway lock)"
                 )))
+            }
+
+            "/history" => {
+                // Read-only transcript peek — live, released, or stopped alike
+                // (anything with an on-disk `meta.json` + `turns.jsonl`).
+                // Bare = the current session. Never spawns or mutates: the
+                // answer comes straight from `turns.jsonl`.
+                let sid = match parts.next() {
+                    Some(id) => id.to_string(),
+                    None => self.current_session.get(chat).ok_or_else(|| {
+                        anyhow!("/history 需要一个会话:先 /use <sid> 或 /new,或 /history <sid> 指名查看")
+                    })?,
+                };
+                if !self.chat_can_access_sid(chat, &sid) {
+                    return Ok(Some(format!("unknown session for this chat: {sid}")));
+                }
+                let (slug, project_dir, meta) = self.find_meta_for_sid(&sid)?;
+                Ok(Some(render_history(&sid, &slug, &meta, &project_dir)))
             }
 
             "/interrupt" => {
@@ -21189,6 +21213,52 @@ fn render_choice_text(prompt: &ChoicePrompt) -> String {
     s
 }
 
+/// Max transcript turns `/history` shows — Telegram's 4096-char message cap
+/// bounds a peek; the full history lives in the web console.
+const HISTORY_MAX_TURNS: usize = 12;
+/// Per-line clip width for user prompts / assistant replies in `/history`.
+const HISTORY_LINE_COLS: usize = 60;
+
+/// Render a session's recent transcript for `/history` — the IM twin of the
+/// web console's chat-history view. Read-only: it tail-reads `turns.jsonl`
+/// and never spawns or mutates, so it answers for a live, released, or
+/// stopped session alike (anything with an on-disk `meta.json` + `turns.jsonl`).
+/// Bounded to the most recent turns, newest last.
+fn render_history(
+    sid: &str,
+    slug: &str,
+    meta: &SessionMeta,
+    project_dir: &std::path::Path,
+) -> String {
+    let turns = patelebot_harness::execution::turns_mirror::read_all_turns(project_dir, sid)
+        .unwrap_or_default();
+    let vendor = meta.vendor.wire_name();
+    let title = meta.title.as_deref().unwrap_or("(untitled)");
+    let mut lines = vec![format!("📜 {sid} · {vendor} · {title} · {slug}")];
+    if turns.is_empty() {
+        lines.push("（还没有任何对话记录）".to_string());
+        return lines.join("\n");
+    }
+    lines.push(format!("最近 {} 轮:", turns.len().min(HISTORY_MAX_TURNS)));
+    for turn in turns.iter().rev().take(HISTORY_MAX_TURNS).rev() {
+        if !turn.user.is_empty() {
+            lines.push(format!(
+                "👤 {}",
+                truncate_cols(&turn.user, HISTORY_LINE_COLS)
+            ));
+        }
+        let reply = turn
+            .conclusion
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .unwrap_or(turn.assistant.as_str());
+        if !reply.is_empty() {
+            lines.push(format!("🤖 {}", truncate_cols(reply, HISTORY_LINE_COLS)));
+        }
+    }
+    lines.join("\n")
+}
+
 /// Render the `/help` body from [`GATEWAY_COMMANDS`].
 fn render_help() -> String {
     // A short, task-grouped list — not the full reference (that is `patelebot`'s
@@ -21198,7 +21268,7 @@ fn render_help() -> String {
     [
         "常用命令",
         "会话  /new [harness] [model=…] · /use <id> · /list · /status",
-        "切换  /model · /thinking",
+        "切换  /model · /thinking · /history [id]",
         "控制  /interrupt · /stop <id> · /rename <标题> · /role <角色>",
         "项目  /project · /cd <项目> · /newproject <slug> <路径>",
         "定时  /inbox",

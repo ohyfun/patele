@@ -13730,6 +13730,44 @@ async fn gateway_command_aliases_funnel_to_their_canonical_spellings() {
     );
 }
 
+/// `/history` peeks a session's transcript without spawning or mutating —
+/// it reads `turns.jsonl` for the current (bare) or a named sid, and refuses
+/// a sid the chat cannot access.
+#[tokio::test]
+async fn gateway_history_peeks_the_transcript() {
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let proj = tempfile::TempDir::new().unwrap();
+    let mut gateway = Gateway::new(fake.clone(), "alpha", proj.path());
+    gateway
+        .handle_text("mock", "chat-1", "alice", "/new pi reviewer")
+        .await
+        .unwrap();
+    // A real turn writes to turns.jsonl (mirrored on submit).
+    gateway
+        .handle_text("mock", "chat-1", "alice", "hello there")
+        .await
+        .unwrap();
+
+    // Bare /history reads the current session's transcript.
+    let history = gateway
+        .handle_text("mock", "chat-1", "alice", "/history")
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert!(
+        history[0].contains("hello there"),
+        "/history should show the user turn: {:?}",
+        history[0]
+    );
+
+    // A named sid with no meta.json is refused.
+    let unknown = gateway
+        .handle_text("mock", "chat-1", "alice", "/history s999")
+        .await
+        .unwrap();
+    assert_eq!(unknown, vec!["unknown session for this chat: s999"]);
+}
+
 /// Concept lock (arch-refactor §8-9): a multi-line message that merely
 /// starts with `/` is ordinary text, never a directive.
 #[tokio::test]
