@@ -16,7 +16,7 @@ Task source: `TASKS.md` (Wave 0–5). Ledger: `LEDGER.md` (rows `F*`, `G*`, `T-*
 | SPA lint / unit | `npm run lint` + `npm run test:unit` | eslint clean; **48 files / 565 tests passed / 0 failed** |
 | SPA typecheck | `npx tsc -b` | exit 0, 0 diagnostics |
 | Vendor census | `python3 scripts/vendor-census.py` | production hits 136 = 131 `.claude` contract paths + 5 model ids; **UNCATEGORIZED = 0**; test fixtures 921 |
-| Doctor smoke | `patelebot doctor` (isolated `HOME`/`PATELEBOT_HOME`, stub `pi` on `PATH`) | **8 pass / 1 warn / 2 skip — READY**; `--version` = `0.14.0 (eff2a95)`, `--help` lists no DSH/relay/vendor flags |
+| Doctor smoke | `patelebot doctor` (isolated `HOME`/`PATELEBOT_HOME`, stub `pi` on `PATH`) | **8 pass / 1 warn / 2 skip — READY**; `--version` = `0.14.0 (7e8cf38)`, `--help` lists no DSH/relay/vendor flags |
 
 Not re-run on this host (no `pi` binary, no Telegram bot token): release-profile build,
 `daemon start/status/restart/stop` smoke, `e2e_telegram_manages_pi_session`, `make perf-gate`.
