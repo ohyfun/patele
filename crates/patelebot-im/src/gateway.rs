@@ -6825,7 +6825,12 @@ impl Gateway {
                     self.persist_routing()?;
                     return Ok(format!("resumed session {resumed_sid}"));
                 }
-                Err(_) => return Ok(format!("unknown session for this chat: {id}")),
+                // The ACL was already checked above (acl_ok), so a failure here
+                // is NOT "not yours" — it is the resume itself (almost always a
+                // spawn failure). Surface the real cause instead of swallowing
+                // it as "unknown session", which hid `spawn pi: …` behind a
+                // misleading ACL read.
+                Err(err) => return Ok(format!("resume session {id} failed: {err:#}")),
             }
         }
         let session = live_session.expect("checked above");
