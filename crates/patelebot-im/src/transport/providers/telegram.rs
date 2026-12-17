@@ -502,7 +502,17 @@ struct TgMessage {
     #[serde(default)]
     photo: Vec<TgPhotoSize>,
     #[serde(default)]
-    document: Option<TgDocument>,
+    document: Option<TgMedia>,
+    #[serde(default)]
+    video: Option<TgMedia>,
+    #[serde(default)]
+    animation: Option<TgMedia>,
+    #[serde(default)]
+    audio: Option<TgMedia>,
+    #[serde(default)]
+    voice: Option<TgMedia>,
+    #[serde(default)]
+    video_note: Option<TgMedia>,
     #[serde(default)]
     caption: Option<String>,
     /// Markup spans of `text` (an `@bot` mention, a `/cmd@bot` command).
@@ -567,9 +577,11 @@ struct TgPhotoSize {
     file_size: Option<u64>,
 }
 
-/// An inbound document (any non-photo file).
+/// Any non-photo inbound media: a document, video, animation (GIF), audio,
+/// voice note or round video. They share the same shape — a `file_id` plus an
+/// optional name / mime / size — so one struct deserializes them all.
 #[derive(Debug, Deserialize)]
-struct TgDocument {
+struct TgMedia {
     file_id: String,
     #[serde(default)]
     file_name: Option<String>,
@@ -678,9 +690,10 @@ fn without_bot_handle(m: &TgMessage, bot: &BotIdentity) -> String {
     String::from_utf16_lossy(&kept).trim().to_string()
 }
 
-/// Pure: choose the single attachment to download for a message —
-/// a document (preferred, has a real name) or the largest photo size.
-/// Returns `None` for a text-only message.
+/// Pure: choose the single attachment to download for a message — a document
+/// (preferred, has a real name + mime), any other media (video / animation /
+/// audio / voice / round video), or the largest photo size. Returns `None` for
+/// a text-only message.
 fn pick_attachment(m: &TgMessage) -> Option<PendingDownload> {
     if let Some(doc) = &m.document {
         let is_image = doc
@@ -699,6 +712,26 @@ fn pick_attachment(m: &TgMessage) -> Option<PendingDownload> {
             mime: doc.mime_type.clone(),
             size: doc.file_size,
         });
+    }
+    // Other single-media messages are downloaded the same way so no inbound
+    // file is silently dropped; each has a fallback name + mime where Telegram
+    // omits them (voice / video_note carry neither).
+    for (opt, name, mime) in [
+        (&m.video, "video.mp4", "video/mp4"),
+        (&m.animation, "animation.mp4", "video/mp4"),
+        (&m.audio, "audio.mp3", "audio/mpeg"),
+        (&m.voice, "voice.ogg", "audio/ogg"),
+        (&m.video_note, "video_note.mp4", "video/mp4"),
+    ] {
+        if let Some(media) = opt {
+            return Some(PendingDownload {
+                file_id: media.file_id.clone(),
+                kind: AttachmentKind::File,
+                file_name: media.file_name.clone().unwrap_or_else(|| name.to_string()),
+                mime: Some(media.mime_type.clone().unwrap_or_else(|| mime.to_string())),
+                size: media.file_size,
+            });
+        }
     }
     m.photo.last().map(|largest| PendingDownload {
         file_id: largest.file_id.clone(),
@@ -1352,6 +1385,33 @@ mod tests {
             pick_attachment(&img_doc).unwrap().kind,
             AttachmentKind::Image
         );
+    }
+
+    #[test]
+    fn pick_attachment_takes_voice_and_video_not_only_documents() {
+        // A voice note has no name/mime — the fallback name + mime apply so the
+        // file is still fetched rather than silently dropped.
+        let voice: TgMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 1, "date": 0, "chat": {"id": 5},
+            "voice": {"file_id": "v1", "mime_type": "audio/ogg", "file_size": 1234}
+        }))
+        .unwrap();
+        let p = pick_attachment(&voice).unwrap();
+        assert_eq!(p.file_id, "v1");
+        assert_eq!(p.kind, AttachmentKind::File);
+        assert_eq!(p.file_name, "voice.ogg");
+        assert_eq!(p.mime.as_deref(), Some("audio/ogg"));
+
+        // A video carries its own name; it is preferred over nothing.
+        let video: TgMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 1, "date": 0, "chat": {"id": 5},
+            "video": {"file_id": "m1", "file_name": "demo.mp4", "mime_type": "video/mp4", "file_size": 99}
+        }))
+        .unwrap();
+        let p = pick_attachment(&video).unwrap();
+        assert_eq!(p.file_id, "m1");
+        assert_eq!(p.file_name, "demo.mp4");
+        assert_eq!(p.mime.as_deref(), Some("video/mp4"));
     }
 
     fn tg(msg: serde_json::Value) -> TgMessage {
