@@ -11787,7 +11787,14 @@ impl Gateway {
                 )
                 .await
             }
-            DirectiveOutcome::Done { receipt } => Ok(vec![receipt]),
+            DirectiveOutcome::Done { receipt } => {
+                // Persist a successful model / effort switch so a resume /
+                // restart replays it (the vendor owns the verdict; a rejection
+                // never reaches `Done`). This is the choke point the IM leg and
+                // the web-typed `/model` leg both funnel through.
+                self.persist_directive_tuning(session_id, &original)?;
+                Ok(vec![receipt])
+            }
             DirectiveOutcome::Rejected { reason } => Ok(vec![reason]),
             DirectiveOutcome::Redirect { hint } => Ok(vec![hint]),
             DirectiveOutcome::NeedsChoice(prompt) => {
@@ -17389,7 +17396,20 @@ impl Gateway {
                     Ok(vec![format!("submitted turn {}", turn_id.0)])
                 }
             }
-            DirectiveOutcome::Done { receipt } => Ok(vec![receipt]),
+            DirectiveOutcome::Done { receipt } => {
+                // Persist a successful model / effort switch (mirrors
+                // `dispatch_directive`); the web-menu leg relies on it. Gated so
+                // a non-tuning directive keeps this lock-free — the shared
+                // variant's whole point is to not hold the gateway lock across
+                // the vendor handshake.
+                if matches!(original.name.as_str(), "model" | "effort" | "thinking")
+                    && !original.args.is_empty()
+                {
+                    let guard = gateway.lock().await;
+                    guard.persist_directive_tuning(sid, &original)?;
+                }
+                Ok(vec![receipt])
+            }
             DirectiveOutcome::Rejected { reason } => Ok(vec![reason]),
             DirectiveOutcome::Redirect { hint } => Ok(vec![hint]),
             DirectiveOutcome::NeedsChoice(prompt) => {
@@ -17824,6 +17844,69 @@ impl Gateway {
             .unwrap_or_else(|join| Err(anyhow!("stop task failed: {join}")))
     }
 
+    /// Persist a model switch to the session's durable record — the patelebot
+    /// half of `/model <id>`. `meta.model` (what a resume replays) and
+    /// `meta.observed_model` (what the UI shows) both move to the new id, and
+    /// `model_pinned_generation` is stamped with `generation` so a
+    /// `status.json` written by a retired thread can never outrank it
+    /// ([`respawn_tuning`] prefers a recent observation). Shared by the
+    /// directive-dispatch choke points (IM + web) and the web route's
+    /// record-only path, so a switch from EITHER door survives idle-release /
+    /// restart.
+    fn persist_model_pick(
+        &self,
+        session_id: &str,
+        model: &str,
+        generation: Option<u64>,
+    ) -> Result<()> {
+        let (_, project_dir, mut meta) = self.find_meta_for_sid(session_id)?;
+        meta.model = Some(model.to_string());
+        meta.observed_model = Some(model.to_string());
+        meta.model_pinned_generation = generation;
+        meta.last_active = chrono::Utc::now().to_rfc3339();
+        self.persist_session_meta(&project_dir, &meta)
+    }
+
+    /// Persist a thinking-level switch to the durable record — the patelebot
+    /// half of `/effort <level>`. `respawn_tuning` prefers the OBSERVED effort
+    /// from `status.json` over meta, so the snapshot is updated too, otherwise
+    /// the next resume would quietly replay the level the session used to run
+    /// at. Shared by both doors like [`Self::persist_model_pick`].
+    fn persist_effort_pick(&self, session_id: &str, effort: &str) -> Result<()> {
+        let (_, project_dir, mut meta) = self.find_meta_for_sid(session_id)?;
+        meta.effort = Some(effort.to_string());
+        meta.last_active = chrono::Utc::now().to_rfc3339();
+        if let Some(mut status) =
+            patelebot_harness::execution::session_status::read_status_file(&project_dir, session_id)
+        {
+            status.effort = Some(effort.to_string());
+            patelebot_harness::execution::session_status::write_status_file(
+                &project_dir,
+                session_id,
+                &status,
+            );
+        }
+        self.persist_session_meta(&project_dir, &meta)
+    }
+
+    /// Persist the tuning a directive just applied (model / effort), so a
+    /// switch from IM or web survives idle-release / restart. Only a concrete
+    /// value (non-empty args) is recorded — the empty-args form is a PICKER,
+    /// not a switch, and the vendor default has no id to send. A directive
+    /// that isn't tuning (or was rejected) records nothing.
+    fn persist_directive_tuning(&self, session_id: &str, directive: &Directive) -> Result<()> {
+        match directive.name.as_str() {
+            "model" if !directive.args.is_empty() => {
+                let generation = self.sessions.get(session_id).map(|s| s.generation);
+                self.persist_model_pick(session_id, &directive.args, generation)
+            }
+            "effort" | "thinking" if !directive.args.is_empty() => {
+                self.persist_effort_pick(session_id, &directive.args)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// `POST /api/v1/sessions/{sid}/model` — switch ONE session's model in
     /// place and PERSIST the pick.
     ///
@@ -17854,6 +17937,8 @@ impl Gateway {
             guard.sessions.contains_key(sid)
         };
         if applied {
+            // `dispatch_directive_shared` persists `meta.model` on a successful
+            // switch, so the live leg only submits the directive.
             Self::submit_web_sid_shared(
                 Arc::clone(gateway),
                 sid,
@@ -17862,19 +17947,12 @@ impl Gateway {
                 deadline,
             )
             .await?;
-        }
-        let (project_dir, mut meta, generation) = {
+        } else {
+            // Not resident: record the pick without spawning just to change a
+            // string — the next resume spawns at it.
             let guard = gateway.lock().await;
-            let (_, project_dir, meta) = guard.find_meta_for_sid(sid)?;
-            let generation = guard.sessions.get(sid).map(|s| s.generation);
-            (project_dir, meta, generation)
-        };
-        meta.model = Some(model.clone());
-        meta.observed_model = Some(model.clone());
-        meta.model_pinned_generation = generation;
-        meta.last_active = chrono::Utc::now().to_rfc3339();
-        let guard = gateway.lock().await;
-        guard.persist_session_meta(&project_dir, &meta)?;
+            guard.persist_model_pick(sid, &model, None)?;
+        }
         Ok(ModelSwitch { model, applied })
     }
 
@@ -17909,6 +17987,8 @@ impl Gateway {
             guard.sessions.contains_key(sid)
         };
         if applied {
+            // `dispatch_directive_shared` persists `meta.effort` + the
+            // `status.json` snapshot on a successful switch.
             Self::submit_web_sid_shared(
                 Arc::clone(gateway),
                 sid,
@@ -17917,29 +17997,12 @@ impl Gateway {
                 deadline,
             )
             .await?;
-        }
-        let (project_dir, mut meta) = {
+        } else {
+            // Not resident: record the pick (and the snapshot) without
+            // spawning just to change a string.
             let guard = gateway.lock().await;
-            let (_, project_dir, meta) = guard.find_meta_for_sid(sid)?;
-            (project_dir, meta)
-        };
-        meta.effort = Some(effort.clone());
-        meta.last_active = chrono::Utc::now().to_rfc3339();
-        // `respawn_tuning` prefers the OBSERVED effort from `status.json` over
-        // meta, so the snapshot has to carry the pick — otherwise the next
-        // resume would quietly replay the level the session used to run at.
-        if let Some(mut status) =
-            patelebot_harness::execution::session_status::read_status_file(&project_dir, sid)
-        {
-            status.effort = Some(effort.clone());
-            patelebot_harness::execution::session_status::write_status_file(
-                &project_dir,
-                sid,
-                &status,
-            );
+            guard.persist_effort_pick(sid, &effort)?;
         }
-        let guard = gateway.lock().await;
-        guard.persist_session_meta(&project_dir, &meta)?;
         Ok(EffortSwitch { effort, applied })
     }
 
@@ -34721,6 +34784,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replies, vec!["已切换 model → opus（live）"]);
+    }
+
+    /// IM `/model` / `/effort` switches persist to `meta.json` (the session
+    /// SoT), so an idle-release / restart / resume replays them — matching what
+    /// the web model menu already did. Before this, the IM leg applied the
+    /// directive but left `meta.json` frozen at spawn, so a resume silently
+    /// retuned the session (the same split web-typed `/model` had).
+    #[tokio::test]
+    async fn im_model_and_effort_persist_to_meta() {
+        let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+        fake.directive_script
+            .lock()
+            .await
+            .push_back(DirectiveOutcome::Done {
+                receipt: "Pi model set to opus".into(),
+            });
+        fake.directive_script
+            .lock()
+            .await
+            .push_back(DirectiveOutcome::Done {
+                receipt: "Pi effort set to max".into(),
+            });
+        let proj = tempfile::TempDir::new().unwrap();
+        let mut gateway = Gateway::new(fake, "alpha", proj.path());
+        gateway
+            .handle_text("mock", "chat-1", "alice", "/new pi reviewer")
+            .await
+            .unwrap();
+
+        gateway
+            .handle_text("mock", "chat-1", "alice", "/model opus")
+            .await
+            .unwrap();
+        gateway
+            .handle_text("mock", "chat-1", "alice", "/effort max")
+            .await
+            .unwrap();
+
+        let meta = read_session_meta(proj.path(), "s1").expect("meta written");
+        assert_eq!(meta.model.as_deref(), Some("opus"));
+        assert_eq!(meta.observed_model.as_deref(), Some("opus"));
+        assert_eq!(meta.effort.as_deref(), Some("max"));
     }
 
     /// Concept lock (arch-refactor §8-4 + §8-5): a `NeedsChoice` registers a
