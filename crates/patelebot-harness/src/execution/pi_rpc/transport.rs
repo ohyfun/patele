@@ -242,7 +242,19 @@ impl PiTransport {
         }
     }
 
-    pub async fn request(&self, mut command: Value) -> Result<PiResponse, String> {
+    pub async fn request(&self, command: Value) -> Result<PiResponse, String> {
+        self.request_with_timeout(command, REQUEST_TIMEOUT).await
+    }
+
+    /// [`Self::request`] with an explicit per-request timeout. The handshake
+    /// uses a longer budget because a cold-started Pi can take tens of seconds
+    /// to answer its first `get_state` (model/config load), and failing there
+    /// reads as a hard error instead of a slow start.
+    pub async fn request_with_timeout(
+        &self,
+        mut command: Value,
+        timeout_dur: Duration,
+    ) -> Result<PiResponse, String> {
         if !self.is_alive() {
             return Err("Pi child is not alive".to_string());
         }
@@ -260,7 +272,7 @@ impl PiTransport {
             self.pending.lock().unwrap().remove(&id);
             return Err(error);
         }
-        match tokio::time::timeout(REQUEST_TIMEOUT, receiver).await {
+        match tokio::time::timeout(timeout_dur, receiver).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err("Pi request cancelled by transport shutdown".to_string()),
             Err(_) => {

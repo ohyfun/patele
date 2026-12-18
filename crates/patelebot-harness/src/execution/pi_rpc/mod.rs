@@ -55,6 +55,12 @@ use crate::{
 
 pub const PI_RPC_ADAPTER_NAME: &str = "pi-rpc";
 const MIN_PI_VERSION: (u64, u64, u64) = (0, 83, 0);
+/// Budget for the spawn-time feature handshake (`get_state` + model/level
+/// probes + bridge-ready). A cold-started Pi can take tens of seconds to
+/// answer its first request (model/config load), so this is deliberately
+/// longer than the steady-state [`crate::execution::pi_rpc::transport::REQUEST_TIMEOUT`];
+/// failing a cold start at 30s turns a slow start into a hard error.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(90);
 static PI_TURN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
@@ -253,9 +259,14 @@ impl PiRpcAdapter {
         let mut events = transport.take_startup_events();
         let resolver = self.interaction_resolver.lock().unwrap().clone();
         let handshake = async {
-            let state_fut = transport.request(json!({"type":"get_state"}));
-            let models_fut = transport.request(json!({"type":"get_available_models"}));
-            let levels_fut = transport.request(json!({"type":"get_available_thinking_levels"}));
+            let state_fut =
+                transport.request_with_timeout(json!({"type":"get_state"}), HANDSHAKE_TIMEOUT);
+            let models_fut = transport
+                .request_with_timeout(json!({"type":"get_available_models"}), HANDSHAKE_TIMEOUT);
+            let levels_fut = transport.request_with_timeout(
+                json!({"type":"get_available_thinking_levels"}),
+                HANDSHAKE_TIMEOUT,
+            );
             let (state, models, levels) = tokio::join!(state_fut, models_fut, levels_fut);
             let state: PiSessionState = response_data(state?)?;
             let models: PiAvailableModels = response_data(models?)?;
@@ -273,7 +284,7 @@ impl PiRpcAdapter {
             Ok::<_, String>((state, models))
         };
         let ready_gate = wait_for_bridge_ready(sid, Arc::clone(&transport), &mut events, resolver);
-        let (state, models) = match tokio::time::timeout(Duration::from_secs(30), async {
+        let (state, models) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let (handshake, _) = tokio::try_join!(handshake, ready_gate)?;
             Ok::<_, String>(handshake)
         })
@@ -301,7 +312,8 @@ impl PiRpcAdapter {
                 let stderr = transport.stderr_tail();
                 let _ = transport.close().await;
                 return Err(HarnessError::SpawnFailed(format!(
-                    "Pi RPC 握手超时（30s，pi 可能启动较慢或卡住）; stderr: {stderr}"
+                    "Pi RPC 握手超时（{}s，pi 可能启动较慢或卡住）; stderr: {stderr}",
+                    HANDSHAKE_TIMEOUT.as_secs()
                 )));
             }
         };
