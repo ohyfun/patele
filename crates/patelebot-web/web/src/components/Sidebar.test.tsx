@@ -203,15 +203,21 @@ describe("Sidebar SSR structure", () => {
     expect(html.match(/<title>首页<\/title>/g) ?? []).toHaveLength(2);
   });
 
-  it("side-bottom puts the user row on top and 设置 last (very bottom)", () => {
+  it("side-bottom merges user info + 设置 into one row (user left, settings right)", () => {
     const html = renderSidebar([row()]);
     const bottom = html.slice(html.indexOf('class="side-bottom"'), html.indexOf('data-testid="side-mini"'));
+    const rowAt = bottom.indexOf('data-testid="side-user-row"');
     const userAt = bottom.indexOf('class="side-user"');
     const settingsAt = bottom.indexOf('data-testid="side-settings"');
-    expect(userAt).toBeGreaterThanOrEqual(0);
+    expect(rowAt).toBeGreaterThanOrEqual(0);
+    expect(userAt).toBeGreaterThan(rowAt);
     expect(settingsAt).toBeGreaterThan(userAt);
-    // Nothing follows the settings button inside side-bottom.
-    expect(bottom.slice(settingsAt)).not.toContain('class="side-user"');
+    // Both live inside the single footer row — no separate settings row below.
+    const rowHtml = bottom.slice(rowAt, bottom.indexOf("</div></div>", rowAt));
+    expect(rowHtml).toContain('class="side-user"');
+    expect(rowHtml).toContain('data-testid="side-settings"');
+    expect(rowHtml).toContain("设置");
+    expect(bottom).not.toContain('class="sflow');
   });
 
   it("the collapsed rail mirrors the swap: avatar above settings, settings last", () => {

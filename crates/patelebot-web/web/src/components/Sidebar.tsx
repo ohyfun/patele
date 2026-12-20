@@ -11,7 +11,6 @@
 import { useEffect, useState } from "react";
 import {
   ChevronDown,
-  ChevronRight,
   ChevronsLeft,
   ChevronsRight,
   Copy,
@@ -483,22 +482,26 @@ export function Sidebar({
         </div>
 
         <div className="side-bottom">
-          <div className="side-user">
-            <span className="avatar" style={{ width: 26, height: 26, fontSize: 11, ...avatarStyle }}>
-              {userInitial}
-            </span>
-            <span className="side-user-name">{userName}</span>
+          <div className="side-user-row" data-testid="side-user-row">
+            <div className="side-user">
+              <span className="avatar" style={{ width: 26, height: 26, fontSize: 11, ...avatarStyle }}>
+                {userInitial}
+              </span>
+              <span className="side-user-name" title={userName}>{userName}</span>
+            </div>
+            <button
+              type="button"
+              className={`side-settings-btn ${settingsActive ? "active" : ""}`}
+              onClick={onOpenSettings}
+              data-testid="side-settings"
+              title={t("settings")}
+              aria-label={t("settings")}
+              aria-current={settingsActive ? "page" : undefined}
+            >
+              <Settings />
+              <span>{t("settings")}</span>
+            </button>
           </div>
-          <button
-            type="button"
-            className={`sflow ${settingsActive ? "active" : ""}`}
-            onClick={onOpenSettings}
-            data-testid="side-settings"
-          >
-            <Settings />
-            <span>{t("settings")}</span>
-            <ChevronRight className="chev" />
-          </button>
         </div>
       </div>
 

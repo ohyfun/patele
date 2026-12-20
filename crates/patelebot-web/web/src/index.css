@@ -260,16 +260,6 @@ button { font-family: inherit; cursor: pointer; }
 }
 .snew:hover { opacity: .88; }
 .snew svg { width: 15px; height: 15px; }
-.sflow {
-  display: flex; align-items: center; gap: 9px;
-  margin: 2px 10px 0; padding: 9px 10px; width: calc(100% - 20px);
-  border-radius: 9px; font-size: 13.5px; color: var(--text); text-align: left;
-  background: none; border: none;
-  transition: background .12s;
-}
-.sflow:hover, .sflow.active { background: var(--bg-hover); }
-.sflow > svg:first-child { width: 15px; height: 15px; color: var(--text-muted); }
-.sflow .chev { margin-left: auto; width: 13px; height: 13px; color: var(--text-faint); }
 .side-sec {
   display: flex; align-items: center; gap: 6px; padding: 16px 20px 4px 20px;
   font-size: 11px; color: var(--text-faint); text-transform: uppercase; letter-spacing: .6px;
@@ -351,9 +341,20 @@ button { font-family: inherit; cursor: pointer; }
   border-radius: 6px; padding: 1px 6px; outline: none;
 }
 .srow .rename-input { flex: 1; }
-.side-bottom { border-top: 1px solid var(--border-soft); padding: 8px 0 10px; display: flex; flex-direction: column; gap: 2px; }
-.side-user { display: flex; align-items: center; gap: 9px; padding: 7px 20px 2px; font-size: 13px; color: var(--text-muted); }
+.side-bottom { border-top: 1px solid var(--border-soft); padding: 8px 10px 10px; }
+/* One footer row: user info (avatar + name) on the left, 设置 on the right. */
+.side-user-row { display: flex; align-items: center; gap: 8px; padding: 2px 2px 2px 8px; }
+.side-user { display: flex; align-items: center; gap: 9px; flex: 1; min-width: 0; font-size: 13px; color: var(--text); }
 .side-user .side-user-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-settings-btn {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  padding: 6px 10px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--bg-soft);
+  font-size: 12px; color: var(--text-muted); white-space: nowrap;
+  transition: background .12s, color .12s, border-color .12s;
+}
+.side-settings-btn:hover, .side-settings-btn.active { background: var(--bg-hover); color: var(--text); border-color: var(--border); }
+.side-settings-btn > svg { width: 14px; height: 14px; }
 
 /* 折叠态:窄图标列(顺序与展开一致:logo→展开→搜索→新建→工作流→会话区空白→设置→账号) */
 .side-mini { display: none; }
