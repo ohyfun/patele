@@ -1,23 +1,23 @@
 # Third-party licenses
 
-patelebot itself is MIT-licensed (see `Cargo.toml::workspace.package.license`).
-This file lists the third-party assets that ship inside the patelebot binary
+patele itself is MIT-licensed (see `Cargo.toml::workspace.package.license`).
+This file lists the third-party assets that ship inside the patele binary
 or repository, with their respective licenses.
 
 ## Rust source code (adapted)
 
 ### OpenAI Codex — daemon lifecycle
 
-- **Adapted into**: `crates/patelebot-core/src/daemon.rs` (pid-record ownership,
+- **Adapted into**: `crates/patele-core/src/daemon.rs` (pid-record ownership,
   operation lock, SIGTERM stop ladder, readiness probe) and
-  `crates/patelebot-cli/src/{daemon_cli,legacy_takeover}.rs` (the `patelebot daemon`
+  `crates/patele-cli/src/{daemon_cli,legacy_takeover}.rs` (the `patele daemon`
   lifecycle command surface), introduced in v0.9.7.
 - **Derived from**: `codex-rs/app-server-daemon` — chiefly
   `src/backend/pid.rs` (`PidRecord`, setsid detach, `process_start_time`
   PID-reuse guard, stop poll + grace ladder), `src/lib.rs` (lifecycle
   command/status enums, `daemon.lock` operation lock) and `src/client.rs`
   (control-socket `initialize` readiness probe). The code was rewritten for
-  patelebot's MCP Unix socket and paths, not copied verbatim.
+  patele's MCP Unix socket and paths, not copied verbatim.
 - **Upstream**: <https://github.com/openai/codex>
 - **License**: [Apache License, Version 2.0](https://github.com/openai/codex/blob/main/LICENSE)
 - **Copyright**: OpenAI Codex, Copyright 2025 OpenAI (see the upstream `NOTICE`).
@@ -28,16 +28,16 @@ attribution and license notice above are retained.
 
 ### OpenAI Codex — install channel + self-update
 
-- **Adapted into**: `crates/patelebot-core/src/install_channel.rs` (install-method
-  enum + `detect()` priority ladder) and `crates/patelebot-cli/src/update.rs`
-  (`patelebot update` channel→action mapping), introduced in v0.9.7.
+- **Adapted into**: `crates/patele-core/src/install_channel.rs` (install-method
+  enum + `detect()` priority ladder) and `crates/patele-cli/src/update.rs`
+  (`patele update` channel→action mapping), introduced in v0.9.7.
 - **Derived from**: `codex-rs/install-context/src/lib.rs` (`InstallMethod`
   enum + `current()` env/path detection) and `codex-rs/tui/src/update_action.rs`
   (`UpdateAction` enum + per-channel command mapping). The managed-package /
   releases machinery was dropped, a marker-file layer was added, the command
-  table was replaced with patelebot's install.sh pipeline, and the upgrade-restart
+  table was replaced with patele's install.sh pipeline, and the upgrade-restart
   contract (probe → drain → graceful restart → version verify) is
-  patelebot-specific — this is a rewrite, not a verbatim copy.
+  patele-specific — this is a rewrite, not a verbatim copy.
 - **Upstream**: <https://github.com/openai/codex>
 - **License**: [Apache License, Version 2.0](https://github.com/openai/codex/blob/main/LICENSE)
 - **Copyright**: OpenAI Codex, Copyright 2025 OpenAI (see the upstream `NOTICE`).
@@ -46,11 +46,11 @@ attribution and license notice above are retained.
 
 ### JetBrains Mono Regular
 
-- **Vendored at**: `crates/patelebot-core/assets/fonts/JetBrainsMono-Regular.ttf`
+- **Vendored at**: `crates/patele-core/assets/fonts/JetBrainsMono-Regular.ttf`
 - **Used by**: V0.2.2 F38 — terminal screenshot pipeline. Baked into the
-  `patelebot` binary via `include_bytes!` so screenshot rendering has zero
+  `patele` binary via `include_bytes!` so screenshot rendering has zero
   system-font dependencies. Users can override at runtime by setting
-  the `PATELEBOT_SCREENSHOT_FONT_TTF` environment variable.
+  the `PATELE_SCREENSHOT_FONT_TTF` environment variable.
 - **Upstream**: <https://github.com/JetBrains/JetBrainsMono>
 - **Version vendored**: v2.304 (released 2023-01-14)
 - **License**: [SIL Open Font License, Version 1.1](https://scripts.sil.org/OFL)
@@ -59,16 +59,16 @@ attribution and license notice above are retained.
 
 The OFL permits embedding and redistribution of the font as part of
 software, including binary forms; it forbids sale of the font as a
-standalone product. Derivative works of the font (which patelebot does
+standalone product. Derivative works of the font (which patele does
 not produce) must use a Reserved Font Name distinct from the original.
 
 ## JavaScript
 
 ### htmx
 
-- **Vendored at**: `crates/patelebot-web/assets/htmx.min.js`
+- **Vendored at**: `crates/patele-web/assets/htmx.min.js`
 - **Used by**: V0.3 M5.1 — read-only web dashboard. Baked into the
-  `patelebot` binary via `include_bytes!`; served by `GET /assets/htmx.min.js`
+  `patele` binary via `include_bytes!`; served by `GET /assets/htmx.min.js`
   so the web UI is self-contained (no npm / Vite / external CDN).
 - **Upstream**: <https://htmx.org>
 - **Version vendored**: 2.0.4
@@ -77,7 +77,7 @@ not produce) must use a Reserved Font Name distinct from the original.
 
 ### htmx-ext-sse
 
-- **Vendored at**: `crates/patelebot-web/assets/htmx-ext-sse.js`
+- **Vendored at**: `crates/patele-web/assets/htmx-ext-sse.js`
 - **Used by**: V0.3 M5.2 — Server-Sent Events extension for htmx.
   Loaded by `GET /assets/htmx-ext-sse.js` after the htmx core lib so
   the SSE extension can register its handlers. Powers the live event
@@ -89,8 +89,8 @@ not produce) must use a Reserved Font Name distinct from the original.
 
 ### @xterm/xterm
 
-- **Vendored at**: `crates/patelebot-web/assets/xterm.js` and
-  `crates/patelebot-web/assets/xterm.css`
+- **Vendored at**: `crates/patele-web/assets/xterm.js` and
+  `crates/patele-web/assets/xterm.css`
 - **Used by**: V0.3 pane snapshot rendering. The web UI fetches raw
   ANSI bytes from `GET /api/<slug>/pane-snapshot.ansi` and renders them
   client-side with xterm.js, while keeping the legacy PNG screenshot

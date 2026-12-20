@@ -1,48 +1,48 @@
 #!/usr/bin/env sh
-# patelebot zero-Rust installer (F166).
+# patele zero-Rust installer (F166).
 #
 # Detects the host OS/arch, resolves the latest GitHub Release tarball,
 # verifies its SHA-256 against the release-wide SHA256SUMS, and writes a
-# single binary to ${PATELEBOT_INSTALL_DIR:-$HOME/.local/bin}/patelebot.
+# single binary to ${PATELE_INSTALL_DIR:-$HOME/.local/bin}/patele.
 #
 # Design notes:
 #   * POSIX sh only — no bashisms; tested with `dash`.
 #   * Strong checksum verification; mismatch aborts non-zero.
 #   * No sudo. Writes to $HOME/.local/bin by default.
-#   * Override target dir: PATELEBOT_INSTALL_DIR=/usr/local/bin sh install.sh
-#   * Override tag (CI / pin): PATELEBOT_VERSION=<tag> sh install.sh
-#   * Post-install daemon launch (v0.9.7): patelebot self-manages the daemon
-#     via `patelebot daemon start` (setsid pid-detach) — systemd /
+#   * Override target dir: PATELE_INSTALL_DIR=/usr/local/bin sh install.sh
+#   * Override tag (CI / pin): PATELE_VERSION=<tag> sh install.sh
+#   * Post-install daemon launch (v0.9.7): patele self-manages the daemon
+#     via `patele daemon start` (setsid pid-detach) — systemd /
 #     launchd are retired. On an UPGRADE from a pre-0.9.7 box that was
-#     systemd/launchd-managed, we invoke `patelebot daemon start`, whose
+#     systemd/launchd-managed, we invoke `patele daemon start`, whose
 #     built-in one-time takeover disables + removes the installer-written
 #     unit and restores the service under pid-detach. On a FRESH install we
 #     only print the next step (装包 ≠ 启服) unless asked to start.
-#     Force behaviour: PATELEBOT_POST_INSTALL=start|none sh install.sh
+#     Force behaviour: PATELE_POST_INSTALL=start|none sh install.sh
 #     (none = detect + print only, never launch).
 #   * Uninstall (stops the daemon, removes any legacy unit + the binary;
-#     keeps ~/.patelebot):  curl -sSL .../install.sh | sh -s -- --uninstall
-#   * Windows is not supported — run patelebot under WSL2 and use the
+#     keeps ~/.patele):  curl -sSL .../install.sh | sh -s -- --uninstall
+#   * Windows is not supported — run patele under WSL2 and use the
 #     linux-x64 binary (POSIX signals, unix sockets and filesystem
 #     watches are foundational; tmux is not — the default session
 #     protocol needs no PTY).
 #
 # Usage:
-#   curl -sSL https://raw.githubusercontent.com/firstintent/patelebot/main/install.sh | sh
+#   curl -sSL https://raw.githubusercontent.com/firstintent/patele/main/install.sh | sh
 
 set -eu
 
-REPO="${PATELEBOT_REPO:-firstintent/patelebot}"
+REPO="${PATELE_REPO:-firstintent/patele}"
 
 # ---- install location: ONE ladder, shared by every install mode ----
 #
 # The failure this prevents: two install modes that each pick their own
-# destination leave two patelebot binaries, and whichever sorts first on PATH wins
+# destination leave two patele binaries, and whichever sorts first on PATH wins
 # — so "I rebuilt and it still misbehaves" becomes unfalsifiable (a real
 # incident: a repo build, a stale `cargo/bin` copy, and a dangling symlink, all
-# named patelebot).
+# named patele).
 #
-# Ladder: explicit override → wherever patelebot ALREADY lives (if we can write
+# Ladder: explicit override → wherever patele ALREADY lives (if we can write
 # there) → the default. Landing on the existing copy is what keeps an upgrade
 # from ever creating a second one.
 #
@@ -66,11 +66,11 @@ canonical_bin() {
 }
 
 resolve_install_dir() {
-    if [ -n "${PATELEBOT_INSTALL_DIR:-}" ]; then
-        printf '%s\n' "$PATELEBOT_INSTALL_DIR"
+    if [ -n "${PATELE_INSTALL_DIR:-}" ]; then
+        printf '%s\n' "$PATELE_INSTALL_DIR"
         return 0
     fi
-    _existing="$(command -v patelebot 2>/dev/null || true)"
+    _existing="$(command -v patele 2>/dev/null || true)"
     if [ -n "$_existing" ]; then
         _resolved="$(canonical_bin "$_existing" || true)"
         _dir="${_resolved%/*}"
@@ -87,7 +87,7 @@ resolve_install_dir() {
     printf '%s\n' "$HOME/.local/bin"
 }
 
-# Name any OTHER patelebot on PATH after installing.
+# Name any OTHER patele on PATH after installing.
 #
 # This is the failure that cost real debugging time: a second copy earlier on
 # PATH keeps winning, so an upgrade looks like it did nothing and "I rebuilt and
@@ -100,8 +100,8 @@ warn_shadow_copies() {
     IFS=:
     for _dir in $PATH; do
         [ -n "$_dir" ] || _dir="."
-        [ -x "$_dir/patelebot" ] || continue
-        _cand="$(canonical_bin "$_dir/patelebot" || true)"
+        [ -x "$_dir/patele" ] || continue
+        _cand="$(canonical_bin "$_dir/patele" || true)"
         [ -n "$_cand" ] || continue
         [ "$_cand" = "$_installed" ] && continue
         case ":$_shadows:" in
@@ -112,7 +112,7 @@ warn_shadow_copies() {
     IFS="$_oldifs"
     [ -n "$_shadows" ] || return 0
 
-    warn "Other patelebot binaries are on your PATH:"
+    warn "Other patele binaries are on your PATH:"
     _oldifs="$IFS"
     IFS=:
     for _s in $_shadows; do
@@ -122,11 +122,11 @@ warn_shadow_copies() {
     printf '    Whichever comes first on PATH is the one you actually run, so an\n'
     printf '    upgrade can look like it did nothing. Remove the stale ones, or\n'
     printf '    reinstall over the one you keep:\n\n'
-    printf '      PATELEBOT_INSTALL_DIR=<dir> sh install.sh\n\n'
-    printf '    Confirm which one wins with:  command -v patelebot\n'
+    printf '      PATELE_INSTALL_DIR=<dir> sh install.sh\n\n'
+    printf '    Confirm which one wins with:  command -v patele\n'
 }
 
-INSTALL_DIR="${PATELEBOT_INSTALL_DIR:-$(resolve_install_dir)}"
+INSTALL_DIR="${PATELE_INSTALL_DIR:-$(resolve_install_dir)}"
 
 # ---- pretty output helpers (no color when not a TTY) ----
 if [ -t 1 ]; then
@@ -178,7 +178,7 @@ detect_target() {
         *)
             err "unsupported platform: $_os-$_arch"
             err "Supported: linux-x86_64, linux-aarch64, darwin-arm64, darwin-x86_64."
-            err "Workaround: cargo install --git https://github.com/$REPO patelebot-cli"
+            err "Workaround: cargo install --git https://github.com/$REPO patele-cli"
             exit 1
             ;;
     esac
@@ -219,8 +219,8 @@ detect_sha256() {
 
 # ---- resolve tag: env override → HTML redirect (primary) → GH API (fallback) ----
 resolve_tag() {
-    if [ -n "${PATELEBOT_VERSION:-}" ]; then
-        TAG="$PATELEBOT_VERSION"
+    if [ -n "${PATELE_VERSION:-}" ]; then
+        TAG="$PATELE_VERSION"
         info "Using pinned version: $TAG"
         return
     fi
@@ -242,7 +242,7 @@ resolve_tag() {
     _tmp="$(mktemp)"
     if ! download "$_api" "$_tmp"; then
         err "failed to query GitHub API: $_api"
-        err "Override: PATELEBOT_VERSION=<tag> sh install.sh"
+        err "Override: PATELE_VERSION=<tag> sh install.sh"
         exit 1
     fi
     # POSIX grep + sed (no jq dependency).
@@ -250,41 +250,41 @@ resolve_tag() {
     rm -f "$_tmp"
     if [ -z "$TAG" ]; then
         err "could not parse tag_name from GitHub API response"
-        err "Override: PATELEBOT_VERSION=<tag> sh install.sh"
+        err "Override: PATELE_VERSION=<tag> sh install.sh"
         exit 1
     fi
     info "Latest release (via API fallback): $TAG"
 }
 
-# ---- post-install (v0.9.7): patelebot self-manages the daemon via
-#      `patelebot daemon start` (setsid pid-detach). systemd / launchd are
+# ---- post-install (v0.9.7): patele self-manages the daemon via
+#      `patele daemon start` (setsid pid-detach). systemd / launchd are
 #      retired: no unit generation here. On an upgrade from a legacy-managed
-#      box we launch `patelebot daemon start`, whose one-time takeover migrates
+#      box we launch `patele daemon start`, whose one-time takeover migrates
 #      the old unit and restores the service; a fresh install only prints the
 #      next step unless explicitly asked to start. ----
 
 daemon_running() {
-    command -v pgrep >/dev/null 2>&1 && pgrep -f "patelebot start" >/dev/null 2>&1
+    command -v pgrep >/dev/null 2>&1 && pgrep -f "patele start" >/dev/null 2>&1
 }
 
 # True if this box carries a pre-0.9.7 installer-written service unit
 # (systemd --user or launchd). Detection only — the actual disable+remove
-# lives in `patelebot daemon start`'s Rust takeover (single implementation).
+# lives in `patele daemon start`'s Rust takeover (single implementation).
 legacy_service_present() {
-    _unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/patelebot.service"
-    _plist="$HOME/Library/LaunchAgents/com.firstintent.patelebot.plist"
+    _unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/patele.service"
+    _plist="$HOME/Library/LaunchAgents/com.firstintent.patele.plist"
     [ -f "$_unit" ] || [ -f "$_plist" ]
 }
 
-# Bring the daemon up via the self-managed launcher, then poll `patelebot
+# Bring the daemon up via the self-managed launcher, then poll `patele
 # status` for the web URL (up to ~20s) and print it. $1 = binary path.
 start_daemon() {
     _bin="$1"
-    info "Starting the patelebot daemon (self-managed; log: ~/.patelebot/daemon.log)..."
+    info "Starting the patele daemon (self-managed; log: ~/.patele/daemon.log)..."
     # `daemon start` runs the legacy-unit takeover, detaches (setsid), and
     # blocks until the daemon is ready — so status below sees a live socket.
     "$_bin" daemon start || {
-        warn "\`patelebot daemon start\` did not report success; check: patelebot daemon status"
+        warn "\`patele daemon start\` did not report success; check: patele daemon status"
         return 0
     }
     _i=0
@@ -296,47 +296,47 @@ start_daemon() {
         sleep 1
         _i=$((_i + 1))
     done
-    printf '\n%s==>%s %spatelebot is up.%s\n\n' "$BOLD" "$RESET" "$GREEN" "$RESET"
-    printf '    Restart it with:  patelebot daemon restart\n'
-    printf '    Stop it with:     patelebot daemon stop\n\n'
+    printf '\n%s==>%s %spatele is up.%s\n\n' "$BOLD" "$RESET" "$GREEN" "$RESET"
+    printf '    Restart it with:  patele daemon restart\n'
+    printf '    Stop it with:     patele daemon stop\n\n'
     if [ -n "$_url" ]; then
         printf '    Open the web console to configure Telegram and add projects:\n\n'
         printf '      %s\n\n' "$_url"
     else
-        warn "daemon did not report a web URL within 20s; check it with: patelebot status"
+        warn "daemon did not report a web URL within 20s; check it with: patele status"
     fi
 }
 
-# Write the install-channel marker (~/.patelebot/install-channel) so
-# `patelebot update` / `patelebot status` / doctor detect the standalone channel
+# Write the install-channel marker (~/.patele/install-channel) so
+# `patele update` / `patele status` / doctor detect the standalone channel
 # authoritatively (the ~/.local/bin path heuristic is only the fallback).
-# Best-effort: a failure here never fails the install. Honors PATELEBOT_HOME.
+# Best-effort: a failure here never fails the install. Honors PATELE_HOME.
 write_install_marker() {
     _tag="$1"
-    _home="${PATELEBOT_HOME:-$HOME/.patelebot}"
+    _home="${PATELE_HOME:-$HOME/.patele}"
     _now="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo '')"
     mkdir -p "$_home" 2>/dev/null || return 0
     printf '{\n  "channel": "standalone",\n  "tag": "%s",\n  "bin": "%s",\n  "installed_at": "%s"\n}\n' \
-        "$_tag" "$INSTALL_DIR/patelebot" "$_now" > "$_home/install-channel" 2>/dev/null || true
+        "$_tag" "$INSTALL_DIR/patele" "$_now" > "$_home/install-channel" 2>/dev/null || true
 }
 
 # Print the fresh-install next step without launching (装包 ≠ 启服).
 print_start_hint() {
     info "Installed. Start the daemon when ready:"
-    printf '      patelebot daemon start        # background (setsid); prints the web URL\n'
-    printf '      patelebot daemon status       # health, pid, version\n'
-    printf '      patelebot daemon logs -f      # follow ~/.patelebot/daemon.log\n'
+    printf '      patele daemon start        # background (setsid); prints the web URL\n'
+    printf '      patele daemon status       # health, pid, version\n'
+    printf '      patele daemon logs -f      # follow ~/.patele/daemon.log\n'
 }
 
 post_install() {
     _bin="$1"
-    _action="${PATELEBOT_POST_INSTALL:-}"
+    _action="${PATELE_POST_INSTALL:-}"
 
     # `none` → detect + print only, never launch.
     if [ "$_action" = "none" ] || [ "$_action" = "skip" ]; then
         if legacy_service_present; then
-            warn "A legacy systemd/launchd patelebot unit is present. systemd/launchd management"
-            warn "is retired — migrate on your next start:  patelebot daemon start  (auto-takeover)."
+            warn "A legacy systemd/launchd patele unit is present. systemd/launchd management"
+            warn "is retired — migrate on your next start:  patele daemon start  (auto-takeover)."
         fi
         print_start_hint
         return 0
@@ -357,7 +357,7 @@ post_install() {
     # Fresh install, no explicit request: offer to start (interactive) or
     # just print the hint (non-interactive / CI).
     if [ -r /dev/tty ]; then
-        printf '\n%s==>%s Start the patelebot daemon now? [Y/n] ' "$BOLD" "$RESET"
+        printf '\n%s==>%s Start the patele daemon now? [Y/n] ' "$BOLD" "$RESET"
         read -r _reply </dev/tty || _reply=""
         case "$_reply" in
             [Nn]*) print_start_hint ;;
@@ -369,18 +369,18 @@ post_install() {
 }
 
 # ---- uninstall: stop the daemon, remove any legacy service unit + the
-#      binary. State (~/.patelebot) is kept — remove it manually for a purge. ----
+#      binary. State (~/.patele) is kept — remove it manually for a purge. ----
 do_uninstall() {
-    _unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/patelebot.service"
-    _label="com.firstintent.patelebot"
+    _unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/patele.service"
+    _label="com.firstintent.patele"
     _plist="$HOME/Library/LaunchAgents/$_label.plist"
-    if [ -x "$INSTALL_DIR/patelebot" ]; then
+    if [ -x "$INSTALL_DIR/patele" ]; then
         # Graceful stop of a self-managed (pid-detach) daemon.
-        "$INSTALL_DIR/patelebot" daemon stop >/dev/null 2>&1 || true
+        "$INSTALL_DIR/patele" daemon stop >/dev/null 2>&1 || true
     fi
     # Sweep any pre-0.9.7 service unit left behind (retired mechanism).
     if [ -f "$_unit" ]; then
-        systemctl --user disable --now patelebot.service >/dev/null 2>&1 || true
+        systemctl --user disable --now patele.service >/dev/null 2>&1 || true
         systemctl --user daemon-reload >/dev/null 2>&1 || true
         rm -f "$_unit"
         info "Removed legacy service unit: $_unit"
@@ -390,13 +390,13 @@ do_uninstall() {
         rm -f "$_plist"
         info "Removed legacy launchd agent: $_plist"
     fi
-    if [ -x "$INSTALL_DIR/patelebot" ]; then
-        rm -f "$INSTALL_DIR/patelebot"
-        info "Removed binary: $INSTALL_DIR/patelebot"
+    if [ -x "$INSTALL_DIR/patele" ]; then
+        rm -f "$INSTALL_DIR/patele"
+        info "Removed binary: $INSTALL_DIR/patele"
     else
-        info "No binary at $INSTALL_DIR/patelebot."
+        info "No binary at $INSTALL_DIR/patele."
     fi
-    info "Kept: ~/.patelebot (config, secrets, state) and per-project .patelebot/ — delete manually for a full purge."
+    info "Kept: ~/.patele (config, secrets, state) and per-project .patele/ — delete manually for a full purge."
     exit 0
 }
 
@@ -408,7 +408,7 @@ main() {
         --print-install-dir) printf '%s\n' "$INSTALL_DIR"; exit 0 ;;
         --uninstall|uninstall) do_uninstall ;;
     esac
-    if [ -n "${PATELEBOT_UNINSTALL:-}" ]; then do_uninstall; fi
+    if [ -n "${PATELE_UNINSTALL:-}" ]; then do_uninstall; fi
     need_cmd uname
     need_cmd tar
     need_cmd mktemp
@@ -419,20 +419,20 @@ main() {
     detect_sha256
     resolve_tag
 
-    # Short-circuit if already at TAG (PATELEBOT_FORCE=1 to bypass).
-    # `patelebot --version` may print either `patelebot 0.6.8` or `0.6.8`; the
+    # Short-circuit if already at TAG (PATELE_FORCE=1 to bypass).
+    # `patele --version` may print either `patele 0.6.8` or `0.6.8`; the
     # release TAG may be `v0.6.8` — compare against both forms.
-    if [ -z "${PATELEBOT_FORCE:-}" ] && command -v patelebot >/dev/null 2>&1; then
-        _current="$(patelebot --version 2>/dev/null | awk 'NR==1{print $NF}')"
+    if [ -z "${PATELE_FORCE:-}" ] && command -v patele >/dev/null 2>&1; then
+        _current="$(patele --version 2>/dev/null | awk 'NR==1{print $NF}')"
         _tag_no_v="${TAG#v}"
         if [ -n "$_current" ] && { [ "$_current" = "$TAG" ] || [ "$_current" = "$_tag_no_v" ]; }; then
             info "Already at $TAG; nothing to do."
-            info "(Set PATELEBOT_FORCE=1 to reinstall anyway.)"
+            info "(Set PATELE_FORCE=1 to reinstall anyway.)"
             exit 0
         fi
     fi
 
-    _asset="patelebot-${TAG}-${SUFFIX}.${EXT}"
+    _asset="patele-${TAG}-${SUFFIX}.${EXT}"
     _base="https://github.com/${REPO}/releases/download/${TAG}"
     _url="${_base}/${_asset}"
     _sums_url="${_base}/SHA256SUMS"
@@ -474,10 +474,10 @@ main() {
 
     info "Extracting..."
     tar -xzf "$_tmp/$_asset" -C "$_tmp"
-    # Archive layout: patelebot-<tag>-<suffix>/patelebot
-    _extracted="$_tmp/patelebot-${TAG}-${SUFFIX}/patelebot"
+    # Archive layout: patele-<tag>-<suffix>/patele
+    _extracted="$_tmp/patele-${TAG}-${SUFFIX}/patele"
     if [ ! -f "$_extracted" ]; then
-        err "archive layout unexpected — patelebot binary not found at $_extracted"
+        err "archive layout unexpected — patele binary not found at $_extracted"
         exit 1
     fi
 
@@ -485,29 +485,29 @@ main() {
 
     # Warn if the daemon is currently running — the new binary won't be
     # picked up until the supervisor is cycled onto it. `post_install` below
-    # does exactly that (`patelebot daemon start`/`restart`) when it detects a
+    # does exactly that (`patele daemon start`/`restart`) when it detects a
     # running or legacy-managed daemon; this is just an early heads-up.
-    # `pgrep -f "patelebot start"` matches the argv (not just the comm name),
+    # `pgrep -f "patele start"` matches the argv (not just the comm name),
     # so it won't false-positive on the installer's own shell children.
-    if command -v pgrep >/dev/null 2>&1 && pgrep -f "patelebot start" >/dev/null 2>&1; then
-        warn "patelebot daemon is running; it will be restarted onto the new binary below."
+    if command -v pgrep >/dev/null 2>&1 && pgrep -f "patele start" >/dev/null 2>&1; then
+        warn "patele daemon is running; it will be restarted onto the new binary below."
     fi
 
-    mv "$_extracted" "$INSTALL_DIR/patelebot"
-    chmod +x "$INSTALL_DIR/patelebot"
+    mv "$_extracted" "$INSTALL_DIR/patele"
+    chmod +x "$INSTALL_DIR/patele"
     write_install_marker "$TAG"
-    info "${GREEN}Installed:${RESET} $INSTALL_DIR/patelebot ($TAG)"
+    info "${GREEN}Installed:${RESET} $INSTALL_DIR/patele ($TAG)"
 
     # Say WHY this directory, when it isn't the documented default and the user
     # didn't ask for it: landing on an existing install is what keeps a second
     # binary from appearing, but silently writing somewhere unexpected is its own
     # kind of surprise.
-    if [ -z "${PATELEBOT_INSTALL_DIR:-}" ] && [ "$INSTALL_DIR" != "$HOME/.local/bin" ]; then
+    if [ -z "${PATELE_INSTALL_DIR:-}" ] && [ "$INSTALL_DIR" != "$HOME/.local/bin" ]; then
         info "Updated your existing install in place (not the $HOME/.local/bin default)."
-        printf '    Install elsewhere with:  PATELEBOT_INSTALL_DIR=<dir> sh install.sh\n'
+        printf '    Install elsewhere with:  PATELE_INSTALL_DIR=<dir> sh install.sh\n'
     fi
 
-    warn_shadow_copies "$INSTALL_DIR/patelebot"
+    warn_shadow_copies "$INSTALL_DIR/patele"
 
     # ---- PATH hint ----
     case ":$PATH:" in
@@ -524,16 +524,16 @@ main() {
     # ---- macOS Gatekeeper hint ----
     if [ "$(uname -s)" = "Darwin" ]; then
         warn "macOS users: if Gatekeeper blocks the binary on first run, allow it with:"
-        printf '      xattr -d com.apple.quarantine %s/patelebot\n' "$INSTALL_DIR"
+        printf '      xattr -d com.apple.quarantine %s/patele\n' "$INSTALL_DIR"
     fi
 
     # ---- version probe (informational; non-fatal if not yet on PATH) ----
-    if command -v patelebot >/dev/null 2>&1; then
+    if command -v patele >/dev/null 2>&1; then
         info "Version:"
-        patelebot --version || true
+        patele --version || true
     fi
 
-    post_install "$INSTALL_DIR/patelebot"
+    post_install "$INSTALL_DIR/patele"
 }
 
 main "$@"

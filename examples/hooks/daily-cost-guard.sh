@@ -1,8 +1,8 @@
 #!/bin/sh
 # pre-agent policy: deny new hires once today's spend is already past a ceiling.
 #
-# Install:  cp examples/hooks/daily-cost-guard.sh <project>/.patelebot/hooks/pre-agent
-#           chmod +x <project>/.patelebot/hooks/pre-agent
+# Install:  cp examples/hooks/daily-cost-guard.sh <project>/.patele/hooks/pre-agent
+#           chmod +x <project>/.patele/hooks/pre-agent
 # Contract: stdin = one JSON line of facts (caller, request, counts);
 #           exit 0 = allow, exit 2 = deny with stderr as the reason.
 #           Edit the ceiling below — it takes effect on the next call.

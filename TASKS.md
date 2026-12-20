@@ -1,13 +1,13 @@
-# patelebot 精简版 —— Agent 可执行任务清单（TASKS）
+# patele 精简版 —— Agent 可执行任务清单（TASKS）
 
 > 配套文档：`target.md`（目标/范围/功能对等矩阵/风险）、`LEDGER.md`（进度台账）。
 > 用途：把剩余工作拆成**可独立派给 agent 的任务卡**；每张卡都有唯一 ID、前置依赖、改动范围、**可复制执行的验收命令与期望输出**。
-> 目标项目：`/home/f/tmp/tmp/pibot/patelebot`（已确认命名）。
+> 目标项目：`/home/f/tmp/tmp/pibot/patele`（已确认命名）。
 > 参考项目（只读）：`/home/f/tmp/tmp/pibot/ccteam`；基线快照：`/home/f/tmp/tmp/pibot/.baseline`。
 > 通用构建前缀：
 > ```bash
 > export CARGO_TARGET_DIR=/home/f/tmp/tmp/pibot/.shared-target
-> cd /home/f/tmp/tmp/pibot/patelebot
+> cd /home/f/tmp/tmp/pibot/patele
 > ```
 
 ---
@@ -28,7 +28,7 @@
 
 ### 0.3 禁止事项（反作弊铁律）
 - 不得新增 `#[ignore]`、`todo!()`、`unimplemented!()`、`#[allow(dead_code)]`、`#[cfg(never)]` 或注释代码来「通过」；
-- 不得只跑单个 filter 就宣称 crate 通过（必须整包/`--lib` 全量，`patelebot-cli` 需 `--bin patelebot` 或整包）；
+- 不得只跑单个 filter 就宣称 crate 通过（必须整包/`--lib` 全量，`patele-cli` 需 `--bin patele` 或整包）；
 - 不得改断言去迎合错误行为（只有需求变更才可改，且须在台账标注「需求变更点」）；
 - 不得用 `cargo check` 代替 `cargo test` 报「全绿」；
 - 不得把合法路径/数据当残留删除：**测试 fixture 中的模型 ID（如 `claude-opus-4-8`）、项目 `.claude/agents/` 与 `.claude/skills/` 路径字符串、`mock.rs` 注释、`"vendor": "future"` 探针** 是白名单；
@@ -41,7 +41,7 @@ cargo check -q --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo doc -q --workspace --no-deps
 cargo test -q --workspace --no-fail-fast
-(cd crates/patelebot-web/web && npx tsc -b && npx vitest run)
+(cd crates/patele-web/web && npx tsc -b && npx vitest run)
 ```
 期望：全部 exit=0；测试输出无 `FAILED`；记录 passed/failed/ignored 总数。
 
@@ -105,7 +105,7 @@ grep -rl --binary-files=text -iE "claude|codex|opencode|grok|kimi|dsh_|antigravi
 ### T-I2 清理 `README.md` 与 `README.zh-CN.md`
 - **前置**：无。
 - **改动范围**：`README.md`、`README.zh-CN.md`（各 8 处）。
-- **动作**：只写 pi + Telegram + Web 控制台；删除 Slack/飞书/其它 CLI 章节与示例；保留核心原则（单二进制、本地守护、复用本机订阅、无中介大模型、不注入隐藏提示词、不要求换 IDE/装 App）；更新安装/快速开始命令（`patelebot daemon start` 等）。
+- **动作**：只写 pi + Telegram + Web 控制台；删除 Slack/飞书/其它 CLI 章节与示例；保留核心原则（单二进制、本地守护、复用本机订阅、无中介大模型、不注入隐藏提示词、不要求换 IDE/装 App）；更新安装/快速开始命令（`patele daemon start` 等）。
 - **验收命令**：
   ```bash
   grep -niE "claude|codex|grok|opencode|kimi|dsh_|antigravity|slack|lark|feishu|discord" README.md README.zh-CN.md
@@ -159,12 +159,12 @@ grep -rl --binary-files=text -iE "claude|codex|opencode|grok|kimi|dsh_|antigravi
 
 ### T-I9 `dsh-plugins/` 处置（需先确认去留）
 - **前置**：用户确认 `dsh-plugins/` 去留（默认：整体删除）。
-- **改动范围**：`dsh-plugins/patelebot-ui/`、`dsh-plugins/engine-packages/`、`dsh-plugins/pack-assets.sh`；若删除则同步 `Makefile`/CI/脚本引用。
+- **改动范围**：`dsh-plugins/patele-ui/`、`dsh-plugins/engine-packages/`、`dsh-plugins/pack-assets.sh`；若删除则同步 `Makefile`/CI/脚本引用。
 - **动作**：删除整目录与全部引用；确保 `cargo check --workspace --all-targets` 与 `make build` 不依赖它。
 - **验收命令**：
   ```bash
   ls dsh-plugins 2>/dev/null || echo "removed"
-  grep -rn "dsh-plugins\|patelebot-ui" --exclude-dir=target --exclude-dir=.baseline . | grep -v '^\./\.git' | head
+  grep -rn "dsh-plugins\|patele-ui" --exclude-dir=target --exclude-dir=.baseline . | grep -v '^\./\.git' | head
   ```
 - **期望输出**：`removed` 或确认保留策略；无构建脚本引用残留。
 
@@ -172,7 +172,7 @@ grep -rl --binary-files=text -iE "claude|codex|opencode|grok|kimi|dsh_|antigravi
 - **前置**：T-I1~T-I8 完成。
 - **改动范围**：新增 `docs/pi-only-contract.md`、`docs/feature-parity-matrix.md`。
 - **动作**：
-  - 契约文档：6 个 MCP 工具名/参数、Telegram 斜杠命令、环境变量（仅 `PATELEBOT_PI_BIN`）、配置项、保留的 REST/OpenAPI 端点、`daemon` 命令与 v0.14.0 契约；与代码逐项核对。
+  - 契约文档：6 个 MCP 工具名/参数、Telegram 斜杠命令、环境变量（仅 `PATELE_PI_BIN`）、配置项、保留的 REST/OpenAPI 端点、`daemon` 命令与 v0.14.0 契约；与代码逐项核对。
   - 对等矩阵：按 `target.md` §2 成表，行 = 原功能 → 保留/删除/改造 → 验收命令/测试锚点 → 当前状态（含证据）。
 - **验收命令**：
   ```bash
@@ -187,40 +187,40 @@ grep -rl --binary-files=text -iE "claude|codex|opencode|grok|kimi|dsh_|antigravi
 
 ### T-M1 旧 home 目录迁移/兼容
 - **前置**：迁移策略确认（默认：检测旧目录 + 告警 + 迁移命令）。
-- **改动范围**：`crates/patelebot-core/src/paths.rs`、`migration.rs`、`crates/patelebot-cli/src/doctor.rs`、`scripts/migrate_ccteam_home.py`（或新增 `patelebot` 迁移脚本/命令）。
+- **改动范围**：`crates/patele-core/src/paths.rs`、`migration.rs`、`crates/patele-cli/src/doctor.rs`、`scripts/migrate_ccteam_home.py`（或新增 `patele` 迁移脚本/命令）。
 - **动作**：检测旧 `~/.ccteam`（或旧环境变量）存在且新 home 不存在时：提供明确迁移命令或自动迁移（幂等），至少 `doctor` 输出可操作告警；迁移覆盖 `config.yaml`、`secrets/`、`state/`、`projects` 等已核实布局。
 - **验收命令**：
   ```bash
-  cargo test -q -p patelebot-core --lib migration
-  cargo test -q -p patelebot-cli --no-fail-fast
+  cargo test -q -p patele-core --lib migration
+  cargo test -q -p patele-cli --no-fail-fast
   ```
   并新增 fixture 测试（临时 `HOME` 下造旧目录 → 运行迁移/doctor → 断言新路径有数据、幂等、无 panic）。
 - **期望输出**：新用例绿；迁移 2 次结果一致（幂等）。
 
 ### T-M2 旧配置/状态中的已删字段容错
 - **前置**：无（可与 T-M1 并行）。
-- **改动范围**：`crates/patelebot-core/src/config.rs`、`queries.rs`、`crates/patelebot-im/src/credentials.rs`、`acl.rs`（以及 `im_config` 相关 schema）。
+- **改动范围**：`crates/patele-core/src/config.rs`、`queries.rs`、`crates/patele-im/src/credentials.rs`、`acl.rs`（以及 `im_config` 相关 schema）。
 - **动作**：旧 `config.yaml`/`state.json`/`im-credentials.json` 含 `claude_account`、多 vendor budget/pricing、Slack/Lark/Discord 字段时：`serde` 忽略未知字段或显式告警；读取不 panic、不静默丢关键配置；`doctor` 输出迁移/告警提示。
 - **验收命令**：
   ```bash
-  cargo test -q -p patelebot-core --no-fail-fast
-  cargo test -q -p patelebot-im --no-fail-fast
+  cargo test -q -p patele-core --no-fail-fast
+  cargo test -q -p patele-im --no-fail-fast
   ```
   并新增「旧字段 fixture 加载」测试。
 - **期望输出**：0 failed；新增 fixture 测试覆盖「不 panic + 有告警/可继续」。
 
 ### T-M3 旧历史数据兼容（turns/progress）
 - **前置**：无。
-- **改动范围**：会话/历史读取路径（`patelebot-core` 的 queries/transcript/progress 相关；`patelebot-im` gateway 历史读取）。
+- **改动范围**：会话/历史读取路径（`patele-core` 的 queries/transcript/progress 相关；`patele-im` gateway 历史读取）。
 - **动作**：旧 `turns.jsonl`/`progress.jsonl` 含非 pi vendor 记录时按「忽略未知 vendor 或只读标注」处理，不崩溃、不中止会话恢复。
-- **验收命令**：新增 fixture 测试 + `cargo test -q -p patelebot-core -p patelebot-im --no-fail-fast`
+- **验收命令**：新增 fixture 测试 + `cargo test -q -p patele-core -p patele-im --no-fail-fast`
 - **期望输出**：0 failed。
 
 ### T-M4 迁移说明与 breaking change 文档
 - **前置**：T-M1~T-M3 设计与实现完成。
 - **改动范围**：新增 `docs/migration.md`（或并入 `docs/pi-only-contract.md`），更新 `README*.md` 升级章节。
-- **动作**：列出：删除的 agent/通道/DSH 功能、被忽略/迁移的配置字段、环境变量变更（仅 `PATELEBOT_PI_BIN`）、home 目录变更与迁移步骤、回滚步骤。
-- **验收命令**：`test -f docs/migration.md && grep -c "PATELEBOT_PI_BIN" docs/migration.md`
+- **动作**：列出：删除的 agent/通道/DSH 功能、被忽略/迁移的配置字段、环境变量变更（仅 `PATELE_PI_BIN`）、home 目录变更与迁移步骤、回滚步骤。
+- **验收命令**：`test -f docs/migration.md && grep -c "PATELE_PI_BIN" docs/migration.md`
 - **期望输出**：文件存在且包含上述条目。
 
 ---
@@ -229,38 +229,38 @@ grep -rl --binary-files=text -iE "claude|codex|opencode|grok|kimi|dsh_|antigravi
 
 ### T-T1 Pi 连接与会话补测
 - **前置**：无。
-- **改动范围**：`crates/patelebot-harness/tests/`、`crates/patelebot-harness/src/execution/pi_rpc/` 内联测试。
-- **动作**：补齐并验证：本机检测、spawn/resume、流式事件、取消、超时、错误路径（路径为空/二进制缺失返回 `Err` 不 panic）、`PATELEBOT_PI_BIN` 覆盖。
-- **验收命令**：`cargo test -q -p patelebot-harness --no-fail-fast`
+- **改动范围**：`crates/patele-harness/tests/`、`crates/patele-harness/src/execution/pi_rpc/` 内联测试。
+- **动作**：补齐并验证：本机检测、spawn/resume、流式事件、取消、超时、错误路径（路径为空/二进制缺失返回 `Err` 不 panic）、`PATELE_PI_BIN` 覆盖。
+- **验收命令**：`cargo test -q -p patele-harness --no-fail-fast`
 - **期望输出**：0 failed，新增用例名入台账。
 
 ### T-T2 Telegram 收发、错误路径与端到端
 - **前置**：无。
-- **改动范围**：`crates/patelebot-im/src/transport/providers/telegram.rs` 单测、`crates/patelebot-im/tests/`（新增 `e2e_telegram_manages_pi_session` 或等价名）。
+- **改动范围**：`crates/patele-im/src/transport/providers/telegram.rs` 单测、`crates/patele-im/tests/`（新增 `e2e_telegram_manages_pi_session` 或等价名）。
 - **动作**：覆盖配置校验、收发消息、命令、会话映射、通知、错误处理、重试/限流；mock transport e2e 跑「建会话→发任务→流式→审批→停」。
 - **验收命令**：
   ```bash
-  cargo test -q -p patelebot-im --no-fail-fast
+  cargo test -q -p patele-im --no-fail-fast
   # 连跑 2 次确认不 flaky
   ```
 - **期望输出**：两次均 0 failed；e2e 用例存在于测试输出。
 
 ### T-T3 Web 控制台关键流程回归
 - **前置**：无。
-- **改动范围**：`crates/patelebot-web/tests/`、`crates/patelebot-web/web/src/**/*.test.*`。
+- **改动范围**：`crates/patele-web/tests/`、`crates/patele-web/web/src/**/*.test.*`。
 - **动作**：确认并留存证据：认证/权限、`im_config` Telegram-only、`sessions_api`、`status`/`usage`、`openapi` 快照、路径穿越/鉴权红线不降级。
 - **验收命令**：
   ```bash
-  cargo test -q -p patelebot-web --no-fail-fast
-  (cd crates/patelebot-web/web && npx tsc -b && npx vitest run)
+  cargo test -q -p patele-web --no-fail-fast
+  (cd crates/patele-web/web && npx tsc -b && npx vitest run)
   ```
 - **期望输出**：Rust 0 failed；tsc 0 error；vitest 0 failed；计数入台账。
 
 ### T-T4 配置迁移 fixture 测试
 - **前置**：T-M1~T-M3 至少一项完成。
-- **改动范围**：新增测试文件（如 `crates/patelebot-core/tests/migration_compat_test.rs`、`crates/patelebot-cli/tests/*migration*`）。
+- **改动范围**：新增测试文件（如 `crates/patele-core/tests/migration_compat_test.rs`、`crates/patele-cli/tests/*migration*`）。
 - **动作**：构造旧 home/旧配置/旧历史数据 fixture，断言不 panic、有告警/迁移报告、幂等。
-- **验收命令**：`cargo test -q -p patelebot-core -p patelebot-cli --no-fail-fast`
+- **验收命令**：`cargo test -q -p patele-core -p patele-cli --no-fail-fast`
 - **期望输出**：0 failed。
 
 ### T-T5 单二进制构建与冒烟
@@ -268,13 +268,13 @@ grep -rl --binary-files=text -iE "claude|codex|opencode|grok|kimi|dsh_|antigravi
 - **改动范围**：无代码变更（验证任务）；产出 `/tmp/binary_smoke.log`。
 - **动作**：
   ```bash
-  cargo build --release -p patelebot-cli
-  ./target/release/patelebot --version
-  ./target/release/patelebot doctor
-  ./target/release/patelebot --help
+  cargo build --release -p patele-cli
+  ./target/release/patele --version
+  ./target/release/patele doctor
+  ./target/release/patele --help
   ```
   另验证 `daemon start`（临时 HOME）→ `daemon status` → `daemon restart` → `daemon stop`。
-- **验收命令/期望**：所有命令 exit=0；`doctor` 输出只提 pi；`--help` 无 relay/dsh；`daemon` 生命周期正常。注意：`CARGO_TARGET_DIR` 重定向时产物在 `$CARGO_TARGET_DIR/release/patelebot`。
+- **验收命令/期望**：所有命令 exit=0；`doctor` 输出只提 pi；`--help` 无 relay/dsh；`daemon` 生命周期正常。注意：`CARGO_TARGET_DIR` 重定向时产物在 `$CARGO_TARGET_DIR/release/patele`。
 
 ### T-T6 残留审计与反作弊审计
 - **前置**：Wave 1/2 完成。
@@ -296,51 +296,51 @@ grep -rl --binary-files=text -iE "claude|codex|opencode|grok|kimi|dsh_|antigravi
 > 前置：建议先完成 Wave 3 的 T-T2（已有 mock e2e 基础设施）；H 是**产品价值层**，不是删代码。
 
 ### T-H1 会话生命周期命令
-- **改动范围**：`crates/patelebot-im/src/gateway.rs`（及命令解析所在模块）、`crates/patelebot-im/tests/`。
+- **改动范围**：`crates/patele-im/src/gateway.rs`（及命令解析所在模块）、`crates/patele-im/tests/`。
 - **动作**：实现并测试 `/new`（可选 role/model）、`/list`、`/use <sid>`、`/stop`、`/status`。
-- **验收命令**：`cargo test -q -p patelebot-im --no-fail-fast`
-- **期望输出**：每条命令 ≥1 个单测；`/list` 只列 `patelebot-chat-` 前缀会话；0 failed。
+- **验收命令**：`cargo test -q -p patele-im --no-fail-fast`
+- **期望输出**：每条命令 ≥1 个单测；`/list` 只列 `patele-chat-` 前缀会话；0 failed。
 
 ### T-H2 流式进度
-- **改动范围**：`crates/patelebot-im/src/progress_projection.rs`、`gateway.rs`（消息编辑发送路径）。
+- **改动范围**：`crates/patele-im/src/progress_projection.rs`、`gateway.rs`（消息编辑发送路径）。
 - **动作**：pi-rpc 事件 → Telegram 消息编辑；节流合并、超长截断；不向已结束会话泄漏事件。
-- **验收命令**：新增节流单测（50 事件合并 ≤ 约定编辑次数）+ `cargo test -q -p patelebot-im --no-fail-fast`
+- **验收命令**：新增节流单测（50 事件合并 ≤ 约定编辑次数）+ `cargo test -q -p patele-im --no-fail-fast`
 - **期望输出**：新增测试绿；0 failed。
 
 ### T-H3 HITL 审批
-- **改动范围**：`crates/patelebot-im/src/hitl.rs`、`tests/hitl_stream_json_test.rs`（如需改写）。
+- **改动范围**：`crates/patele-im/src/hitl.rs`、`tests/hitl_stream_json_test.rs`（如需改写）。
 - **动作**：pi 权限/工具请求在 Telegram 用 inline keyboard（同意/拒绝/始终）；覆盖 deny 后回传 agent。
-- **验收命令**：`cargo test -q -p patelebot-im --test hitl_stream_json_test` 及整包
+- **验收命令**：`cargo test -q -p patele-im --test hitl_stream_json_test` 及整包
 - **期望输出**：测试绿；存在「拒绝后 agent 收到 deny」断言。
 
 ### T-H4 状态与工具面
-- **改动范围**：`patelebot-im` 工具面/`pi_agent_status` 引用；`/status` 输出。
+- **改动范围**：`patele-im` 工具面/`pi_agent_status` 引用；`/status` 输出。
 - **动作**：`/status` 展示 pi 进程/会话/成本（成本可为 `n/a`）；`pi_agent_status` 在 Telegram 可查。
-- **验收命令**：`grep -rn "pi_agent_status" crates/patelebot-im/src` ≥1 生产引用；相关单测绿。
+- **验收命令**：`grep -rn "pi_agent_status" crates/patele-im/src` ≥1 生产引用；相关单测绿。
 - **期望输出**：≥1 引用 + 单测绿。
 
 ### T-H5 菜单/按钮去 harness 步骤
-- **改动范围**：`crates/patelebot-im/src/gateway.rs` 菜单回调、`crates/patelebot-im/tests/`。
+- **改动范围**：`crates/patele-im/src/gateway.rs` 菜单回调、`crates/patele-im/tests/`。
 - **动作**：菜单直接进 pi；回调数据无 vendor 字段；回调数据快照测试。
-- **验收命令**：`grep -rn "harness" crates/patelebot-im/src/gateway.rs`（菜单相关仅 pi/`—`）；回调快照测试绿。
+- **验收命令**：`grep -rn "harness" crates/patele-im/src/gateway.rs`（菜单相关仅 pi/`—`）；回调快照测试绿。
 - **期望输出**：无多 vendor 回调分支。
 
 ### T-H6 文件收发
 - **改动范围**：`chat_send_file` 在 Telegram 的实现/测试。
 - **动作**：文件发送/接收成功路径 + 大文件/类型限制明确报错路径。
-- **验收命令**：新增/现有相关单测绿；`cargo test -q -p patelebot-im --no-fail-fast`
+- **验收命令**：新增/现有相关单测绿；`cargo test -q -p patele-im --no-fail-fast`
 - **期望输出**：成功与拒绝两路径都有断言。
 
 ### T-H7 无 pi 降级
-- **改动范围**：`patelebot-im` spawn 路径与错误文案。
-- **动作**：`pi` 缺失/PATH 为空时 `/new` 返回可操作错误（含 `PATELEBOT_PI_BIN` 提示），不 panic。
-- **验收命令**：新增 fixture 测试 + `cargo test -q -p patelebot-im --lib`
+- **改动范围**：`patele-im` spawn 路径与错误文案。
+- **动作**：`pi` 缺失/PATH 为空时 `/new` 返回可操作错误（含 `PATELE_PI_BIN` 提示），不 panic。
+- **验收命令**：新增 fixture 测试 + `cargo test -q -p patele-im --lib`
 - **期望输出**：测试绿；无 panic。
 
 ### T-H8 端到端验收
-- **改动范围**：新增 `crates/patelebot-im/tests/e2e_telegram_manages_pi_session.rs`（名固定）。
+- **改动范围**：新增 `crates/patele-im/tests/e2e_telegram_manages_pi_session.rs`（名固定）。
 - **动作**：用 `transport/providers/mock.rs` 驱动 `/new`→任务→流式→审批→`/stop` 全流程。
-- **验收命令**：`cargo test -q -p patelebot-im --test e2e_telegram_manages_pi_session` **连跑 2 次**
+- **验收命令**：`cargo test -q -p patele-im --test e2e_telegram_manages_pi_session` **连跑 2 次**
 - **期望输出**：两次均 0 failed。
 
 ---
@@ -356,7 +356,7 @@ grep -rl --binary-files=text -iE "claude|codex|opencode|grok|kimi|dsh_|antigravi
 - **验收/期望**：输出贴台账；白名单逐条说明；枚举残留 0。
 
 ### T-J3 前端全量
-- **动作**：`cd crates/patelebot-web/web && npx tsc -b && npx vitest run`。
+- **动作**：`cd crates/patele-web/web && npx tsc -b && npx vitest run`。
 - **验收/期望**：0 error / 0 failed；如 `dsh-plugins` 保留则其 vitest 亦绿（如已删除则注明）。
 
 ### T-J4 冒烟（doctor / --help / web 启动 / 迁移 fixture）
@@ -382,18 +382,18 @@ grep -rl --binary-files=text -iE "claude|codex|opencode|grok|kimi|dsh_|antigravi
 > 前置：无（Wave 0–5 已完成）。验收统一执行 `TASKS.md` §0.4 门禁 + 残留审计。
 
 ### T-W6-1 删除死掉的 vendor 专用模块
-- **改动范围**：删除 `crates/patelebot-core/src/{vendor_quota.rs,memory_bridge.rs,plugin_resolution.rs,vendor_compat.rs,transcript_scanner.rs,skill.rs,auto_critic.rs}`、`crates/patelebot-harness/src/vendor_compat.rs`、`crates/patelebot-core/src/templates/memory_bridge_*.md`，同步 `lib.rs` 导出。
+- **改动范围**：删除 `crates/patele-core/src/{vendor_quota.rs,memory_bridge.rs,plugin_resolution.rs,vendor_compat.rs,transcript_scanner.rs,skill.rs,auto_critic.rs}`、`crates/patele-harness/src/vendor_compat.rs`、`crates/patele-core/src/templates/memory_bridge_*.md`，同步 `lib.rs` 导出。
 - **验收命令**：`cargo check -q --workspace --all-targets`
 - **期望输出**：exit 0；`grep -rn "memory_bridge\|plugin_resolution\|transcript_scanner\|vendor_quota::" crates --include=*.rs` = 0（仅迁移兼容白名单除外）。
 
 ### T-W6-2 收口 Web/CLI/配置的 vendor 面
-- **改动范围**：`patelebot-web/src/routes/vendor_quota.rs` + `state.rs`（quota 服务降为恒空列表）；`patelebot-core/src/host_registry.rs` 去 `quota_probe`；`patelebot-core/src/projects.rs` 去 `pre_trust_project`/`write_trust_entry`/settings 清洗；`patelebot-cli/src/commands.rs` 去 scrub/purge hook 步骤与 claude attach 提示；`patelebot-core/src/preferences.rs` 去所有 vendor fallback 键；`state.rs` 去 `claude_session_id`/`claude_pid`；`team.rs` 去 `claude_md_template`；`config.rs` 去 `account_yield_secs`；`execution/progress_bridge.rs` 去 Codex 事件；`model_catalog.rs` 去 pinned 多 vendor effort 阶梯；`patelebot-im/src/hub.rs` 中性化插件文案；`gateway.rs` 删 `DshUpstreamUnready`。
+- **改动范围**：`patele-web/src/routes/vendor_quota.rs` + `state.rs`（quota 服务降为恒空列表）；`patele-core/src/host_registry.rs` 去 `quota_probe`；`patele-core/src/projects.rs` 去 `pre_trust_project`/`write_trust_entry`/settings 清洗；`patele-cli/src/commands.rs` 去 scrub/purge hook 步骤与 claude attach 提示；`patele-core/src/preferences.rs` 去所有 vendor fallback 键；`state.rs` 去 `claude_session_id`/`claude_pid`；`team.rs` 去 `claude_md_template`；`config.rs` 去 `account_yield_secs`；`execution/progress_bridge.rs` 去 Codex 事件；`model_catalog.rs` 去 pinned 多 vendor effort 阶梯；`patele-im/src/hub.rs` 中性化插件文案；`gateway.rs` 删 `DshUpstreamUnready`。
 - **验收命令**：`cargo test -q --workspace --no-fail-fast`
 - **期望输出**：0 failed（实测 2710 passed / 0 failed / 9 ignored）。
 
 ### T-W6-3 删除 Claude transcript 尾部扫描与 Bash 包装解析
-- **改动范围**：`crates/patelebot-harness/src/execution/transcript_tail.rs` 收敛为仅 `active_session_id_path`；删 `crates/patelebot-core/tests/transcript_tail_test.rs`；`execution/session_body.rs` 删 `claude_bash_payload` 及对应测试；`execution/experience.rs` 默认 vendor → `pi`。
-- **验收命令**：`cargo test -q -p patelebot-harness --no-fail-fast`
+- **改动范围**：`crates/patele-harness/src/execution/transcript_tail.rs` 收敛为仅 `active_session_id_path`；删 `crates/patele-core/tests/transcript_tail_test.rs`；`execution/session_body.rs` 删 `claude_bash_payload` 及对应测试；`execution/experience.rs` 默认 vendor → `pi`。
+- **验收命令**：`cargo test -q -p patele-harness --no-fail-fast`
 - **期望输出**：0 failed。
 
 ### T-W6-4 注释中性化与文档门禁

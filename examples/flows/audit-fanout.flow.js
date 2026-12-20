@@ -1,5 +1,5 @@
-// patelebot Flow: discover -> parallel audit -> merge.
-// Run: patelebot flow run examples/flows/audit-fanout.flow.js --project <slug>
+// patele Flow: discover -> parallel audit -> merge.
+// Run: patele flow run examples/flows/audit-fanout.flow.js --project <slug>
 export const meta = {
   name: 'audit-fanout',
   description: 'Discover route files, audit each in parallel, merge findings',

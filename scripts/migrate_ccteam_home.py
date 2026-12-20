@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Migrate a legacy patelebot/ccteam home into the current grouped layout.
+"""Migrate a legacy patele/ccteam home into the current grouped layout.
 
 Two supported cases:
 
 1. Legacy rename: ``--from-legacy`` copies ``~/.ccteam`` (or
-   ``$PATELEBOT_LEGACY_HOME``) into the active home when the active home is
+   ``$PATELE_LEGACY_HOME``) into the active home when the active home is
    empty. It never overwrites existing files; a second run is a no-op.
-2. Legacy flat layout: relocate an old flat ``~/.patelebot`` layout to the
+2. Legacy flat layout: relocate an old flat ``~/.patele`` layout to the
    grouped one (``web-token`` -> ``secrets/web-token`` etc.).
 
 The Rust side is a clean break (no compat logic); this one-time, idempotent
@@ -14,23 +14,23 @@ script moves an existing home in place so you keep your config, tenants, IM
 credentials, and tokens.
 
     OLD (flat)                       NEW (grouped)
-    ~/.patelebot/web-token          ->  ~/.patelebot/secrets/web-token
-    ~/.patelebot/im/credentials.json -> ~/.patelebot/secrets/im-credentials.json
-    ~/.patelebot/tenants.json       ->  ~/.patelebot/secrets/users/<id>.json  (one per tenant)
-    ~/.patelebot/hub-cache/         ->  ~/.patelebot/cache/hub/
-    ~/.patelebot/imd/               ->  ~/.patelebot/state/im/
-    ~/.patelebot/progress/          ->  ~/.patelebot/state/progress/
-    ~/.patelebot/harness/           ->  ~/.patelebot/state/harness/
-    ~/.patelebot/pty/               ->  ~/.patelebot/state/pty/
+    ~/.patele/web-token          ->  ~/.patele/secrets/web-token
+    ~/.patele/im/credentials.json -> ~/.patele/secrets/im-credentials.json
+    ~/.patele/tenants.json       ->  ~/.patele/secrets/users/<id>.json  (one per tenant)
+    ~/.patele/hub-cache/         ->  ~/.patele/cache/hub/
+    ~/.patele/imd/               ->  ~/.patele/state/im/
+    ~/.patele/progress/          ->  ~/.patele/state/progress/
+    ~/.patele/harness/           ->  ~/.patele/state/harness/
+    ~/.patele/pty/               ->  ~/.patele/state/pty/
     (kept: config.yaml, hooks/, run/, state/{pid})
     (deleted: phases/ templates/ inbox/ control/ teams-progress.jsonl config.yaml.bak)
 
 Usage:
-    python3 scripts/migrate_ccteam_home.py [HOME]              # default ~/.patelebot
+    python3 scripts/migrate_ccteam_home.py [HOME]              # default ~/.patele
     python3 scripts/migrate_ccteam_home.py --from-legacy [HOME]
     python3 scripts/migrate_ccteam_home.py --dry-run [HOME]
 
-Run `patelebot stop` first. Re-running is safe (already-moved items are skipped).
+Run `patele stop` first. Re-running is safe (already-moved items are skipped).
 """
 
 import json
@@ -42,7 +42,7 @@ from pathlib import Path
 DRY = "--dry-run" in sys.argv
 FROM_LEGACY = "--from-legacy" in sys.argv
 ARGS = [a for a in sys.argv[1:] if not a.startswith("-")]
-HOME = Path(ARGS[0]).expanduser() if ARGS else Path.home() / ".patelebot"
+HOME = Path(ARGS[0]).expanduser() if ARGS else Path.home() / ".patele"
 
 # (old relative path, new relative path) — a directory or a single file.
 MOVES = [
@@ -65,7 +65,7 @@ def log(msg):
 
 def copy_legacy():
     """Copy missing top-level entries from ``~/.ccteam`` into HOME."""
-    src = Path(os.environ.get("PATELEBOT_LEGACY_HOME", str(Path.home() / ".ccteam"))).expanduser()
+    src = Path(os.environ.get("PATELE_LEGACY_HOME", str(Path.home() / ".ccteam"))).expanduser()
     if not src.is_dir() or src.resolve() == HOME.resolve():
         return
     HOME.mkdir(parents=True, exist_ok=True)
@@ -168,7 +168,7 @@ def main():
     if FROM_LEGACY:
         copy_legacy()
     if not HOME.exists():
-        log(f"no patelebot home at {HOME}; nothing to do")
+        log(f"no patele home at {HOME}; nothing to do")
         return
     log(f"migrating {HOME}")
     for old_rel, new_rel in MOVES:
@@ -182,7 +182,7 @@ def main():
             log(f"delete {name} (dead leftover)")
             if not DRY:
                 (shutil.rmtree if p.is_dir() else os.unlink)(str(p))
-    log("done." + ("" if DRY else "  Start: `patelebot start`."))
+    log("done." + ("" if DRY else "  Start: `patele start`."))
 
 
 if __name__ == "__main__":

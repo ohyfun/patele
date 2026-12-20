@@ -1674,7 +1674,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
-name = "patelebot-cli"
+name = "patele-cli"
 version = "0.14.0"
 dependencies = [
  "anyhow",
@@ -1685,12 +1685,12 @@ dependencies = [
  "dirs",
  "futures",
  "libc",
- "patelebot-core",
- "patelebot-flow",
- "patelebot-harness",
- "patelebot-hooks",
- "patelebot-im",
- "patelebot-web",
+ "patele-core",
+ "patele-flow",
+ "patele-harness",
+ "patele-hooks",
+ "patele-im",
+ "patele-web",
  "reqwest",
  "rmux-client",
  "rmux-proto",
@@ -1707,7 +1707,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "patelebot-core"
+name = "patele-core"
 version = "0.14.0"
 dependencies = [
  "anyhow",
@@ -1718,8 +1718,8 @@ dependencies = [
  "futures",
  "getrandom 0.2.17",
  "libc",
- "patelebot-cost",
- "patelebot-harness",
+ "patele-cost",
+ "patele-harness",
  "regex",
  "serde",
  "serde_json",
@@ -1734,7 +1734,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "patelebot-cost"
+name = "patele-cost"
 version = "0.14.0"
 dependencies = [
  "chrono",
@@ -1745,11 +1745,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "patelebot-flow"
+name = "patele-flow"
 version = "0.14.0"
 dependencies = [
  "async-trait",
- "patelebot-harness",
+ "patele-harness",
  "reqwest",
  "rquickjs",
  "serde",
@@ -1762,7 +1762,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "patelebot-harness"
+name = "patele-harness"
 version = "0.14.0"
 dependencies = [
  "anyhow",
@@ -1774,8 +1774,8 @@ dependencies = [
  "getrandom 0.2.17",
  "libc",
  "nix",
- "patelebot-core",
- "patelebot-cost",
+ "patele-core",
+ "patele-cost",
  "regex",
  "rmux-sdk",
  "rmux-server",
@@ -1793,13 +1793,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "patelebot-hooks"
+name = "patele-hooks"
 version = "0.14.0"
 dependencies = [
  "anyhow",
  "chrono",
- "patelebot-core",
- "patelebot-harness",
+ "patele-core",
+ "patele-harness",
  "serde",
  "serde_json",
  "serial_test",
@@ -1808,7 +1808,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "patelebot-im"
+name = "patele-im"
 version = "0.14.0"
 dependencies = [
  "anyhow",
@@ -1817,9 +1817,9 @@ dependencies = [
  "dirs",
  "futures",
  "libc",
- "patelebot-core",
- "patelebot-cost",
- "patelebot-harness",
+ "patele-core",
+ "patele-cost",
+ "patele-harness",
  "regex",
  "reqwest",
  "serde",
@@ -1836,7 +1836,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "patelebot-web"
+name = "patele-web"
 version = "0.14.0"
 dependencies = [
  "anyhow",
@@ -1853,11 +1853,11 @@ dependencies = [
  "libc",
  "mime_guess",
  "nix",
- "patelebot-core",
- "patelebot-cost",
- "patelebot-harness",
- "patelebot-hooks",
- "patelebot-im",
+ "patele-core",
+ "patele-cost",
+ "patele-harness",
+ "patele-hooks",
+ "patele-im",
  "pulldown-cmark",
  "rand 0.8.6",
  "reqwest",

@@ -1,5 +1,5 @@
-// patelebot Flow: the classic fix-until-green loop, with honest brakes.
-// Run: patelebot flow run examples/flows/ralph-until-green.flow.js --project <slug> --budget 5
+// patele Flow: the classic fix-until-green loop, with honest brakes.
+// Run: patele flow run examples/flows/ralph-until-green.flow.js --project <slug> --budget 5
 export const meta = {
   name: 'ralph-until-green',
   description: 'Keep fixing ONE error per round until the check passes or progress stalls',

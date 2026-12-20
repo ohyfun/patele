@@ -1,0 +1,411 @@
+// Settings top-level view: the set-nav second column of sub-pages.
+// Every identity sees 通用 / 账号; only an admin sees 管理员 (user management).
+
+import { useMemo, useState } from "react";
+import { SlidersHorizontal, User, Users } from "lucide-react";
+import { UserManagementSection } from "./SettingsPage";
+import { copyText } from "../lib/clipboard";
+import { makeT, type Lang } from "../lib/i18n";
+import { useWebSettings } from "../hooks/useWebSettings";
+import { useMe } from "../hooks/useMe";
+import { issueApiToken, logout as apiLogout, revokeApiToken } from "../lib/authApi";
+import { confirmLabel, useArmedConfirm } from "../hooks/useArmedConfirm";
+import { toastBus } from "../lib/toastBus";
+
+export type SettingsTab = "general" | "account" | "admin";
+
+const ITEMS: { id: SettingsTab; labelKey: string; adminOnly: boolean; icon: React.ReactNode }[] = [
+  { id: "general", labelKey: "setGeneral", adminOnly: false, icon: <SlidersHorizontal /> },
+  { id: "account", labelKey: "setAccount", adminOnly: false, icon: <User /> },
+  { id: "admin", labelKey: "setAdmin", adminOnly: true, icon: <Users /> },
+];
+
+/** Visible nav items for the caller — fail-closed: admin-only panels are
+ *  listed only once `/me` resolves is_admin (never flashed to a tenant). */
+// eslint-disable-next-line react-refresh/only-export-components -- pure helper co-located for unit tests.
+export function visibleSettingsItems(isAdmin: boolean): SettingsTab[] {
+  return ITEMS.filter((it) => isAdmin || !it.adminOnly).map((it) => it.id);
+}
+
+/** Resolve the routed tab against the caller's visible items. Retired tabs
+ *  (ops / access / status / hosts) and unknown values fall back to 通用. */
+// eslint-disable-next-line react-refresh/only-export-components -- pure helper co-located for unit tests.
+export function resolveSettingsTab(tab: string | undefined, isAdmin: boolean): SettingsTab {
+  const visible = visibleSettingsItems(isAdmin);
+  if (tab && (visible as string[]).includes(tab)) return tab as SettingsTab;
+  return "general";
+}
+
+const AVATARS = ["#f59e0b", "#3b82f6", "#22c55e", "#a855f7", "#64748b"];
+
+export default function SettingsView({
+  tab: routeTab,
+  onNav,
+}: {
+  tab?: string;
+  onNav?: (tab: SettingsTab) => void;
+}) {
+  const { settings, update } = useWebSettings();
+  const lang = settings.language;
+  const t = makeT(lang);
+  const { me, isAdmin } = useMe();
+  const [localTab, setLocalTab] = useState<SettingsTab | null>(null);
+  const active = resolveSettingsTab(routeTab ?? localTab ?? undefined, isAdmin);
+
+  const items = useMemo(() => ITEMS.filter((it) => isAdmin || !it.adminOnly), [isAdmin]);
+
+  const pick = (id: SettingsTab) => {
+    setLocalTab(id);
+    onNav?.(id);
+  };
+
+  return (
+    <section className="view active row" data-testid="settings-view">
+      <div className="set-nav" data-testid="set-nav">
+        <h2>{t("settings")}</h2>
+        {items.map((it) => (
+          <button
+            key={it.id}
+            type="button"
+            data-testid={`set-item-${it.id}`}
+            className={`set-item ${active === it.id ? "active" : ""}`}
+            onClick={() => pick(it.id)}
+          >
+            {it.icon}
+            {t(it.labelKey)}
+          </button>
+        ))}
+      </div>
+
+      <div className="set-detail">
+        <div className={`set-detail-inner fade-in ${active === "admin" && isAdmin ? "wide" : ""}`} key={active}>
+          {active === "admin" && isAdmin ? <AdminPanel lang={lang} /> : null}
+
+          {active === "general" ? (
+            <GeneralPanel
+              lang={lang}
+              theme={settings.theme}
+              onLang={(l) => update({ language: l })}
+              onTheme={(th) => update({ theme: th })}
+            />
+          ) : null}
+
+          {active === "account" ? (
+            <AccountPanel
+              lang={lang}
+              isAdmin={isAdmin}
+              handle={me?.handle ?? null}
+              displayName={settings.displayName}
+              avatar={settings.avatar}
+              onName={(n) => update({ displayName: n })}
+              onAvatar={(a) => update({ avatar: a })}
+            />
+          ) : null}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/** 管理员 · Admin — user management ONLY (「用户管理 · Users」). Rendered just
+ *  for admins: the nav item is gated fail-closed, so a tenant never sees it. */
+export function AdminPanel({ lang }: { lang: Lang }) {
+  const t = makeT(lang);
+  return (
+    <div data-testid="settings-admin" className="flex flex-col gap-5">
+      <header>
+        <h1>{t("setAdmin")}</h1>
+      </header>
+      <UserManagementSection />
+    </div>
+  );
+}
+
+export function GeneralPanel({
+  lang,
+  theme,
+  onLang,
+  onTheme,
+}: {
+  lang: Lang;
+  theme: "light" | "dark";
+  onLang: (l: Lang) => void;
+  onTheme: (t: "light" | "dark") => void;
+}) {
+  const t = makeT(lang);
+  return (
+    <div data-testid="settings-general" className="flex flex-col gap-5">
+      <header>
+        <h1>{t("setGeneral")}</h1>
+      </header>
+      <div className="form">
+        <div className="field">
+          <label>{t("language")}</label>
+          <div className="seg" data-testid="lang-seg">
+            <button
+              type="button"
+              data-testid="lang-zh"
+              className={lang === "zh" ? "active" : ""}
+              onClick={() => onLang("zh")}
+            >
+              中文
+            </button>
+            <button
+              type="button"
+              data-testid="lang-en"
+              className={lang === "en" ? "active" : ""}
+              onClick={() => onLang("en")}
+            >
+              English
+            </button>
+          </div>
+        </div>
+        <div className="field">
+          <label>{t("theme")}</label>
+          <div className="seg" data-testid="theme-seg">
+            <button
+              type="button"
+              data-testid="theme-light"
+              className={theme === "light" ? "active" : ""}
+              onClick={() => onTheme("light")}
+            >
+              {t("light")}
+            </button>
+            <button
+              type="button"
+              data-testid="theme-dark"
+              className={theme === "dark" ? "active" : ""}
+              onClick={() => onTheme("dark")}
+            >
+              {t("dark")}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Mask a token to its last 4 characters (never echo the full secret). */
+// eslint-disable-next-line react-refresh/only-export-components -- pure helper co-located for unit tests.
+export function maskToken(token: string | null): string {
+  if (!token) return "—";
+  const tail = token.slice(-4);
+  return `••••••••${tail}`;
+}
+
+export function AccountPanel({
+  lang,
+  isAdmin,
+  handle,
+  displayName,
+  avatar,
+  onName,
+  onAvatar,
+}: {
+  lang: Lang;
+  isAdmin: boolean;
+  handle: string | null;
+  displayName: string;
+  avatar: string;
+  onName: (n: string) => void;
+  onAvatar: (a: string) => void;
+}) {
+  const t = makeT(lang);
+  const initial = ((displayName || "").trim() || handle || "C").slice(0, 1).toUpperCase();
+  // The browser login is a session cookie (not a token in this page). What CAN
+  // be managed here is the account's PERSONAL API token — the credential
+  // scripts and the CLI use. It is shown once, when issued.
+  // Sign-out confirms once, in-app (a stray click must not end the session).
+  const logoutConfirm = useArmedConfirm();
+  const [tokenBusy, setTokenBusy] = useState(false);
+  const [revealed, setRevealed] = useState<string | null>(null);
+  const [revokeArmed, setRevokeArmed] = useState(false);
+
+  const doIssue = async () => {
+    setTokenBusy(true);
+    try {
+      const res = await issueApiToken();
+      if (res.ok) {
+        setRevealed(res.wireToken);
+        toastBus.handler?.info(
+          lang === "en"
+            ? "New API token issued — copy it now, it is shown once."
+            : "已生成新的 API 令牌 —— 只显示这一次,请立即复制。",
+        );
+      } else {
+        toastBus.handler?.error(res.message);
+      }
+    } finally {
+      setTokenBusy(false);
+    }
+  };
+
+  const doRevoke = async () => {
+    if (!revokeArmed) {
+      setRevokeArmed(true);
+      return;
+    }
+    setRevokeArmed(false);
+    setTokenBusy(true);
+    try {
+      const res = await revokeApiToken();
+      if (res.ok) {
+        setRevealed(null);
+        toastBus.handler?.info(
+          lang === "en" ? "API token revoked." : "API 令牌已撤销。",
+        );
+      } else {
+        toastBus.handler?.error(res.message);
+      }
+    } finally {
+      setTokenBusy(false);
+    }
+  };
+
+  const copyRevealed = () => {
+    if (!revealed) return;
+    void copyText(revealed).then((ok) =>
+      ok
+        ? toastBus.handler?.info(lang === "en" ? "Copied" : "已复制")
+        : toastBus.handler?.error(lang === "en" ? "Copy failed" : "复制失败"),
+    );
+  };
+
+  const signOut = () => {
+    void apiLogout().then(() => {
+      if (typeof window !== "undefined") window.location.assign("/app/");
+    });
+  };
+
+  return (
+    <div data-testid="settings-account" className="flex flex-col gap-5">
+      <header>
+        <h1>{t("setAccount")}</h1>
+        {handle ? (
+          <p>
+            @{handle}
+            {isAdmin ? " · admin" : ""}
+          </p>
+        ) : null}
+      </header>
+      <div className="form">
+        <div className="field">
+          <label>{t("accAvatar")}</label>
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <span className="avatar" style={{ background: avatar }}>
+              {initial}
+            </span>
+            <input
+              type="text"
+              data-testid="account-name"
+              value={displayName}
+              placeholder={handle ?? "you"}
+              onChange={(e) => onName(e.target.value)}
+              style={{ width: 200 }}
+            />
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4 }}>
+            {AVATARS.map((a) => (
+              <button
+                key={a}
+                type="button"
+                data-testid={`avatar-swatch-${a}`}
+                aria-pressed={avatar === a}
+                aria-label={a}
+                onClick={() => onAvatar(a)}
+                style={{
+                  width: 22,
+                  height: 22,
+                  borderRadius: "50%",
+                  background: a,
+                  border: "none",
+                  opacity: avatar === a ? 1 : 0.5,
+                  outline: avatar === a ? "2px solid var(--ink)" : "none",
+                  outlineOffset: 2,
+                }}
+              />
+            ))}
+          </div>
+        </div>
+        <div className="field">
+          <label>{t("accApiToken")}</label>
+          <input
+            type="text"
+            readOnly
+            value={revealed ?? maskToken(null)}
+            data-testid="account-api-token"
+            className="font-mono"
+          />
+          <span className="hint">{t("accApiTokenHint")}</span>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn ghost mini"
+              data-testid="account-token-issue"
+              disabled={tokenBusy}
+              onClick={() => void doIssue()}
+            >
+              {tokenBusy
+                ? lang === "en"
+                  ? "Working…"
+                  : "处理中…"
+                : revealed
+                  ? lang === "en"
+                    ? "Issue another"
+                    : "重新生成"
+                  : lang === "en"
+                    ? "Issue API token"
+                    : "生成 API 令牌"}
+            </button>
+            {revealed ? (
+              <button
+                type="button"
+                className="btn ghost mini"
+                data-testid="account-token-copy"
+                onClick={copyRevealed}
+              >
+                {lang === "en" ? "Copy" : "复制"}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className={`btn mini ${revokeArmed ? "primary" : "ghost"}`}
+              data-testid="account-token-revoke"
+              disabled={tokenBusy}
+              onClick={() => void doRevoke()}
+            >
+              {revokeArmed
+                ? lang === "en"
+                  ? "Confirm revoke? scripts stop at once"
+                  : "确认撤销?脚本立即失效"
+                : lang === "en"
+                  ? "Revoke token"
+                  : "撤销令牌"}
+            </button>
+            {revokeArmed ? (
+              <button
+                type="button"
+                className="btn ghost mini"
+                onClick={() => setRevokeArmed(false)}
+              >
+                {lang === "en" ? "Cancel" : "取消"}
+              </button>
+            ) : null}
+          </div>
+        </div>
+        <div>
+          <button
+            type="button"
+            className={`btn ${logoutConfirm.armed ? "danger" : "ghost"}`}
+            data-testid="account-logout"
+            aria-pressed={logoutConfirm.armed}
+            onClick={() => logoutConfirm.press(signOut)}
+          >
+            {confirmLabel(logoutConfirm.armed, t("logout"), t("logoutConfirm"))}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

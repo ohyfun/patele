@@ -9,7 +9,7 @@
 - **Web 控制台**：DSH 相关页面、路由、菜单、组件、状态、API、配置、日志与权限全部删除（不是隐藏）。
 - **MCP**：移除多 vendor 的 `install_*_mcp` / `mcp_register` 配置写入；保留 6 个工具：`status`、`chat_send_file`、`agent`、`agent_read`、`agent_stop`、`pi_agent_status`。
 - **CLI**：移除 `--dsh-web-bind`、relay/DSH 参数以及 `dsh-plugins/` 伴生插件包。
-- **环境变量**：只保留 `PATELEBOT_PI_BIN` 作为 agent 二进制覆盖；其它 `*_BIN` 与 vendor 专属变量被忽略。
+- **环境变量**：只保留 `PATELE_PI_BIN` 作为 agent 二进制覆盖；其它 `*_BIN` 与 vendor 专属变量被忽略。
 
 ### 1.1 Web 控制台登录（账号密码，不再是 token）
 
@@ -18,7 +18,7 @@
 - **用用户名 + 密码登录。** 全新部署会创建 `patele` / `patele`，首次登录强制改密码。密码以 Argon2id 哈希存储，
   浏览器只持有 HttpOnly 会话 cookie（7 天）——`localStorage` 里不再存 token，`?token=…` 链接也不再能登录。
 - **`?token=…` 链接失效**：请打开 daemon 打印的 Web 地址，用账号登录。
-- **`~/.patelebot/secrets/web-token` 现在只是「管理员 API 令牌」**（脚本 / CLI 用），不是浏览器登录凭据。
+- **`~/.patele/secrets/web-token` 现在只是「管理员 API 令牌」**（脚本 / CLI 用），不是浏览器登录凭据。
   首次启动会把它采纳为初始管理员的 API 令牌，已有脚本无需改动；每个账号都可以在
   **设置 → 账号** 里自行生成/撤销自己的 API 令牌。
 - **不再有「个人登录链接」**：账号在 **设置 → 管理员 → 用户管理** 里创建（用户名 + 交接密码 + 角色），
@@ -27,17 +27,17 @@
 
 ## 2. Home 目录
 
-- 当前 home：`~/.patelebot`（可用 `PATELEBOT_HOME` 覆盖）。
+- 当前 home：`~/.patele`（可用 `PATELE_HOME` 覆盖）。
 - 旧 `~/.ccteam` **不会**被隐式读取。升级时：
-  1. `patelebot doctor` 检测到旧目录会输出 `[WARN] legacy home`；
-  2. 执行 `patelebot doctor --migrate-legacy-home`（只复制缺失项，不覆盖既有文件）或 `python3 scripts/migrate_ccteam_home.py --from-legacy`；
-  3. 脚本同时把旧的扁平 `~/.patelebot` 布局迁到分组布局（`secrets/`、`state/`、`cache/`），可重复执行。
+  1. `patele doctor` 检测到旧目录会输出 `[WARN] legacy home`；
+  2. 执行 `patele doctor --migrate-legacy-home`（只复制缺失项，不覆盖既有文件）或 `python3 scripts/migrate_ccteam_home.py --from-legacy`；
+  3. 脚本同时把旧的扁平 `~/.patele` 布局迁到分组布局（`secrets/`、`state/`、`cache/`），可重复执行。
 - 预演：`python3 scripts/migrate_ccteam_home.py --dry-run`。
 
 ## 3. 配置字段
 
 - `config.yaml`、`secrets/im-credentials.json` 等文件中的已删字段（如 `claude_account`、`dsh_*`、按 vendor 的 `budgets`、`slack`、`lark`、`discord`）加载时被忽略，守护进程不会崩溃。
-- `patelebot doctor` 会输出 `[WARN] config` 列出被忽略字段，避免静默丢失。
+- `patele doctor` 会输出 `[WARN] config` 列出被忽略字段，避免静默丢失。
 - 既有 `pi` 配置（`budgets.pi`、Telegram 凭据）完整保留。
 
 ## 4. 历史数据
@@ -46,9 +46,9 @@
 
 ## 5. 回滚
 
-1. 停止守护进程：`patelebot daemon stop`。
+1. 停止守护进程：`patele daemon stop`。
 2. 恢复旧版本二进制（上一发布 tag / 备份）与旧 home 备份（迁移不会删除源文件；`--from-legacy` 只复制并跳过已存在目标）。
-3. 启动：`patelebot daemon start`。
+3. 启动：`patele daemon start`。
 
 ## 6. 已删配置键（汇总）
 

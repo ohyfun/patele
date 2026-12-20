@@ -10,7 +10,7 @@
 #                      rerun with RESUME=<run-dir> to keep the journal
 #   IMPROVE_CMD=<cmd>  run <cmd> with the edits as JSON on stdin and let the
 #                      loop continue — that command is your delegated agent
-#                      (e.g. a `patelebot flow run`-driven patch flow, or any
+#                      (e.g. a `patele flow run`-driven patch flow, or any
 #                      editor script). Nothing here writes to the script.
 #
 # Usage:  examples/flows/self-review-loop.sh <flow.js> [extra `flow run` args...]
@@ -20,7 +20,7 @@
 #                 (higher is better on every dimension, `waste` included)
 #   RESUME=<dir>  continue an earlier run's journal instead of starting fresh
 #
-# Requires: the evaluator installed where `patelebot flow eval` looks —
+# Requires: the evaluator installed where `patele flow eval` looks —
 #   cp examples/flows/flow-review.flow.js .agents/flows/_eval.flow.js
 # Exit: 0 good enough · 2 setup/plumbing problem · 3 edits proposed, your turn.
 set -eu
@@ -31,7 +31,7 @@ rounds=${ROUNDS:-3}
 min_score=${MIN_SCORE:-7}
 run_dir=${RESUME:-}
 
-command -v patelebot >/dev/null 2>&1 || { echo "self-review-loop: no patelebot on PATH" >&2; exit 2; }
+command -v patele >/dev/null 2>&1 || { echo "self-review-loop: no patele on PATH" >&2; exit 2; }
 command -v jq >/dev/null 2>&1 || { echo "self-review-loop: needs jq" >&2; exit 2; }
 [ -f "$script" ] || { echo "self-review-loop: no flow script at $script" >&2; exit 2; }
 
@@ -41,11 +41,11 @@ while [ "$round" -le "$rounds" ]; do
   # A run that ends not-ok still prints its report and is still worth grading —
   # a failed run is exactly when the evaluation earns its keep.
   if [ -z "$run_dir" ]; then
-    report=$(patelebot flow run "$script" "$@") || true
+    report=$(patele flow run "$script" "$@") || true
   else
     # Same journal, edited script: --resume re-pays only from the first
     # changed call onward.
-    report=$(patelebot flow run "$script" --resume "$run_dir") || true
+    report=$(patele flow run "$script" --resume "$run_dir") || true
   fi
   run_dir=$(printf '%s' "$report" | jq -r '.run_dir // empty')
   [ -n "$run_dir" ] || { echo "self-review-loop: no run_dir in the report" >&2; exit 2; }
@@ -54,7 +54,7 @@ while [ "$round" -le "$rounds" ]; do
   # `flow eval` IS a flow run, so its stdout is an ordinary RunReport whose
   # .returned is flow-review's {grade, patch}. Its own .run_dir is the
   # evaluation's directory, NOT the run under review — don't reassign from it.
-  review=$(patelebot flow eval "$run_dir") || true
+  review=$(patele flow eval "$run_dir") || true
   scores=$(printf '%s' "$review" | jq -c '.returned.grade.scores // {}' 2>/dev/null || echo '{}')
   # An ABSENT grade must not collapse to 0 — "no verdict" and "graded 0" are
   # different answers and only one of them means the loop is working.

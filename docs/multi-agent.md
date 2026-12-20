@@ -20,7 +20,7 @@ In Web and IM sessions, completion results are pushed back to the lead automatic
 
 ## 2. Terminal MCP
 
-`patelebot daemon start` serves its MCP endpoint (`POST http://127.0.0.1:7331/mcp`); managed pi sessions receive the session bridge credential automatically. For a hand-started terminal session, tell it the project on your first request:
+`patele daemon start` serves its MCP endpoint (`POST http://127.0.0.1:7331/mcp`); managed pi sessions receive the session bridge credential automatically. For a hand-started terminal session, tell it the project on your first request:
 
 > *"In project `my-app`, hire a Pi session to write the migration and tests, then review the diff."*
 

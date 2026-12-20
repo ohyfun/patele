@@ -1,6 +1,6 @@
-# FINAL REPORT — patelebot pi-only / Telegram-only delivery status
+# FINAL REPORT — patele pi-only / Telegram-only delivery status
 
-Date: 2026-12-17 (work tree: `/data/pibot/patelebot`, git repo rooted at `patelebot/` only —
+Date: 2026-12-17 (work tree: `/data/pibot/patele`, git repo rooted at `patele/` only —
 `ccteam/` and the planning notes stay out of version control).
 Task source: `TASKS.md` (Wave 0–5). Ledger: `LEDGER.md` (rows `F*`, `G*`, `T-*`, `W6-*`, `W7-*`, `W8-*`).
 
@@ -16,7 +16,7 @@ Task source: `TASKS.md` (Wave 0–5). Ledger: `LEDGER.md` (rows `F*`, `G*`, `T-*
 | SPA lint / unit | `npm run lint` + `npm run test:unit` | eslint clean; **50 files / 571 tests passed / 0 failed** |
 | SPA typecheck | `npx tsc -b` | exit 0, 0 diagnostics |
 | Vendor census | `python3 scripts/vendor-census.py` | production hits 136 = 131 `.claude` contract paths + 5 model ids; **UNCATEGORIZED = 0**; test fixtures 921 |
-| Doctor smoke | `patelebot doctor` (isolated `HOME`/`PATELEBOT_HOME`, stub `pi` on `PATH`) | **8 pass / 1 warn / 2 skip — READY**; `--version` = `0.14.0 (7e8cf38)`, `--help` lists no DSH/relay/vendor flags |
+| Doctor smoke | `patele doctor` (isolated `HOME`/`PATELE_HOME`, stub `pi` on `PATH`) | **8 pass / 1 warn / 2 skip — READY**; `--version` = `0.14.0 (7e8cf38)`, `--help` lists no DSH/relay/vendor flags |
 
 Not re-run on this host (no `pi` binary, no Telegram bot token): release-profile build,
 `daemon start/status/restart/stop` smoke, `e2e_telegram_manages_pi_session`, `make perf-gate`.
@@ -25,7 +25,7 @@ re-run them on a host that has `pi` + a bot token before shipping.
 
 ### Environment notes (reproducing the gate)
 
-- **Node ≥ 20.19 is required** for the SPA build — `crates/patelebot-web/build.rs` shells out to
+- **Node ≥ 20.19 is required** for the SPA build — `crates/patele-web/build.rs` shells out to
   `npm run build`, and Vite aborts on Node 18 (`CustomEvent is not defined`). This host ships
   Node 18.20.4, so the gate was run with Node 22.14.0 first on `PATH`.
 - **`pi` must be resolvable (`pi --version` → exit 0)** for six MCP spawn tests
@@ -36,7 +36,7 @@ re-run them on a host that has `pi` + a bot token before shipping.
 ## 2. Completed in this pass
 
 - **Wave 1 (T-I1..T-I10)**: docs/README/AGENTS/install/Makefile/scripts/examples/CI scrubbed to Pi + Telegram + Web; `dsh-plugins/` deleted (default decision); `docs/pi-only-contract.md` + `docs/feature-parity-matrix.md` written.
-- **Wave 2 (T-M1..T-M4)**: legacy `~/.ccteam` detection + `patelebot doctor --migrate-legacy-home` + `scripts/migrate_ccteam_home.py --from-legacy`; removed-field scanner + doctor `[WARN] config`; tolerant old progress/turns reading; `docs/migration.md` + zh-CN.
+- **Wave 2 (T-M1..T-M4)**: legacy `~/.ccteam` detection + `patele doctor --migrate-legacy-home` + `scripts/migrate_ccteam_home.py --from-legacy`; removed-field scanner + doctor `[WARN] config`; tolerant old progress/turns reading; `docs/migration.md` + zh-CN.
 - **Wave 3 (T-T1..T-T5)**: Pi missing-binary/empty-PATH error tests; Telegram retry/backoff/429/400/5xx tests; `e2e_telegram_manages_pi_session`; migration fixtures; release binary smoke.
 - **Wave 4 (T-H1..T-H8)**: validated Telegram↔Pi command/menu/streaming/HITL/status/file paths.
 - **Wave 5 (T-J1..T-J6)**: two consecutive full workspace runs green; flaky `gateway::tests::a_turn_that_says_nothing_still_settles_its_request` root-caused (test accepted a second request before the first `answered` row was durable) and fixed.
@@ -174,4 +174,4 @@ The console used to be "paste the token you found on disk". It now has accounts:
 - `dsh-plugins/`: deleted entirely.
 - Legacy home: detect + warn + explicit migration command/script (never silently used).
 - Terminal (tmux/rmux) protocol: maintenance-only, no new dependencies (repo red line).
-- Version control: only `patelebot/` is a git repo; `ccteam/` and planning notes stay untracked.
+- Version control: only `patele/` is a git repo; `ccteam/` and planning notes stay untracked.

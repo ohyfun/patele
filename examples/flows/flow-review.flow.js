@@ -1,11 +1,11 @@
 // A flow that evaluates another flow's finished run and proposes script
 // improvements — the evaluation loop, itself expressed as a flow.
 //
-//   patelebot flow eval <run-dir>          # after installing this as the evaluator:
+//   patele flow eval <run-dir>          # after installing this as the evaluator:
 //                                       #   cp examples/flows/flow-review.flow.js \
 //                                       #      .agents/flows/_eval.flow.js
-//   patelebot flow run examples/flows/flow-review.flow.js \
-//     --args '{"run_dir":"/home/you/.patelebot/runs/<run>"}'    # or by hand
+//   patele flow run examples/flows/flow-review.flow.js \
+//     --args '{"run_dir":"/home/you/.patele/runs/<run>"}'    # or by hand
 export const meta = {
   name: 'flow-review',
   description: "Grade a finished run from its journal, then propose edits to the flow script",

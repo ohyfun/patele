@@ -1,0 +1,14 @@
+{
+  "name": "patele",
+  "short_name": "patele",
+  "description": "Drive your multi-vendor AI agent team from anywhere",
+  "start_url": "/app/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#faf5f0",
+  "theme_color": "#fafafb",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

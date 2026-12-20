@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="./assets/logo.svg" width="84" height="84" alt="patelebot logo" />
+  <img src="./assets/logo.svg" width="84" height="84" alt="patele logo" />
 </p>
 
-<h1 align="center">patelebot</h1>
+<h1 align="center">patele</h1>
 
 <p align="center">
   <a href="README.md">English</a> · <strong>简体中文</strong>
@@ -18,7 +18,7 @@
 
 <!-- TODO: 放一张首屏截图（左侧 Web 控制台 + 团队委派树，右侧 Telegram 手机端） -->
 
-**patelebot** 是一个单二进制的本地后台守护进程，内置 **Web 控制台**与原生 **Telegram** 通道，直接连接你本机已装的 **Pi** 编程 CLI——复用你自己的订阅。
+**patele** 是一个单二进制的本地后台守护进程，内置 **Web 控制台**与原生 **Telegram** 通道，直接连接你本机已装的 **Pi** 编程 CLI——复用你自己的订阅。
 
 不用换新 IDE，不用装手机 App，没有中介大模型，也不注入隐藏提示词。
 
@@ -34,8 +34,8 @@
 支持 macOS、Linux、Windows（WSL2），本机登录 Pi 编程 CLI 即可。
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/firstintent/patelebot/main/install.sh | sh
-patelebot daemon start
+curl -sSL https://raw.githubusercontent.com/firstintent/patele/main/install.sh | sh
+patele daemon start
 ```
 
 打开终端打印的 Web 地址，用账号密码登录（首次部署的初始账号是 `patele` / `patele`，登录后要求改密码）。添加项目、检查或更新 Pi CLI、接入 Telegram 全部在 Web 控制台内完成。
@@ -44,7 +44,7 @@ patelebot daemon start
 
 > *「给 `/api/items` 实现分页并补齐测试；写完后你自己独立评审 diff，把边界风险列出来。」*
 
-*（在某个仓库目录里运行 `patelebot daemon start` 也会顺手自动注册该仓库；日常升级用 `patelebot update`，停止用 `patelebot daemon stop`。）*
+*（在某个仓库目录里运行 `patele daemon start` 也会顺手自动注册该仓库；日常升级用 `patele update`，停止用 `patele daemon stop`。）*
 
 ## 使用文档
 

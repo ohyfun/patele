@@ -11,11 +11,11 @@
 支持 macOS、Linux、Windows（WSL2），并已登录 Pi 编程 CLI（`pi`）。
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/firstintent/patelebot/main/install.sh | sh
-patelebot daemon start
+curl -sSL https://raw.githubusercontent.com/firstintent/patele/main/install.sh | sh
+patele daemon start
 ```
 
-在电脑或手机浏览器打开终端打印的 Web 地址，用账号密码登录即可。首次部署的初始账号是 **`patele` / `patele`**，登录后会被要求立即改密码。*（在仓库目录里运行 `patelebot daemon start` 也会顺手自动注册该仓库。）*
+在电脑或手机浏览器打开终端打印的 Web 地址，用账号密码登录即可。首次部署的初始账号是 **`patele` / `patele`**，登录后会被要求立即改密码。*（在仓库目录里运行 `patele daemon start` 也会顺手自动注册该仓库。）*
 
 ---
 
@@ -31,17 +31,17 @@ patelebot daemon start
 ## 3. Daemon 管理与卸载
 
 ```bash
-patelebot daemon start     # 后台启动（自动打印 Web 控制台地址）
-patelebot daemon status    # 查看运行状态与版本
-patelebot daemon restart   # 重启守护进程
-patelebot daemon stop      # 停止守护进程（会话与记录保留）
-patelebot update           # 升级到最新版并平滑重启
+patele daemon start     # 后台启动（自动打印 Web 控制台地址）
+patele daemon status    # 查看运行状态与版本
+patele daemon restart   # 重启守护进程
+patele daemon stop      # 停止守护进程（会话与记录保留）
+patele update           # 升级到最新版并平滑重启
 ```
 
-卸载（保留 `~/.patelebot`）：
+卸载（保留 `~/.patele`）：
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/firstintent/patelebot/main/install.sh | sh -s -- --uninstall
+curl -sSL https://raw.githubusercontent.com/firstintent/patele/main/install.sh | sh -s -- --uninstall
 ```
 
 ---

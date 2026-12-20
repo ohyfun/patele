@@ -1,20 +1,20 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/patelebot-core",
-    "crates/patelebot-cost",
-    "crates/patelebot-cli",
-    "crates/patelebot-hooks",
+    "crates/patele-core",
+    "crates/patele-cost",
+    "crates/patele-cli",
+    "crates/patele-hooks",
     # V0.6.0 Wave 2 F109/F116 — IM-bot daemon + supervisor.
-    # V0.6.1 F130: library-only (binary folded into `patelebot start`).
-    "crates/patelebot-im",
-    "crates/patelebot-flow",
+    # V0.6.1 F130: library-only (binary folded into `patele start`).
+    "crates/patele-im",
+    "crates/patele-flow",
     # V0.8 W0 spike — future home of the `ProcessBackend` trait + `RmuxBackend`
     # impl. Currently a placeholder pinning `rmux-sdk` 0.3 so the
     # workspace catches any rmux semver drift via `rmux_types_compile_link`
     # and a `#[ignore]` end-to-end smoke test. Real trait surface lands W1.
-    "crates/patelebot-harness",
-    "crates/patelebot-web",
+    "crates/patele-harness",
+    "crates/patele-web",
 ]
 
 [workspace.package]
@@ -24,13 +24,13 @@ rust-version = "1.85"
 license = "MIT"
 
 [workspace.dependencies]
-patelebot-core = { path = "crates/patelebot-core" }
-patelebot-cost = { path = "crates/patelebot-cost" }
-patelebot-hooks = { path = "crates/patelebot-hooks" }
-patelebot-im = { path = "crates/patelebot-im" }
-patelebot-flow = { path = "crates/patelebot-flow" }
-patelebot-harness = { path = "crates/patelebot-harness" }
-patelebot-web = { path = "crates/patelebot-web" }
+patele-core = { path = "crates/patele-core" }
+patele-cost = { path = "crates/patele-cost" }
+patele-hooks = { path = "crates/patele-hooks" }
+patele-im = { path = "crates/patele-im" }
+patele-flow = { path = "crates/patele-flow" }
+patele-harness = { path = "crates/patele-harness" }
+patele-web = { path = "crates/patele-web" }
 
 # rmux — the unified-mux execution surface (tmux-compatible daemon SDK).
 # Pinned at the 0.5 minor (crates.io v0.5.0). The byte-faithful web
@@ -38,7 +38,7 @@ patelebot-web = { path = "crates/patelebot-web" }
 # 0.3.1; 0.5 adds window-creation APIs + tmux-compat/terminal-event fixes).
 # Internal crates (rmux-pty / rmux-ipc / rmux-os / rmux-types) flow in
 # transitively — do NOT add them as direct deps. `ratatui-rmux` is
-# intentionally NOT pulled (patelebot owns its own TUI rendering, if any).
+# intentionally NOT pulled (patele owns its own TUI rendering, if any).
 rmux-sdk = "0.5"
 rmux-client = "0.5"
 rmux-server = "0.5"
@@ -77,7 +77,7 @@ async-trait = "0.1"
 # events() trait method.
 futures = { version = "0.3", default-features = false, features = ["std"] }
 
-# Dynamic-workflow runner (patelebot-flow): an embedded QuickJS interpreter is the
+# Dynamic-workflow runner (patele-flow): an embedded QuickJS interpreter is the
 # only way to give workflow authors real JavaScript control flow (loops,
 # conditionals, top-level await) while keeping the host in charge of every
 # side effect. `futures` wires async host functions (each `agent()` is an A2A
@@ -96,19 +96,19 @@ axum = "0.8"
 # manifest churn when the auth middleware actually lands.
 subtle = "2.5"
 # v0.8.7 review-fix (R-M1) — OS CSPRNG for the per-session cto-gate secret
-# (`patelebot_core::session_secret::mint`). Already in the tree transitively
+# (`patele_core::session_secret::mint`). Already in the tree transitively
 # via `rand 0.8`; pinned at 0.2 (the widely-vendored line) and consumed
 # directly so the secret never relies on a weak time-only token.
 getrandom = "0.2"
-# v0.8.9 Phase 2 — sha256 integrity check on patelebot-hub plugin bodies.
-# `patelebot_im::hub::fetch_plugin_body` verifies `sha256(body) ==
+# v0.8.9 Phase 2 — sha256 integrity check on patele-hub plugin bodies.
+# `patele_im::hub::fetch_plugin_body` verifies `sha256(body) ==
 # plugin.content_sha` before writing, so a tampered/MITM'd hub body is
 # refused (`HubError::ShaMismatch`) rather than written into the project.
-# Already in the tree transitively via `rust-embed-utils` (patelebot-web);
+# Already in the tree transitively via `rust-embed-utils` (patele-web);
 # pinned at the 0.10 line and consumed directly here.
 sha2 = "0.10"
 flate2 = "1"
-# HTTP client used by patelebot-web integration tests (lib + subprocess).
+# HTTP client used by patele-web integration tests (lib + subprocess).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 # v0.8.7 W5 (Item E) — OpenAPI auto-docs for the `/api/v1` resource API.

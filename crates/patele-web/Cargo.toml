@@ -1,0 +1,166 @@
+[package]
+name = "patele-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "patele V0.3.2 web UI: React SPA + JSON API + WS PTY relay."
+# V0.3.2 F53 — `build.rs` drives `npm run build` for the SPA bundle
+# under `web/` and ensures `web/dist/` exists so `rust-embed` can pick
+# the assets up at crate compile time. Gated by the `web-bundle`
+# feature (default-on); disabling it skips npm entirely and falls back
+# to a placeholder `index.html` so the rust-embed expansion still finds
+# something to embed.
+build = "build.rs"
+
+[features]
+# V0.3.2 F53 — when on (default), `build.rs` runs `npm install` +
+# `npm run build` in `web/`. When off (`--no-default-features`),
+# `build.rs` skips npm and writes a placeholder `web/dist/index.html`
+# so rust-embed has a valid folder to embed.
+default = ["web-bundle"]
+web-bundle = []
+
+[dependencies]
+patele-core.workspace = true
+# v0.8.9 Phase 4 — `GET /api/v1/status` reads each project's
+# `workflow.yaml::budgets_v060` (a `patele_cost::Budgets`) to surface the
+# aggregate 24h budget cap for the cost pill. `patele-cost` is a tiny leaf
+# (chrono/serde/toml) already pulled in transitively via `patele-core`; the
+# direct dep avoids dragging the full `patele-flow` orchestrator + WorkflowSpec
+# into the web crate just to read one budget field.
+patele-cost.workspace = true
+# V0.6.1 F139 — share the hook dispatch with the CLI so `POST
+# /internal/hook/...` runs the same code as `patele internal hook ...`.
+patele-hooks.workspace = true
+# V0.8 W1 — ProcessBackend trait for pty_ws + pane_snapshot routes.
+# pty.rs::PtyRegistry still calls `tmux pipe-pane` directly; that port
+# into `TmuxBackend::subscribe` lands in W2.
+patele-harness.workspace = true
+# V0.8.6 W5b — the resource-API spine drives live sessions through the
+# IM gateway. AppState holds `Option<Arc<Mutex<Gateway>>>`; session
+# endpoints compose `Gateway::{session_views,create_session_api,
+# submit_to_sid,stop_session}`. ACYCLIC: `patele-im` depends on
+# `patele-harness` (not on `patele-web`), so `patele-web -> patele-im`
+# adds no cycle.
+patele-im.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+# V0.5.0 F96 — resolve `~/.claude/` root (Anthropic Agent Teams SoT).
+# `PATELE_CLAUDE_HOME` env override is the test seam so tempdirs can
+# sandbox the entire teams data layer.
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# v0.9.11 TEAM-2 — the routing-charter endpoints report the same lower-hex
+# sha256 the MCP `status` vendor panel does for the same file. (Was dev-only
+# for the marketplace test fixture; the routes now need it at runtime.)
+sha2 = { workspace = true }
+# Account logins: Argon2id PHC hashes for stored passwords (never plaintext,
+# never a fast hash). Pure Rust, no system deps.
+argon2 = "0.5"
+# V0.5.0 F96 — Agent Teams `.claude/agents/<agentType>.md` frontmatter
+# parsing (Anthropic teammate definitions). `subagent_resolver` splits
+# `--- yaml --- body` and feeds the front block through `serde_yaml`.
+serde_yaml.workspace = true
+serde_urlencoded = "0.7"
+tokio.workspace = true
+# Stream project-scoped attachment files without buffering them into web
+# state. `StreamReader` remains shared by the SSE integration tests.
+tokio-util = { version = "0.7", features = ["io"] }
+tracing.workspace = true
+
+# V0.3 M5.2 — SSE event push.
+# `futures` provides Stream / StreamExt combinators (`flat_map`,
+# `filter_map`) used by the SSE handlers to bridge the broadcast
+# Receiver into an axum SSE response.
+# `tokio-stream` exposes `BroadcastStream`, the canonical adapter
+# from `tokio::sync::broadcast::Receiver` to `futures::Stream`.
+futures = "0.3"
+tokio-stream = { version = "0.1", features = ["sync"] }
+reqwest = { workspace = true, features = ["json", "stream", "cookies"] }
+
+# V0.3 M5.0 — pinned per docs/versions/v0-3/prd.md §3.2.2.
+# V0.3.2 F56 — enable `ws` feature so `axum::extract::ws::WebSocketUpgrade`
+# is available for the PTY relay endpoints.
+axum = { workspace = true, features = ["ws"] }
+
+# v0.9.0 reverse-connection — the satellite CLIENT (`src/satellite.rs`)
+# dials OUT to the daemon (`patele-host.v1` control channel + exec
+# dial-backs), and the daemon-side exec pump converts axum WS frames to
+# the `tungstenite::Message` bridge type. Same 0.24 pin as patele-harness
+# (matches axum 0.8's internal tungstenite).
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+tower-http = { version = "0.6", features = ["compression-br", "compression-gzip"] }
+# Constant-time token comparison (M5.3 token auth). Pulled in now so
+# `ServeOpts` can carry the token-file knob without churning dep
+# manifests when M5.3 lands.
+subtle = { workspace = true }
+# V0.3 M5.3 — auth middleware:
+# - `axum-extra` provides the `CookieJar` extractor (not in axum 0.8
+#   itself); the cookie shim sets a HttpOnly `patele_token` cookie so
+#   browser GETs / SSE auto-include credentials after the first
+#   `?token=patele:<...>` URL hit.
+# - `rand` 0.8 generates the 32-byte token persisted at
+#   `~/.patele/web-token` mode 0600.
+axum-extra = { version = "0.10", features = ["cookie"] }
+# Same `cookie` crate `axum-extra` re-exports (single 0.18 in the tree, so
+# the `Cookie` types unify) — declared directly only to reach
+# `cookie::time::Duration` for the session cookie's `Max-Age` (7-day
+# persistent login; axum-extra re-exports `Cookie`/`SameSite` but not `time`).
+cookie = "0.18"
+rand = "0.8"
+libc = "0.2"
+
+# V0.3.2 F53 — embed the vite-built SPA bundle (`web/dist/`) into the
+# binary so `patele web` ships the React UI without a separate static
+# files step. Asset routes live in `routes/assets.rs`.
+# `debug-embed`: without it a debug build does NOT embed — it reads
+# `<build worktree>/web/dist/` from disk on every request, so a debug binary
+# copied out of a worktree serves the SPA only until that worktree is removed,
+# then every `/app/*` 500s (#215). Embedding in every profile keeps any built
+# binary self-contained.
+rust-embed = { version = "8", features = ["debug-embed"] }
+mime_guess = "2"
+
+# v0.8.7 W5 (Item E) — OpenAPI auto-docs. `utoipa` derive +
+# `utoipa-axum::OpenApiRouter` aggregate every `/api/v1` route into one
+# spec (single source with the route table); `utoipa-scalar` serves the
+# Scalar UI at `/api/docs`. Both the spec (`/api/v1/openapi.json`) and
+# the UI sit inside the auth-gated stateful router, so the existing
+# web-token gate applies for free. See `routes/openapi.rs`.
+utoipa.workspace = true
+utoipa-axum.workspace = true
+utoipa-scalar.workspace = true
+
+# V0.3.2 F56 — WS PTY relay backend.
+# `futures-util` is promoted from dev-dep to runtime dep so the handler
+# can use `SinkExt::send` + `StreamExt::next` on the split `WebSocket`.
+# `nix` (signal feature) is kept available for the F57 follow-up which
+# wires pause/resume into the PTY refcount semantics — F56 itself only
+# refcounts subscribers and stops `tmux pipe-pane` on the last drop.
+# F56 relays *tmux* pane bytes via `pipe-pane` + a FIFO, so this crate
+# never owns a PTY pair. If a private `tmux attach` ever spawns instead of
+# `tmux send-keys`, add the PTY dependency back then.
+futures-util = "0.3"
+# `signal` keeps F57's planned SIGSTOP/SIGCONT path on the menu;
+# `fs` is required for `nix::sys::stat::Mode` + `nix::unistd::mkfifo`
+# (F56 uses these to create the FIFO under `~/.patele/pty/`).
+nix = { version = "0.29", default-features = false, features = ["signal", "fs"] }
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
+
+[dev-dependencies]
+tempfile = "3"
+async-trait.workspace = true
+tracing-subscriber.workspace = true
+# (sha2 moved to [dependencies] for the routing-charter endpoints; the
+# marketplace test fixture keeps using it from there.)
+# V0.3 M5.2 — SSE integration tests need to read the streaming body
+# line by line. `tokio-util::StreamReader` (declared above for runtime
+# attachment streaming too) bridges the response bytes to AsyncRead;
+# `futures-util` maps `reqwest::Error` → `std::io::Error`.
+# `serial_test` serialises tmux-touching tests so concurrent
+# session_name collisions can't happen even on `cargo test -j N`.
+serial_test = "3"
+nix = { version = "0.29", default-features = false, features = ["signal", "process"] }
+flate2.workspace = true

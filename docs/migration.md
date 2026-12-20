@@ -9,7 +9,7 @@ This fork narrows `ccteam` to **Pi** as the only agent harness and **Telegram** 
 - **Web Console**: all DSH pages, routes, menus, stores, APIs, config, logs and permissions are deleted (not hidden).
 - **MCP**: multi-vendor `install_*_mcp` / `mcp_register` configuration writers are removed. Six tools remain: `status`, `chat_send_file`, `agent`, `agent_read`, `agent_stop`, `pi_agent_status`.
 - **CLI**: `--dsh-web-bind`, relay/DSH flags and the `dsh-plugins/` companion package are removed.
-- **Environment**: only `PATELEBOT_PI_BIN` overrides the agent binary. All other `*_BIN` and vendor-specific variables are ignored.
+- **Environment**: only `PATELE_PI_BIN` overrides the agent binary. All other `*_BIN` and vendor-specific variables are ignored.
 
 ### 1.1 Web Console login (accounts, not tokens)
 
@@ -20,7 +20,7 @@ The console no longer signs people in with a pasted token.
   holds an HttpOnly session cookie (7 days) — no token lives in `localStorage` and `?token=…` links
   no longer authenticate.
 - **`?token=…` URLs stop working.** Use the Web address the daemon prints and sign in.
-- **`~/.patelebot/secrets/web-token` is now the ADMIN API token** (scripts / CLI), not a browser
+- **`~/.patele/secrets/web-token` is now the ADMIN API token** (scripts / CLI), not a browser
   login. It is adopted as the bootstrap admin's API token on first start, so existing scripts keep
   working. Each account can issue/revoke its own API token in **Settings → Account**.
 - **Per-user "personal links" are gone.** Accounts are created in **Settings → Admin → Users**
@@ -29,17 +29,17 @@ The console no longer signs people in with a pasted token.
 
 ## 2. Home directory
 
-- Active home: `~/.patelebot` (override with `PATELEBOT_HOME`).
+- Active home: `~/.patele` (override with `PATELE_HOME`).
 - The legacy `~/.ccteam` directory is **not** read implicitly. On upgrade:
-  1. `patelebot doctor` reports `[WARN] legacy home` if `~/.ccteam` exists.
-  2. Migrate with `patelebot doctor --migrate-legacy-home` (copies missing entries, never overwrites) or `python3 scripts/migrate_ccteam_home.py --from-legacy`.
-  3. The script also relocates the old flat `~/.patelebot` layout into the grouped layout (`secrets/`, `state/`, `cache/`); it is idempotent.
+  1. `patele doctor` reports `[WARN] legacy home` if `~/.ccteam` exists.
+  2. Migrate with `patele doctor --migrate-legacy-home` (copies missing entries, never overwrites) or `python3 scripts/migrate_ccteam_home.py --from-legacy`.
+  3. The script also relocates the old flat `~/.patele` layout into the grouped layout (`secrets/`, `state/`, `cache/`); it is idempotent.
 - Dry run: `python3 scripts/migrate_ccteam_home.py --dry-run`.
 
 ## 3. Configuration fields
 
 - Removed fields in `config.yaml`, `secrets/im-credentials.json` and other `secrets/*.json` (e.g. `claude_account`, `dsh_*`, per-vendor `budgets`, `slack`, `lark`, `discord`) are ignored on load — the daemon starts without panicking.
-- `patelebot doctor` reports `[WARN] config` listing the ignored fields so nothing disappears silently.
+- `patele doctor` reports `[WARN] config` listing the ignored fields so nothing disappears silently.
 - Existing `pi` settings (`budgets.pi`, Telegram credentials) are preserved.
 
 ## 4. Historical data
@@ -48,9 +48,9 @@ The console no longer signs people in with a pasted token.
 
 ## 5. Rollback
 
-1. Stop the daemon: `patelebot daemon stop`.
+1. Stop the daemon: `patele daemon stop`.
 2. Restore the previous binary (previous release tag / backup) and the previous home directory backup (the migration never deletes source files; `--from-legacy` copies and skips existing targets).
-3. Start the daemon: `patelebot daemon start`.
+3. Start the daemon: `patele daemon start`.
 
 ## 6. Removed configuration keys (summary)
 

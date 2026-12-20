@@ -1,5 +1,5 @@
 # References cloned for inspiration (not vendored).
-# See AGENTS.md §三 vendor 红线: 参考实现不是依赖,不进 patelebot 仓库。
+# See AGENTS.md §三 vendor 红线: 参考实现不是依赖,不进 patele 仓库。
 /references/
 
 # Rust build artifacts
@@ -12,7 +12,7 @@
 *~
 
 # Node tooling caches — the SPA's node_modules lives under
-# crates/patelebot-web/web/ (own .gitignore); never track one at the root.
+# crates/patele-web/web/ (own .gitignore); never track one at the root.
 node_modules/
 
 .claude
@@ -25,7 +25,7 @@ readme.local.txt
 # scripts/host-probe/run-probes.sh). Real demo GIFs land in
 # docs/v0-6-0/demos/ when V0.6.1 records them.
 .probe-results/
-.patelebot
+.patele
 .codegraph
 
 # Claude Telegram (added by claude-telegram-workspace/install.sh)
@@ -44,17 +44,17 @@ nohup.out
 .env
 
 # Local skill installs (mattpocock/skills etc.) — prompt-type plugin content
-# never enters the patelebot repo (AGENTS.md §三红线).
+# never enters the patele repo (AGENTS.md §三红线).
 .agents/
 skills-lock.json
 
 # Machine-local notes (machine profiles / calibration numbers never enter the repo)
 *.local.md
 
-# Smoke-run artifact: a CWD-rooted `PATELEBOT_HOME=<repo>` smoke makes
-# patelebot_core::config::config_path resolve to <repo>/config.yaml. Repo root
-# is never the real config home (runtime config = ~/.patelebot/config.yaml).
+# Smoke-run artifact: a CWD-rooted `PATELE_HOME=<repo>` smoke makes
+# patele_core::config::config_path resolve to <repo>/config.yaml. Repo root
+# is never the real config home (runtime config = ~/.patele/config.yaml).
 /config.yaml
-patelebot-hub/
+patele-hub/
 cleat/
 __pycache__/

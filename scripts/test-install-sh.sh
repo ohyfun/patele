@@ -35,11 +35,11 @@ fi
 # cannot drift onto two different binaries. Needs no network/server.
 ladder_tmp="$(mktemp -d)"
 mkdir -p "$ladder_tmp/target/release" "$ladder_tmp/realbin" "$ladder_tmp/linkdir" "$ladder_tmp/ro"
-printf '#!/bin/sh\n' >"$ladder_tmp/target/release/patelebot"
-printf '#!/bin/sh\n' >"$ladder_tmp/realbin/patelebot"
-chmod +x "$ladder_tmp/target/release/patelebot" "$ladder_tmp/realbin/patelebot"
-ln -sf "$ladder_tmp/target/release/patelebot" "$ladder_tmp/linkdir/patelebot"
-cp "$ladder_tmp/realbin/patelebot" "$ladder_tmp/ro/patelebot"
+printf '#!/bin/sh\n' >"$ladder_tmp/target/release/patele"
+printf '#!/bin/sh\n' >"$ladder_tmp/realbin/patele"
+chmod +x "$ladder_tmp/target/release/patele" "$ladder_tmp/realbin/patele"
+ln -sf "$ladder_tmp/target/release/patele" "$ladder_tmp/linkdir/patele"
+cp "$ladder_tmp/realbin/patele" "$ladder_tmp/ro/patele"
 
 expect_dir() {
     _want="$1"; _got="$2"; _label="$3"
@@ -51,11 +51,11 @@ expect_dir() {
 }
 
 # Explicit override always wins (CI / packagers pin it).
-expect_dir "/opt/patelebot-bin" \
-    "$(PATELEBOT_INSTALL_DIR=/opt/patelebot-bin HOME="$ladder_tmp" sh "$INSTALL" --print-install-dir)" \
-    "ladder: explicit PATELEBOT_INSTALL_DIR wins"
+expect_dir "/opt/patele-bin" \
+    "$(PATELE_INSTALL_DIR=/opt/patele-bin HOME="$ladder_tmp" sh "$INSTALL" --print-install-dir)" \
+    "ladder: explicit PATELE_INSTALL_DIR wins"
 
-# An already-installed patelebot is where the upgrade must land — that is what
+# An already-installed patele is where the upgrade must land — that is what
 # stops a second binary from appearing.
 expect_dir "$ladder_tmp/realbin" \
     "$(PATH="$ladder_tmp/realbin:/usr/bin:/bin" HOME="$ladder_tmp" sh "$INSTALL" --print-install-dir)" \
@@ -87,12 +87,12 @@ expect_dir "$ladder_tmp/.local/bin" \
     "ladder: default when nothing is installed"
 
 # ---- shadow-copy warning ----
-# A second patelebot earlier on PATH silently wins, so an upgrade looks like it did
+# A second patele earlier on PATH silently wins, so an upgrade looks like it did
 # nothing. install.sh reports (never deletes) the others. Source just the two
 # helpers so this needs no network.
 sed -n '/^canonical_bin()/,/^}/p;/^warn_shadow_copies()/,/^}/p' "$INSTALL" >"$ladder_tmp/fns.sh"
-ln -sf "$ladder_tmp/realbin/patelebot" "$ladder_tmp/linkdir/alias-patelebot"
-mkdir -p "$ladder_tmp/samefile" && ln -sf "$ladder_tmp/realbin/patelebot" "$ladder_tmp/samefile/patelebot"
+ln -sf "$ladder_tmp/realbin/patele" "$ladder_tmp/linkdir/alias-patele"
+mkdir -p "$ladder_tmp/samefile" && ln -sf "$ladder_tmp/realbin/patele" "$ladder_tmp/samefile/patele"
 
 shadow_report() {
     PATH="$1" sh -c '
@@ -102,16 +102,16 @@ shadow_report() {
     ' _ "$ladder_tmp/fns.sh" "$2"
 }
 
-# `ro/patelebot` is a genuine second copy → reported.
-_out="$(shadow_report "$ladder_tmp/realbin:$ladder_tmp/ro:/usr/bin:/bin" "$ladder_tmp/realbin/patelebot")"
+# `ro/patele` is a genuine second copy → reported.
+_out="$(shadow_report "$ladder_tmp/realbin:$ladder_tmp/ro:/usr/bin:/bin" "$ladder_tmp/realbin/patele")"
 case "$_out" in
-    *"$ladder_tmp/ro/patelebot"*) echo "PASS  shadow: reports a rival copy" ;;
+    *"$ladder_tmp/ro/patele"*) echo "PASS  shadow: reports a rival copy" ;;
     *) echo "FAIL  shadow: rival copy not reported. got: $_out" >&2; exit 1 ;;
 esac
 
-# `samefile/patelebot` is a SYMLINK to the installed binary — the same file, not a
+# `samefile/patele` is a SYMLINK to the installed binary — the same file, not a
 # rival. Reporting it would be a false alarm on every symlinked install.
-_out="$(shadow_report "$ladder_tmp/realbin:$ladder_tmp/samefile:/usr/bin:/bin" "$ladder_tmp/realbin/patelebot")"
+_out="$(shadow_report "$ladder_tmp/realbin:$ladder_tmp/samefile:/usr/bin:/bin" "$ladder_tmp/realbin/patele")"
 if [ -z "$_out" ]; then
     echo "PASS  shadow: symlink to the same binary is not a rival"
 else
@@ -120,7 +120,7 @@ else
 fi
 
 # Nothing else on PATH → silent.
-_out="$(shadow_report "$ladder_tmp/realbin:/usr/bin:/bin" "$ladder_tmp/realbin/patelebot")"
+_out="$(shadow_report "$ladder_tmp/realbin:/usr/bin:/bin" "$ladder_tmp/realbin/patele")"
 if [ -z "$_out" ]; then
     echo "PASS  shadow: silent when the install is the only copy"
 else
@@ -147,14 +147,14 @@ trap cleanup EXIT INT TERM
 
 tag="v0.0.0-test"
 suffix="linux-x64"
-asset="patelebot-${tag}-${suffix}.tar.gz"
-stage="$tmp/patelebot-${tag}-${suffix}"
+asset="patele-${tag}-${suffix}.tar.gz"
+stage="$tmp/patele-${tag}-${suffix}"
 mkdir -p "$stage"
-cat > "$stage/patelebot" <<EOF
+cat > "$stage/patele" <<EOF
 #!/bin/sh
-echo "patelebot fake $tag"
+echo "patele fake $tag"
 EOF
-chmod +x "$stage/patelebot"
+chmod +x "$stage/patele"
 (cd "$tmp" && tar -czf "$asset" "$(basename "$stage")")
 (cd "$tmp" && sha256sum "$asset" > SHA256SUMS)
 
@@ -207,9 +207,9 @@ chmod +x "$shim"
 # ---- happy-path install ----
 sandbox="$tmp/install"
 mkdir -p "$sandbox"
-if PATELEBOT_REPO="$fake_repo" PATELEBOT_INSTALL_DIR="$sandbox" \
+if PATELE_REPO="$fake_repo" PATELE_INSTALL_DIR="$sandbox" \
        sh "$shim" > "$tmp/install.log" 2>&1; then
-    if [ -x "$sandbox/patelebot" ] && [ "$("$sandbox/patelebot")" = "patelebot fake $tag" ]; then
+    if [ -x "$sandbox/patele" ] && [ "$("$sandbox/patele")" = "patele fake $tag" ]; then
         echo "PASS  happy-path install (binary placed + executable)"
     else
         echo "FAIL  binary missing/non-functional after install" >&2
@@ -222,14 +222,14 @@ else
     exit 1
 fi
 
-# ---- PINNED-tag path (PATELEBOT_VERSION) ----
+# ---- PINNED-tag path (PATELE_VERSION) ----
 rm -rf "$sandbox" && mkdir -p "$sandbox"
-if PATELEBOT_REPO="$fake_repo" PATELEBOT_INSTALL_DIR="$sandbox" PATELEBOT_VERSION="$tag" \
+if PATELE_REPO="$fake_repo" PATELE_INSTALL_DIR="$sandbox" PATELE_VERSION="$tag" \
        sh "$shim" > "$tmp/install-pin.log" 2>&1; then
     if grep -q "Using pinned version: $tag" "$tmp/install-pin.log"; then
-        echo "PASS  PATELEBOT_VERSION pin uses env tag (skips API)"
+        echo "PASS  PATELE_VERSION pin uses env tag (skips API)"
     else
-        echo "FAIL  PATELEBOT_VERSION pin not honoured" >&2
+        echo "FAIL  PATELE_VERSION pin not honoured" >&2
         cat "$tmp/install-pin.log" >&2
         exit 1
     fi
@@ -243,7 +243,7 @@ fi
 cp "$dl/SHA256SUMS" "$dl/SHA256SUMS.orig"
 sed -e 's/^[0-9a-f]\{8\}/00000000/' "$dl/SHA256SUMS.orig" > "$dl/SHA256SUMS"
 rm -rf "$sandbox" && mkdir -p "$sandbox"
-if PATELEBOT_REPO="$fake_repo" PATELEBOT_INSTALL_DIR="$sandbox" \
+if PATELE_REPO="$fake_repo" PATELE_INSTALL_DIR="$sandbox" \
        sh "$shim" > "$tmp/install-bad.log" 2>&1; then
     echo "FAIL  install.sh accepted a corrupted SHA256SUMS (security regression!)" >&2
     cat "$tmp/install-bad.log" >&2
@@ -261,7 +261,7 @@ cp "$dl/SHA256SUMS.orig" "$dl/SHA256SUMS"
 grep -v "$asset" "$dl/SHA256SUMS" > "$dl/SHA256SUMS.empty" || true
 mv "$dl/SHA256SUMS.empty" "$dl/SHA256SUMS"
 rm -rf "$sandbox" && mkdir -p "$sandbox"
-if PATELEBOT_REPO="$fake_repo" PATELEBOT_INSTALL_DIR="$sandbox" \
+if PATELE_REPO="$fake_repo" PATELE_INSTALL_DIR="$sandbox" \
        sh "$shim" > "$tmp/install-missing.log" 2>&1; then
     echo "FAIL  install.sh accepted missing asset entry" >&2
     cat "$tmp/install-missing.log" >&2
@@ -289,7 +289,7 @@ exec /usr/bin/uname "$@"
 EOF
 chmod +x "$fakebin/uname"
 rm -rf "$sandbox" && mkdir -p "$sandbox"
-if PATH="$fakebin:$PATH" PATELEBOT_REPO="$fake_repo" PATELEBOT_INSTALL_DIR="$sandbox" \
+if PATH="$fakebin:$PATH" PATELE_REPO="$fake_repo" PATELE_INSTALL_DIR="$sandbox" \
        sh "$shim" > "$tmp/install-unsupported.log" 2>&1; then
     echo "FAIL  install.sh accepted unsupported platform" >&2
     cat "$tmp/install-unsupported.log" >&2

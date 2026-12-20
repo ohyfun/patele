@@ -11,11 +11,11 @@ Start the daemon once, then run everything from your browser.
 Requires macOS, Linux, or Windows (WSL2) and the Pi coding CLI (`pi`) signed in.
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/firstintent/patelebot/main/install.sh | sh
-patelebot daemon start
+curl -sSL https://raw.githubusercontent.com/firstintent/patele/main/install.sh | sh
+patele daemon start
 ```
 
-Open the Web address printed in your terminal from any desktop or mobile browser and sign in. A fresh install starts with **`patele` / `patele`**, and the first sign-in asks you to set a new password. *(If you run `patelebot daemon start` inside a repo, it registers that repo automatically too.)*
+Open the Web address printed in your terminal from any desktop or mobile browser and sign in. A fresh install starts with **`patele` / `patele`**, and the first sign-in asks you to set a new password. *(If you run `patele daemon start` inside a repo, it registers that repo automatically too.)*
 
 ---
 
@@ -31,17 +31,17 @@ Open the Web address printed in your terminal from any desktop or mobile browser
 ## 3. Daemon Lifecycle & Uninstall
 
 ```bash
-patelebot daemon start     # start in background (prints the Web Console URL)
-patelebot daemon status    # check running state and version
-patelebot daemon restart   # restart the daemon
-patelebot daemon stop      # stop the daemon (sessions stay intact)
-patelebot update           # upgrade and restart gracefully
+patele daemon start     # start in background (prints the Web Console URL)
+patele daemon status    # check running state and version
+patele daemon restart   # restart the daemon
+patele daemon stop      # stop the daemon (sessions stay intact)
+patele update           # upgrade and restart gracefully
 ```
 
-Uninstall (keeps `~/.patelebot`):
+Uninstall (keeps `~/.patele`):
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/firstintent/patelebot/main/install.sh | sh -s -- --uninstall
+curl -sSL https://raw.githubusercontent.com/firstintent/patele/main/install.sh | sh -s -- --uninstall
 ```
 
 ---

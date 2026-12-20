@@ -1,0 +1,64 @@
+[package]
+name = "patele-im"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "patele IM daemon — Telegram bot bridge for the Pi coding agent (library only; runs inside `patele start`)"
+
+# V0.6.1 F130 — `[[bin]]` removed. The IM supervisor loop runs inside
+# `patele start` as one tokio task alongside the orchestrator and the
+# embedded web UI, all sharing one shutdown channel. Library entry:
+# `patele_im::run_daemon_with_shutdown`.
+
+[dependencies]
+# Primitives plus the current concrete adapter factories; execution moves
+# out of core in the next P1 slice.
+patele-core.workspace = true
+# HarnessAdapter trait + cross-vendor thread/event types.
+patele-harness.workspace = true
+# Cost tracking from progress events the daemon may surface.
+patele-cost.workspace = true
+
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+regex.workspace = true
+# tg-6955 — picker button label alignment (display-cell trim + tail padding).
+unicode-width.workspace = true
+# HTTP client for Telegram getUpdates / Bot API calls.
+reqwest = { workspace = true, features = ["json", "multipart"] }
+# v0.8.9 Phase 2 — sha256 integrity verification of patele-hub plugin bodies
+# (`hub::fetch_plugin_body` checks the fetched body against the hub index's
+# `content_sha`; `hub::installed_status` hashes on-disk bytes to detect an
+# available update). Refuses a tampered body instead of writing it.
+sha2.workspace = true
+# UNIX-only signalling for graceful supervisor SIGTERM (libc::kill).
+libc = "0.2"
+# Lightweight WebSocket Channel used for local/browser IM e2e validation.
+# Tests use plain-TCP localhost peers, so the TLS feature is a runtime-only
+# requirement.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+
+# The Channel trait + the slim Telegram provider live in-crate under
+# src/transport/providers/*. Telegram uses long-polling getUpdates (no
+# webhook server, no public URL needed).
+
+[features]
+# patele supports exactly one chat platform: Telegram. The feature gate
+# stays so the provider tree remains explicit and testable in isolation.
+default = ["telegram"]
+telegram = []
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }

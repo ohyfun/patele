@@ -1,33 +1,33 @@
-# patelebot Makefile — thin convenience wrappers around cargo / npm / the CLI.
+# patele Makefile — thin convenience wrappers around cargo / npm / the CLI.
 #
 #   make gate            # full pre-push gate: fmt + clippy + tests + SPA
-#   make install         # THE install: build optimized (thin LTO) + copy to $(BIN_DIR)/patelebot
-#                        #   + `patelebot daemon restart` (self-managed setsid daemon;
+#   make install         # THE install: build optimized (thin LTO) + copy to $(BIN_DIR)/patele
+#                        #   + `patele daemon restart` (self-managed setsid daemon;
 #                        #   migrates any legacy systemd/launchd unit) + next steps
 #   make start           # run the daemon in the FOREGROUND (dev / one-off)
 #   make wipe            # reset runtime state (keeps secrets + config + routing)
 #
 # Override locations:  make BIN_DIR=/usr/local/bin install     # this run only
-#                       PATELEBOT_INSTALL_DIR=/usr/local/bin ...   # both install modes
+#                       PATELE_INSTALL_DIR=/usr/local/bin ...   # both install modes
 #                       make WEB_PORT=8080 start
-#                       make PATELEBOT_HOME=~/.patelebot2 wipe
+#                       make PATELE_HOME=~/.patele2 wipe
 #
 # `make install` and `install.sh` install the SAME file: BIN_DIR is resolved by
-# calling `install.sh --print-install-dir`, so prefer PATELEBOT_INSTALL_DIR — it is
+# calling `install.sh --print-install-dir`, so prefer PATELE_INSTALL_DIR — it is
 # the knob both modes read.
 
 # --- Configuration -----------------------------------------------------------
 
 # Install destination. `make install` and `install.sh` MUST land on the same
-# file, or a machine ends up with two patelebot binaries and whichever sorts first
+# file, or a machine ends up with two patele binaries and whichever sorts first
 # on PATH silently wins ("I rebuilt and it still misbehaves").
 #
 # So the ladder lives in exactly one place — install.sh — and this asks it:
-# explicit PATELEBOT_INSTALL_DIR/BIN_DIR → wherever patelebot already lives (skipping
+# explicit PATELE_INSTALL_DIR/BIN_DIR → wherever patele already lives (skipping
 # build trees) → $(HOME)/.local/bin. Reimplementing it here would recreate the
 # very drift it prevents. The fallback covers a checkout without install.sh.
 BIN_DIR      ?= $(shell sh $(CURDIR)/install.sh --print-install-dir 2>/dev/null || echo $(HOME)/.local/bin)
-BIN_NAME     := patelebot
+BIN_NAME     := patele
 BIN_LINK     := $(BIN_DIR)/$(BIN_NAME)
 # Cargo may redirect its target directory through CARGO_TARGET_DIR or
 # .cargo/config.toml. Resolve the same directory Cargo uses instead of assuming
@@ -35,22 +35,22 @@ BIN_LINK     := $(BIN_DIR)/$(BIN_NAME)
 # `cargo metadata` when the caller already supplied the environment variable.
 CARGO_TARGET_DIR_RESOLVED = $(or $(strip $(CARGO_TARGET_DIR)),$(shell cargo metadata --no-deps --format-version 1 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p'))
 INSTALL_BIN  = $(abspath $(CARGO_TARGET_DIR_RESOLVED))/local-release/$(BIN_NAME)
-PATELEBOT_HOME  ?= $(HOME)/.patelebot
-WEB_DIR      := $(CURDIR)/crates/patelebot-web/web
+PATELE_HOME  ?= $(HOME)/.patele
+WEB_DIR      := $(CURDIR)/crates/patele-web/web
 WEB_PORT     ?= 7331
-# The actual bind passed to `patelebot start --web-bind`. 0.0.0.0 => LAN-reachable
+# The actual bind passed to `patele start --web-bind`. 0.0.0.0 => LAN-reachable
 # with token auth auto-enabled; use WEB_BIND=127.0.0.1:$(WEB_PORT) for loopback.
 WEB_BIND     ?= 0.0.0.0:$(WEB_PORT)
 
-# Runtime dirs reset by `make wipe` (~/.patelebot/{state,run,cache}). Kept:
+# Runtime dirs reset by `make wipe` (~/.patele/{state,run,cache}). Kept:
 # secrets/ (web-token, IM creds, per-user files), config.yaml, routing.md,
 # hooks/ — so creds + prefs survive a reset.
 WIPE_DIRS    := state run cache
 
-# v0.9.7 — the daemon is self-managed via `patelebot daemon *`
+# v0.9.7 — the daemon is self-managed via `patele daemon *`
 # (setsid pid-detach); systemd/launchd are retired. The daemon log lives at
-# $(PATELEBOT_HOME)/daemon.log on every platform.
-DAEMON_LOG   := $(PATELEBOT_HOME)/daemon.log
+# $(PATELE_HOME)/daemon.log on every platform.
+DAEMON_LOG   := $(PATELE_HOME)/daemon.log
 
 .DEFAULT_GOAL := help
 .PHONY: help build release clean fmt fmt-check clippy check test test-web test-files-browser perf-gate \
@@ -64,47 +64,47 @@ DAEMON_LOG   := $(PATELEBOT_HOME)/daemon.log
 # --- Help --------------------------------------------------------------------
 
 help:
-	@printf '\033[1mpatelebot Makefile\033[0m\n\n'
+	@printf '\033[1mpatele Makefile\033[0m\n\n'
 	@printf '\033[1mBuild & test\033[0m\n'
 	@printf '  make build         cargo build (debug)\n'
 	@printf '  make release       cargo build --release\n'
 	@printf '  make fmt           cargo fmt --all\n'
 	@printf '  make clippy        cargo clippy --workspace --all-targets -D warnings\n'
-	@printf '  make test          cargo test (workspace, excl patelebot-web)\n'
-	@printf '  make test-web      cargo test -p patelebot-web\n'
+	@printf '  make test          cargo test (workspace, excl patele-web)\n'
+	@printf '  make test-web      cargo test -p patele-web\n'
 	@printf '  make perf-gate     generated ~200MB in-process performance gate (release)\n'
 	@printf '  make web           build the SPA (tsc + vite)\n'
 	@printf '  make web-check     SPA eslint + vitest\n'
 	@printf '  \033[1mmake gate\033[0m          full pre-push gate (fmt+clippy+test+test-web+web-check)\n'
 	@printf '  make clean         cargo clean + rm SPA dist\n\n'
 	@printf '\033[1mInstall\033[0m\n'
-	@printf '  \033[1mmake install\033[0m       optimized build (thin LTO) + atomic copy + `patelebot daemon restart` (self-managed daemon)\n'
+	@printf '  \033[1mmake install\033[0m       optimized build (thin LTO) + atomic copy + `patele daemon restart` (self-managed daemon)\n'
 	@printf '  make uninstall     stop the daemon + remove the executable (state untouched)\n'
 	@printf '  make reinstall     uninstall + install\n\n'
 	@printf '\033[1mRun foreground (daemon = IM gateway + web UI + MCP, one process)\033[0m\n'
-	@printf '  make config        patelebot config   (register MCP + IM creds + prefs)\n'
-	@printf '  make init          patelebot init     (initialize the current dir as a project)\n'
-	@printf '  make start         patelebot start    (foreground; web UI at %s)\n' '$(WEB_BIND)'
-	@printf '  make status        patelebot status   (daemon health + sessions)\n'
-	@printf '  make doctor        patelebot doctor --verify-mcp\n'
-	@printf '  make stop          patelebot stop     (stop the daemon; sessions resume on next start)\n\n'
+	@printf '  make config        patele config   (register MCP + IM creds + prefs)\n'
+	@printf '  make init          patele init     (initialize the current dir as a project)\n'
+	@printf '  make start         patele start    (foreground; web UI at %s)\n' '$(WEB_BIND)'
+	@printf '  make status        patele status   (daemon health + sessions)\n'
+	@printf '  make doctor        patele doctor --verify-mcp\n'
+	@printf '  make stop          patele stop     (stop the daemon; sessions resume on next start)\n\n'
 	@printf '\033[1mDaemon ops (self-managed setsid daemon; Linux / macOS / WSL, one mechanism)\033[0m\n'
-	@printf '  make daemon-status     patelebot daemon status  (pid / ready / running-vs-binary version)\n'
-	@printf '  make daemon-logs       patelebot daemon logs -f  (%s)\n' '$(DAEMON_LOG)'
-	@printf '  make daemon-restart    rebuild + deploy release + patelebot daemon restart\n'
-	@printf '  make daemon-stop       patelebot daemon stop\n'
-	@printf '  make daemon-start      patelebot daemon start\n\n'
+	@printf '  make daemon-status     patele daemon status  (pid / ready / running-vs-binary version)\n'
+	@printf '  make daemon-logs       patele daemon logs -f  (%s)\n' '$(DAEMON_LOG)'
+	@printf '  make daemon-restart    rebuild + deploy release + patele daemon restart\n'
+	@printf '  make daemon-stop       patele daemon stop\n'
+	@printf '  make daemon-start      patele daemon start\n\n'
 	@printf '\033[1mState reset (destructive)\033[0m\n'
-	@printf '  make wipe          rm %s/{%s} (keeps secrets/, hooks/, config.yaml, routing.md)\n' '$(PATELEBOT_HOME)' 'state,run,cache'
-	@printf '  make nuke          rm -rf %s   (requires CONFIRM=1)\n' '$(PATELEBOT_HOME)'
+	@printf '  make wipe          rm %s/{%s} (keeps secrets/, hooks/, config.yaml, routing.md)\n' '$(PATELE_HOME)' 'state,run,cache'
+	@printf '  make nuke          rm -rf %s   (requires CONFIRM=1)\n' '$(PATELE_HOME)'
 
 # --- Build & test ------------------------------------------------------------
 
-# Propagate an explicit skip to the patelebot-web build.rs whether it arrives as an
-# environment variable (PATELEBOT_SKIP_WEB_BUILD=1 make ...) or a make variable
-# (make PATELEBOT_SKIP_WEB_BUILD=1 ...) — make exports only env-origin vars by default.
-ifdef PATELEBOT_SKIP_WEB_BUILD
-export PATELEBOT_SKIP_WEB_BUILD
+# Propagate an explicit skip to the patele-web build.rs whether it arrives as an
+# environment variable (PATELE_SKIP_WEB_BUILD=1 make ...) or a make variable
+# (make PATELE_SKIP_WEB_BUILD=1 ...) — make exports only env-origin vars by default.
+ifdef PATELE_SKIP_WEB_BUILD
+export PATELE_SKIP_WEB_BUILD
 endif
 
 # A command-line make override must reach Cargo too. Environment-origin
@@ -115,16 +115,16 @@ export CARGO_TARGET_DIR
 endif
 
 # Preflight for from-source builds. `make build/release/web/clippy/test/...`
-# compile the patelebot-web crate, whose build.rs shells out to `npm` to bundle the
+# compile the patele-web crate, whose build.rs shells out to `npm` to bundle the
 # web console — so this machine needs Node.js (node + npm). This is a DEVELOPER
 # prerequisite ONLY: end users install the prebuilt binary
 # (`curl ... install.sh | sh`) with the SPA already baked in and never touch
 # Node. Fail fast here with the exact fix instead of letting build.rs die
 # cryptically mid-compile. Bypass for a CLI/daemon-only build (placeholder web
-# console — also how cross-machine satellites build): PATELEBOT_SKIP_WEB_BUILD=1.
+# console — also how cross-machine satellites build): PATELE_SKIP_WEB_BUILD=1.
 require-node:
-	@if [ "$(PATELEBOT_SKIP_WEB_BUILD)" = "1" ]; then \
-	    printf '\033[33m==>\033[0m PATELEBOT_SKIP_WEB_BUILD=1 set — skipping the SPA build (placeholder web console).\n'; \
+	@if [ "$(PATELE_SKIP_WEB_BUILD)" = "1" ]; then \
+	    printf '\033[33m==>\033[0m PATELE_SKIP_WEB_BUILD=1 set — skipping the SPA build (placeholder web console).\n'; \
 	elif command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then \
 	    :; \
 	else \
@@ -135,9 +135,9 @@ require-node:
 	    else \
 	        printf '      sudo apt install nodejs npm                 # (or your distro equivalent), then re-run\n' >&2; \
 	    fi; \
-	    printf '      PATELEBOT_SKIP_WEB_BUILD=1 make %s   # CLI/daemon only, placeholder web console\n' '$(MAKECMDGOALS)' >&2; \
+	    printf '      PATELE_SKIP_WEB_BUILD=1 make %s   # CLI/daemon only, placeholder web console\n' '$(MAKECMDGOALS)' >&2; \
 	    printf '\n    End users need neither Rust nor Node — install the prebuilt binary instead:\n' >&2; \
-	    printf '      curl -sSL https://raw.githubusercontent.com/firstintent/patelebot/main/install.sh | sh\n' >&2; \
+	    printf '      curl -sSL https://raw.githubusercontent.com/firstintent/patele/main/install.sh | sh\n' >&2; \
 	    exit 1; \
 	fi
 
@@ -163,35 +163,35 @@ clippy: require-node
 # Quick correctness gate without tests (fmt + clippy; clippy type-checks too).
 check: fmt-check clippy
 
-# Rust core gate — patelebot-web runs separately (its WS/PTY tests need a real
+# Rust core gate — patele-web runs separately (its WS/PTY tests need a real
 # terminal). `--no-fail-fast` so one env-flaky test doesn't mask the count.
 test: require-node
-	cargo test --workspace --exclude patelebot-web --no-fail-fast
+	cargo test --workspace --exclude patele-web --no-fail-fast
 
 # Deterministic baseline gate — the subset whose pass-count must never regress
 # (「基线只增不减」; CI `check.yml::test` runs the same selection, so a green CI
 # run is the clean-environment arbiter). The target selectors keep the
 # hang-prone / env-flaky integration tests (`tests/*.rs`) out, so the count is
 # stable. `--bins` is load-bearing: a binary-only crate has NO lib target, so a
-# `--lib`-only run covered ZERO of `patelebot-cli`'s tests — that blind spot let a
+# `--lib`-only run covered ZERO of `patele-cli`'s tests — that blind spot let a
 # broken `web_chat_bridge` restart test rot unnoticed on main. This Makefile is
 # the gate's one executable home; there is no prose copy elsewhere.
 test-baseline: require-node
-	cargo test --workspace --exclude patelebot-web --lib --bins --no-fail-fast
+	cargo test --workspace --exclude patele-web --lib --bins --no-fail-fast
 
 test-web: require-node
-	cargo test -p patelebot-web
+	cargo test -p patele-web
 
 # #219 — real browser verification against the tempdir-backed file API.
 test-files-browser: require-node
-	cargo test -p patelebot-web --test files_test preview_runs_relative_modules_and_css_inside_an_opaque_browser_sandbox -- --ignored
+	cargo test -p patele-web --test files_test preview_runs_relative_modules_and_css_inside_an_opaque_browser_sandbox -- --ignored
 	cd $(WEB_DIR) && npm test -- --grep 'file workspace|mobile Files'
 
 # Explicit, release-profile performance contract. The integration target
-# returns immediately unless PATELEBOT_PERF_GATE=1, so ordinary test targets never
+# returns immediately unless PATELE_PERF_GATE=1, so ordinary test targets never
 # generate the large fixture or start its in-process server.
 perf-gate: require-node
-	PATELEBOT_PERF_GATE=1 cargo test --release -p patelebot-web --test perf_gate_test -- --nocapture --test-threads=1
+	PATELE_PERF_GATE=1 cargo test --release -p patele-web --test perf_gate_test -- --nocapture --test-threads=1
 
 web-deps: require-node
 	cd $(WEB_DIR) && npm ci
@@ -210,18 +210,18 @@ gate: fmt-check clippy test test-web web-check
 #
 # `make install` is THE product install: optimized build (Cargo profile
 # `local-release` = release with thin LTO, see Cargo.toml) → atomic executable
-# copy → `patelebot daemon restart` (self-managed setsid daemon). The installed
+# copy → `patele daemon restart` (self-managed setsid daemon). The installed
 # executable is deliberately independent of Cargo's build tree: shared target
 # cleanup or a redirected CARGO_TARGET_DIR must never break the live daemon.
 # `daemon restart` runs the one-time legacy-unit takeover, so a dev box that
 # used to run the old systemd/launchd service migrates cleanly on this install.
 #
-# It also stamps ~/.patelebot/install-channel as `source`. That matters BECAUSE the
-# destination is now shared with install.sh: `patelebot update` can no longer tell
+# It also stamps ~/.patele/install-channel as `source`. That matters BECAUSE the
+# destination is now shared with install.sh: `patele update` can no longer tell
 # the two apart by path, and without this marker it classifies a locally built
 # binary as `standalone` (the ~/.local/bin heuristic) and replaces it with the
 # latest published release — silently discarding the build under test. The
-# schema is owned by `patelebot_core::install_channel::InstallMarker`; unknown
+# schema is owned by `patele_core::install_channel::InstallMarker`; unknown
 # fields are ignored, and `tag` is absent here on purpose (no release tag).
 
 install-binary: require-node
@@ -239,8 +239,8 @@ install-binary: require-node
 	mv -f "$$_tmp" "$(BIN_LINK)"; \
 	trap - EXIT HUP INT TERM; \
 	printf 'installed: %s (copied from %s)\n' '$(BIN_LINK)' "$$_release_bin"; \
-	_marker="$(PATELEBOT_HOME)/install-channel"; \
-	mkdir -p "$(PATELEBOT_HOME)" 2>/dev/null || true; \
+	_marker="$(PATELE_HOME)/install-channel"; \
+	mkdir -p "$(PATELE_HOME)" 2>/dev/null || true; \
 	printf '{\n  "channel": "source",\n  "bin": "%s",\n  "installed_at": "%s"\n}\n' \
 	    '$(BIN_LINK)' "$$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo '')" \
 	    > "$$_marker" 2>/dev/null || true
@@ -254,7 +254,7 @@ install: install-binary
 	@$(MAKE) --no-print-directory next-steps
 
 # Internal: poll the fresh daemon for its web URL (≤20s; the `web url:` line of
-# `patelebot status` is a ready-to-click login link), then print where to finish
+# `patele status` is a ready-to-click login link), then print where to finish
 # setup — MCP registration, projects, and IM credentials all live in the console.
 next-steps:
 	@_url=""; _i=0; \
@@ -264,19 +264,18 @@ next-steps:
 	    [ -n "$$_url" ] && break; \
 	    sleep 1; _i=$$((_i + 1)); \
 	done; \
-	printf '\n\033[32mpatelebot is up\033[0m — self-managed daemon (setsid; survives logout).\n'; \
-	printf '  Not auto-started on boot: re-run `patelebot daemon start` after a reboot\n'; \
+	printf '\n\033[32mpatele is up\033[0m — self-managed daemon (setsid; survives logout).\n'; \
+	printf '  Not auto-started on boot: re-run `patele daemon start` after a reboot\n'; \
 	printf '  (or add it to your login shell / a @reboot cron).\n\n'; \
 	if [ -n "$$_url" ]; then \
 	    printf '  Web console:  %s\n' "$$_url"; \
 	else \
 	    printf '  Web console:  daemon still starting — get the login link with:  %s status\n' '$(BIN_NAME)'; \
 	fi; \
-	printf '                (token also at %s/secrets/web-token)\n\n' '$(PATELEBOT_HOME)'; \
+	printf '                (token also at %s/secrets/web-token)\n\n' '$(PATELE_HOME)'; \
 	printf '  Finish setup in the console:\n'; \
 	printf '    1. Register MCP (one-time)\n'; \
-	printf '    2. Create a project\n'; \
-	printf '    3. Settings -> IM: connect Telegram (bot token)\n\n'; \
+	printf '    2. Create a project\n\n'; \
 	printf '  Ops: make daemon-logs | make daemon-restart | make daemon-stop\n'
 
 uninstall:
@@ -289,7 +288,7 @@ uninstall:
 	else \
 	    printf 'not installed: %s\n' '$(BIN_LINK)'; \
 	fi
-	@printf 'note: any pre-0.9.7 systemd/launchd unit is swept by `patelebot daemon start` (auto-takeover) or `install.sh --uninstall`.\n'
+	@printf 'note: any pre-0.9.7 systemd/launchd unit is swept by `patele daemon start` (auto-takeover) or `install.sh --uninstall`.\n'
 
 reinstall: uninstall install
 
@@ -300,7 +299,7 @@ require-cli:
 
 # --- Run (foreground) --------------------------------------------------------
 #
-# `patelebot start` runs ONE process: the IM gateway + the embedded web UI + the
+# `patele start` runs ONE process: the IM gateway + the embedded web UI + the
 # MCP socket. Foreground only — the unattended, auto-restarting service is what
 # `make install` sets up. Sessions spawn on demand and resume by sid across
 # restarts.
@@ -326,7 +325,7 @@ stop: require-cli
 
 # --- Daemon ops (self-managed setsid daemon; one mechanism, all platforms) ----
 #
-# Why: `patelebot start` is a FOREGROUND process tied to its terminal. `patelebot
+# Why: `patele start` is a FOREGROUND process tied to its terminal. `patele
 # daemon start` detaches it (setsid): stdout/stderr → $(DAEMON_LOG), a JSON pid
 # record proves ownership, and the daemon traps SIGTERM into a graceful
 # shutdown (sessions resume by sid on next start). This is the SAME mechanism
@@ -336,8 +335,8 @@ stop: require-cli
 # the old unit's hand-maintained PATH).
 #
 # Honest tradeoff: no supervisor means no crash-restart / boot-start. Re-run
-# `make daemon-start` (or `patelebot daemon start`) after a reboot; `patelebot
-# status` / `patelebot doctor` surface a down daemon at a glance.
+# `make daemon-start` (or `patele daemon start`) after a reboot; `patele
+# status` / `patele doctor` surface a down daemon at a glance.
 
 daemon-start:
 	@$(BIN_NAME) daemon start
@@ -358,17 +357,17 @@ daemon-logs:
 # --- State reset (destructive) -----------------------------------------------
 
 wipe:
-	@if [ ! -d "$(PATELEBOT_HOME)" ]; then printf 'no %s; nothing to wipe\n' '$(PATELEBOT_HOME)'; exit 0; fi
+	@if [ ! -d "$(PATELE_HOME)" ]; then printf 'no %s; nothing to wipe\n' '$(PATELE_HOME)'; exit 0; fi
 	@for d in $(WIPE_DIRS); do \
-	    full="$(PATELEBOT_HOME)/$$d"; \
+	    full="$(PATELE_HOME)/$$d"; \
 	    if [ -d "$$full" ]; then rm -rf "$$full" && printf 'wiped: %s\n' "$$full"; fi; \
 	done
-	@printf 'kept: %s/{secrets,hooks}  %s/config.yaml\n' '$(PATELEBOT_HOME)' '$(PATELEBOT_HOME)'
+	@printf 'kept: %s/{secrets,hooks}  %s/config.yaml\n' '$(PATELE_HOME)' '$(PATELE_HOME)'
 
 nuke:
 	@if [ "$(CONFIRM)" != "1" ]; then \
-	    printf '\033[31mrefusing to nuke without CONFIRM=1\033[0m — would `rm -rf %s`.\n' '$(PATELEBOT_HOME)'; \
+	    printf '\033[31mrefusing to nuke without CONFIRM=1\033[0m — would `rm -rf %s`.\n' '$(PATELE_HOME)'; \
 	    printf 'rerun:  make nuke CONFIRM=1\n'; \
 	    exit 1; \
 	fi
-	@if [ -d "$(PATELEBOT_HOME)" ]; then rm -rf "$(PATELEBOT_HOME)" && printf 'rmrf: %s\n' '$(PATELEBOT_HOME)'; fi
+	@if [ -d "$(PATELE_HOME)" ]; then rm -rf "$(PATELE_HOME)" && printf 'rmrf: %s\n' '$(PATELE_HOME)'; fi
