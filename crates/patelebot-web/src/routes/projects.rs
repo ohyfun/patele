@@ -129,16 +129,31 @@ pub(crate) async fn handle_create_project(
     };
 
     if host != patelebot_core::LOCAL_HOST {
+        if !identity.is_admin {
+            return create_error(
+                StatusCode::FORBIDDEN,
+                "only the local administrator can create a remote project".to_string(),
+                mode,
+            );
+        }
         return create_remote_project(&app, &identity, form, mode, slug, host, team).await;
     }
 
-    // Resolve the local working-tree dir. `~`-expansion + absolute-path
-    //    enforcement; we keep this local (the gateway's `expand_project_
-    //    path` is private) but apply the same rule: must be absolute after
-    //    expansion.
-    let abs = match expand_project_path(&form.path) {
+    // Resolve the local working-tree dir.
+    // - Regular users supply ONE folder name, created under their own
+    //   `<workspace_root>/<username>/` directory.
+    // - The local administrator may supply an absolute system directory
+    //   starting with `/` (a plain folder name goes under the admin's own
+    //   workspace directory).
+    let workspace_user = workspace_username(&app, &identity);
+    let abs = match patelebot_core::workspaces::resolve_workspace_dir(
+        &app.paths,
+        &workspace_user,
+        &form.path,
+        identity.is_admin,
+    ) {
         Ok(p) => p,
-        Err(err) => return create_error(StatusCode::BAD_REQUEST, format!("{err}"), mode),
+        Err(err) => return create_error(StatusCode::BAD_REQUEST, err, mode),
     };
 
     // 4. Bootstrap on disk (leaves existing user files alone; creates the
@@ -538,57 +553,52 @@ fn create_error(status: StatusCode, msg: String, mode: InputMode) -> Response {
     }
 }
 
-/// Expand a `~`-relative or relative project path to an absolute
-/// `PathBuf`, mirroring `Gateway::create_project`'s `expand_project_path`
-/// contract (the gateway's helper is private to patelebot-im). Rules:
+/// The username whose workspace directory applies to this caller.
 ///
-/// - `~` / `~/...` expands against `$HOME`.
-/// - The result must be absolute (a bare relative path with no `~` is
-///   rejected — the API caller must be explicit about where the working
-///   tree lives).
-fn expand_project_path(raw: &str) -> anyhow::Result<std::path::PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("path must be non-empty");
-    }
-    let expanded: std::path::PathBuf = if trimmed == "~" {
-        dirs::home_dir().ok_or_else(|| anyhow::anyhow!("could not resolve home directory"))?
-    } else if let Some(rest) = trimmed.strip_prefix("~/") {
-        dirs::home_dir()
-            .ok_or_else(|| anyhow::anyhow!("could not resolve home directory"))?
-            .join(rest)
+/// A tenant resolves through its tenant record (identity id → handle); the
+/// admin uses the admin account's handle when present (falling back to
+/// `admin` on a tenant-less / `--no-auth` install).
+fn workspace_username(app: &AppState, identity: &crate::auth::Identity) -> String {
+    let reg = patelebot_core::tenants::TenantRegistry::load(&app.paths.users_dir());
+    if identity.is_admin {
+        reg.list()
+            .iter()
+            .find(|t| t.role == patelebot_core::tenants::UserRole::Admin)
+            .map(|t| t.handle.clone())
+            .unwrap_or_else(|| "admin".to_string())
     } else {
-        std::path::PathBuf::from(trimmed)
-    };
-    if !expanded.is_absolute() {
-        anyhow::bail!("path must be absolute (or ~-relative); got {:?}", trimmed);
+        reg.by_id(&identity.id)
+            .map(|t| t.handle.clone())
+            .unwrap_or_else(|| identity.id.clone())
     }
-    Ok(expanded)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use patelebot_core::tenants::{TenantRegistry, UserRole};
+    use patelebot_core::PatelebotPaths;
 
-    #[test]
-    fn expand_project_path_rejects_relative() {
-        assert!(expand_project_path("some/rel/dir").is_err());
-        assert!(expand_project_path("").is_err());
-    }
-
-    #[test]
-    fn expand_project_path_keeps_absolute() {
-        let p = expand_project_path("/abs/dir").unwrap();
-        assert_eq!(p, std::path::PathBuf::from("/abs/dir"));
-    }
-
-    #[test]
-    fn expand_project_path_expands_home() {
-        if let Some(home) = dirs::home_dir() {
-            let p = expand_project_path("~/work/x").unwrap();
-            assert_eq!(p, home.join("work/x"));
-            let bare = expand_project_path("~").unwrap();
-            assert_eq!(bare, home);
+    fn paths(tmp: &tempfile::TempDir) -> PatelebotPaths {
+        PatelebotPaths {
+            root: tmp.path().join(".patelebot"),
+            projects_root: tmp.path().join("projects"),
         }
+    }
+
+    #[test]
+    fn workspace_username_resolves_tenant_handle_and_admin_handle() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = paths(&tmp);
+        let mut reg = TenantRegistry::default();
+        let alice = reg.add("alice");
+        let admin = reg.add("Boss1");
+        reg.set_role(&admin.id, UserRole::Admin);
+        reg.save(&paths.users_dir()).unwrap();
+        let app = AppState::new(paths);
+        let alice_identity = crate::auth::Identity::tenant(alice.id.clone());
+        assert_eq!(workspace_username(&app, &alice_identity), "alice");
+        let admin_identity = crate::auth::Identity::admin();
+        assert_eq!(workspace_username(&app, &admin_identity), "Boss1");
     }
 }

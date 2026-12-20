@@ -104,12 +104,30 @@ describe("HomeView (landing page)", () => {
     expect(html).toContain('data-testid="home-send"');
   });
 
-  it("shows the inline 新建项目 row (hidden until opened) with the path input", () => {
+  it("shows the inline new workspace row for a member with a single-folder name input", () => {
     const html = render();
     expect(html).toContain('data-testid="newproj"');
-    expect(html).toContain("新建项目路径");
+    expect(html).toContain("新工作区名称");
+    expect(html).toContain('placeholder="my-app"');
     expect(html).toContain('id="newproj-path"');
     expect(html).toContain('data-testid="newproj-host"');
+  });
+
+  it("shows the admin the absolute system-directory hint", () => {
+    const html = renderToString(
+      <MemoryRouter>
+        <HomeView
+          lang="zh"
+          isAdmin
+          projects={["patelebot"]}
+          projectPaths={{ patelebot: "/srv/patelebot" }}
+          onLaunched={() => {}}
+          onOpenSettings={() => {}}
+        />
+      </MemoryRouter>,
+    );
+    expect(html).toContain("新建项目路径");
+    expect(html).toContain('placeholder="/srv/my-app"');
   });
 
   it("new-project fields render every eligible host and a remote absolute-path hint", () => {

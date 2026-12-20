@@ -296,3 +296,28 @@ export function slugFromPath(path: string): string {
     .replace(/-+$/, "");
   return slug;
 }
+
+
+/** Validate the Home new-workspace input before calling POST /projects.
+ *  - Regular users: one folder name, no path separators, under their own
+ *    `workspace/<username>/` directory.
+ *  - Local admin: either an absolute system directory starting with `/`
+ *    (not `/` itself) or a plain single-folder workspace name.
+ *  Returns `null` when valid; otherwise `"name"` (bad workspace name) or
+ *  `"path"` (bad admin path). */
+export function workspacePathProblem(input: string, isAdmin: boolean): "name" | "path" | null {
+  const trimmed = input.trim();
+  if (!trimmed) return "name";
+  const oneFolder =
+    trimmed !== "." &&
+    trimmed !== ".." &&
+    !trimmed.includes("/") &&
+    !trimmed.includes("\\") &&
+    !trimmed.includes("\0");
+  if (!isAdmin) return oneFolder ? null : "name";
+  if (trimmed.startsWith("/")) {
+    return trimmed === "/" || trimmed.includes("\0") ? "path" : null;
+  }
+  if (trimmed.startsWith("~") || !oneFolder) return "path";
+  return null;
+}

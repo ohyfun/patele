@@ -25,7 +25,7 @@ import { projectsStore } from "../hooks/useProjectsStore";
 import type { TurnAttachment } from "../lib/attachmentsApi";
 import { VendorChip } from "../components/VendorChip";
 import { toastBus } from "../lib/toastBus";
-import { makeT, tRemoteProjectPath, type Lang } from "../lib/i18n";
+import { makeT, tNewWorkspaceLabel, tRemoteProjectPath, type Lang } from "../lib/i18n";
 import {
   defaultDraft,
   effortSwitchFor,
@@ -34,6 +34,7 @@ import {
   slugFromPath,
   switchDraftVendor,
   wireProtocol,
+  workspacePathProblem,
   type ComposerDraft,
 } from "../lib/vendors";
 import { createProject as apiCreateProject } from "../lib/dashboardApi";
@@ -123,6 +124,8 @@ export function NewProjectFields({
   open,
   hosts,
   host,
+  isAdmin = false,
+  workspaceUser,
   inputRef,
   onHostChange,
   onPathChange,
@@ -132,6 +135,10 @@ export function NewProjectFields({
   open: boolean;
   hosts: HostSummary[];
   host: string;
+  /** Local administrator: may enter an absolute system directory (`/…`). */
+  isAdmin?: boolean;
+  /** Regular user's username, shown in the workspace-directory hint. */
+  workspaceUser?: string;
   inputRef?: React.Ref<HTMLInputElement>;
   onHostChange: (host: string) => void;
   onPathChange: (path: string) => void;
@@ -139,13 +146,21 @@ export function NewProjectFields({
 }) {
   const t = makeT(lang);
   const remote = host !== "local";
+  const label = remote
+    ? t("newProjLabel")
+    : tNewWorkspaceLabel(lang, isAdmin, workspaceUser);
+  const placeholder = remote
+    ? tRemoteProjectPath(lang, host)
+    : isAdmin
+      ? "/srv/my-app"
+      : t("newWorkspacePlaceholder");
   return (
     <div className={`newproj ${open ? "show" : ""}`} data-testid="newproj">
-      <label htmlFor="newproj-path">{t("newProjLabel")}</label>
+      <label htmlFor="newproj-path">{label}</label>
       <input
         id="newproj-path"
         ref={inputRef}
-        placeholder={remote ? tRemoteProjectPath(lang, host) : "~/work/my-app"}
+        placeholder={placeholder}
         spellCheck={false}
         onChange={(event) => onPathChange(event.target.value.trim())}
       />
@@ -185,6 +200,8 @@ export default function HomeView({
   projectHosts = {},
   projectBranches = {},
   initialProject,
+  isAdmin = false,
+  workspaceUser,
   onLaunched,
   onOpenSettings,
 }: {
@@ -196,6 +213,10 @@ export default function HomeView({
   projectBranches?: Record<string, string>;
   /** Pre-picked project (sidebar 「在此工作区新建」). */
   initialProject?: string | null;
+  /** Local administrator: may also enter an absolute `/…` system directory. */
+  isAdmin?: boolean;
+  /** Regular user's username (their folder under the workspace root). */
+  workspaceUser?: string;
   onLaunched: (sid: string) => void;
   onOpenSettings: (tab: string) => void;
 }) {
@@ -362,6 +383,10 @@ export default function HomeView({
       if (isNewProject) {
         if (!newProjectPath) {
           throw new Error(t("newProjPathRequired"));
+        }
+        const pathProblem = workspacePathProblem(newProjectPath, isAdmin);
+        if (pathProblem) {
+          throw new Error(t(pathProblem === "name" ? "newWorkspaceNameInvalid" : "newProjPathInvalid"));
         }
         const derived = slugFromPath(newProjectPath);
         if (!derived) {
@@ -621,8 +646,10 @@ export default function HomeView({
               <NewProjectFields
                 lang={lang}
                 open={newProjOpen}
-                hosts={newProjectHosts}
+                hosts={isAdmin ? newProjectHosts : newProjectHosts.filter((h) => h.is_local)}
                 host={effectiveHost}
+                isAdmin={isAdmin}
+                workspaceUser={workspaceUser}
                 inputRef={newProjRef}
                 onHostChange={setHost}
                 onPathChange={(path) => setNewProjectPath(path || null)}

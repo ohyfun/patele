@@ -9,6 +9,9 @@ use anyhow::{anyhow, Context, Result};
 
 use crate::state::ProjectState;
 
+/// Environment variable that overrides the per-user workspace root.
+pub const WORKSPACE_ROOT_ENV: &str = "PATELE_WORKSPACE_DIR";
+
 /// Starter for the global, user-owned routing notes. The file is transported
 /// verbatim by MCP `status`; the starter asserts NO routing opinion (owner
 /// decision 2026-08-08: no pre-assigned roles — it only lists the harness
@@ -88,6 +91,29 @@ impl PatelebotPaths {
 
     /// `~/.patelebot/state/` — everything the running daemon writes (pidfile,
     /// per-project progress, IM daemon state, statusline, pty FIFOs).
+    /// Root directory for per-user workspaces.
+    ///
+    /// Configurable with `PATELE_WORKSPACE_DIR`; defaults to
+    /// `~/.patelebot/workspace` (tracking `PATELEBOT_HOME` via `self.root`).
+    pub fn workspace_root(&self) -> PathBuf {
+        if let Ok(raw) = std::env::var(WORKSPACE_ROOT_ENV) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                if trimmed == "~" {
+                    if let Some(home) = dirs::home_dir() {
+                        return home;
+                    }
+                } else if let Some(rest) = trimmed.strip_prefix("~/") {
+                    if let Some(home) = dirs::home_dir() {
+                        return home.join(rest);
+                    }
+                }
+                return PathBuf::from(trimmed);
+            }
+        }
+        self.root.join("workspace")
+    }
+
     pub fn state_dir(&self) -> PathBuf {
         self.root.join("state")
     }

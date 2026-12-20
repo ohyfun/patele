@@ -111,9 +111,13 @@ export const I18N: Record<Lang, Record<string, string>> = {
     branch: "分支",
     role: "角色",
     localTag: "本机",
-    newProjLabel: "新建项目路径",
+    newProjLabel: "新建项目路径（系统目录以 / 开头，或填工作区名称）",
+    newWorkspaceLabel: "新工作区名称（个人目录下的一层文件夹）",
+    newWorkspacePlaceholder: "my-app",
     newProjRemotePath: "在 {host} 上的绝对路径",
-    newProjPathRequired: "请填写项目路径",
+    newProjPathRequired: "请填写项目路径或工作区名称",
+    newWorkspaceNameInvalid: "工作区名称只能填写一层文件夹名（不能包含 /）",
+    newProjPathInvalid: "系统目录必须以 / 开头，或填写不含 / 的工作区名称",
     cancel: "取消",
     newProject: "＋ 新建项目…",
     installFromMarket: "从插件市场安装…",
@@ -387,9 +391,13 @@ export const I18N: Record<Lang, Record<string, string>> = {
     branch: "Branch",
     role: "Role",
     localTag: "local",
-    newProjLabel: "New project path",
+    newProjLabel: "New project path (/ for a system directory, or a workspace name)",
+    newWorkspaceLabel: "New workspace name (one folder under your directory)",
+    newWorkspacePlaceholder: "my-app",
     newProjRemotePath: "Absolute path on {host}",
-    newProjPathRequired: "Project path is required",
+    newProjPathRequired: "Project path or workspace name is required",
+    newWorkspaceNameInvalid: "Workspace name must be a single folder name (no /)",
+    newProjPathInvalid: "Enter a system directory starting with /, or a workspace name without /",
     cancel: "Cancel",
     newProject: "＋ New project…",
     installFromMarket: "Install from marketplace…",
@@ -595,6 +603,18 @@ export function tStopped(lang: Lang, sid: string): string {
 }
 export function tRemoteProjectPath(lang: Lang, host: string): string {
   return t(lang, "newProjRemotePath").replace("{host}", host);
+}
+/** Title for the Home new-workspace input. A regular user gets one folder
+ *  name under their own workspace directory; the admin may also enter an
+ *  absolute system path starting with `/`. */
+export function tNewWorkspaceLabel(lang: Lang, isAdmin: boolean, user?: string): string {
+  if (isAdmin) return t(lang, "newProjLabel");
+  if (lang === "en") {
+    return user
+      ? `New workspace name (one folder under ${user})`
+      : t(lang, "newWorkspaceLabel");
+  }
+  return user ? `新工作区名称（${user} 下的一层文件夹）` : t(lang, "newWorkspaceLabel");
 }
 /** Roster host-group age line: how long an offline satellite has been out of
  *  touch (`n` + unit come from `lib/charterRoster.ts::offlineAge`). */

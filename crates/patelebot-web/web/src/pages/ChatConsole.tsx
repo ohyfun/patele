@@ -93,7 +93,7 @@ export default function ChatConsole() {
   const view = shellViewFor(location.pathname);
   const { settings } = useWebSettings();
   const lang = settings.language;
-  const { me } = useMe();
+  const { me, isAdmin } = useMe();
   const { projects: projectRows } = useProjectsStore();
 
   // ---- cross-project session data (live + stopped history) -----------------
@@ -511,6 +511,8 @@ export default function ChatConsole() {
             projectHosts={projectHosts}
             projectBranches={projectBranches}
             initialProject={homeProject}
+            isAdmin={isAdmin}
+            workspaceUser={me && !me.is_admin ? me.handle : undefined}
             onLaunched={(newSid) => {
               projectsStore.refresh();
               void refreshSessions();

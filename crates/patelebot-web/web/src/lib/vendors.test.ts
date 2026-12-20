@@ -19,6 +19,7 @@ import {
   modelSwitchFor,
   normalizeDraft,
   selectDraftModel,
+  workspacePathProblem,
   slugFromPath,
   statusDotClass,
   switchDraftVendor,
@@ -361,5 +362,25 @@ describe("slugFromPath (inline 新建项目 — slug derives from the basename)"
   it("returns empty for an unusable path", () => {
     expect(slugFromPath("")).toBe("");
     expect(slugFromPath("///")).toBe("");
+  });
+});
+
+
+describe("workspacePathProblem (per-user workspace rules)", () => {
+  it("regular users may only enter one folder name", () => {
+    expect(workspacePathProblem("my-app", false)).toBeNull();
+    expect(workspacePathProblem("工作区", false)).toBeNull();
+    expect(workspacePathProblem("/etc/passwd", false)).toBe("name");
+    expect(workspacePathProblem("a/b", false)).toBe("name");
+    expect(workspacePathProblem("../escape", false)).toBe("name");
+    expect(workspacePathProblem("", false)).toBe("name");
+  });
+
+  it("admin may enter an absolute / system directory or one folder name", () => {
+    expect(workspacePathProblem("/srv/my-app", true)).toBeNull();
+    expect(workspacePathProblem("my-app", true)).toBeNull();
+    expect(workspacePathProblem("/", true)).toBe("path");
+    expect(workspacePathProblem("~/work/app", true)).toBe("path");
+    expect(workspacePathProblem("rel/app", true)).toBe("path");
   });
 });

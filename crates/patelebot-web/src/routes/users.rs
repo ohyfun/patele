@@ -97,22 +97,8 @@ pub(crate) async fn handle_create_user(
         return deny;
     }
     let username = form.username.trim().to_string();
-    if username.is_empty() || username.chars().count() > 32 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "username must be 1-32 characters"})),
-        )
-            .into_response();
-    }
-    if !username
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "username may contain letters, digits, dot, dash, underscore"})),
-        )
-            .into_response();
+    if let Err(problem) = patelebot_core::workspaces::validate_username(&username) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": problem}))).into_response();
     }
     if let Some(problem) = crate::accounts::password_problem(&username, &form.password) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": problem}))).into_response();
@@ -147,6 +133,24 @@ pub(crate) async fn handle_create_user(
     let tenant = reg.add(&username);
     reg.set_role(&tenant.id, role);
     reg.set_password(&tenant.id, Some(hash), true);
+    // Every new user gets `<workspace_root>/<username>/default` as their
+    // default workspace, registered as a project owned by that account.
+    let workspace_owner = patelebot_core::identity::owner_tag(
+        &tenant.id,
+        role == patelebot_core::tenants::UserRole::Admin,
+    );
+    if let Err(err) = patelebot_core::workspaces::create_default_workspace(
+        &app.paths,
+        &username,
+        Some(&workspace_owner),
+    ) {
+        tracing::error!(%err, "POST /api/v1/users: default workspace creation failed");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("create default workspace failed: {err}")})),
+        )
+            .into_response();
+    }
     // Only the new account's file — a full sweep here would delete anyone else
     // created since this registry was loaded.
     if let Err(err) = reg.save_one(&path, &tenant.id) {

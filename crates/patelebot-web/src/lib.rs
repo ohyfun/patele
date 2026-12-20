@@ -280,6 +280,21 @@ where
         // it is the ADMIN API token for CLI/scripts, never a browser login.
         crate::accounts::ensure_bootstrap_admin(&paths.users_dir(), &token_path)
             .context("bootstrap the web admin account")?;
+        // The bootstrap admin is a user too: make sure its default workspace
+        // exists under the per-user workspace root.
+        if let Some(admin) = patelebot_core::tenants::TenantRegistry::load(&paths.users_dir())
+            .list()
+            .iter()
+            .find(|t| t.role == patelebot_core::tenants::UserRole::Admin)
+        {
+            let owner = patelebot_core::identity::owner_tag(&admin.id, true);
+            patelebot_core::workspaces::create_default_workspace(
+                &paths,
+                &admin.handle,
+                Some(&owner),
+            )
+            .context("create the bootstrap admin default workspace")?;
+        }
         eprintln!(
             "patelebot web: log in with an account (a fresh install is `patele` / `patele`; \
              you will be asked to change it)"

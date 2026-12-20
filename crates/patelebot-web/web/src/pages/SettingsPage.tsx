@@ -279,6 +279,8 @@ export function UserManagementSection() {
                     disabled={creating}
                     spellCheck={false}
                     placeholder="alice"
+                    pattern="[A-Za-z][A-Za-z0-9]*"
+                    title="字母开头，只能包含字母和数字，不能为 default / Letters and digits only, starting with a letter; not `default`"
                     className="font-mono"
                   />
                 </div>
@@ -324,6 +326,7 @@ export function UserManagementSection() {
           <p className="flex items-start gap-1.5 text-[10px] font-mono text-text-dim leading-relaxed">
             <Link2 className="size-3.5 shrink-0 translate-y-0.5" />
             <span>
+              用户名只能包含字母和数字、必须以字母开头，且不能为 default；新用户会自动创建个人默认工作区 default。
               初始密码只用于交接:对方首次登录后必须先改密码(管理员重置同理,并且会立刻踢掉该账号所有登录)。
               脚本/CLI 用各自账号的 <span className="text-text-secondary">API 令牌</span>(设置 →
               账号里生成),不共享密码。

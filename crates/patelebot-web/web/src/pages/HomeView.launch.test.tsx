@@ -48,7 +48,7 @@ async function settle() {
   }
 }
 
-async function mountNewProject(path: string) {
+async function mountNewProject(path: string, isAdmin = true) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   localStorage.setItem(HOME_DRAFT, PROMPT);
   const toasts = { error: vi.fn(), info: vi.fn(), push: vi.fn() };
@@ -64,6 +64,8 @@ async function mountNewProject(path: string) {
           lang="zh"
           projects={["demo"]}
           projectPaths={{ demo: "/w/demo" }}
+          isAdmin={isAdmin}
+          workspaceUser="alice"
           onLaunched={onLaunched}
           onOpenSettings={() => {}}
         />
@@ -159,5 +161,37 @@ describe("Home launch funnel (#239)", () => {
     expect(posts.map((p) => p.url)).toContain("/api/v1/projects/dexos-sdk/sessions");
     expect(home.toasts.info).toHaveBeenCalledWith(expect.stringContaining("该目录已是项目 dexos-sdk"));
     expect(home.onLaunched).toHaveBeenCalledWith("s9");
+  });
+
+  it("a member creates a one-level workspace name and never sends an absolute path", async () => {
+    const posts = backend({
+      "/api/v1/projects": [created("notes")],
+      "/api/v1/projects/notes/sessions": [{ status: 201, body: { sid: "s9" } }],
+      "/api/v1/sessions/s9/turn": [{ status: 200, body: { accepted: true } }],
+    });
+    const home = await mountNewProject("notes", false);
+    await home.send();
+    expect(posts[0]).toEqual({
+      url: "/api/v1/projects",
+      body: { slug: "notes", path: "notes", host: "local" },
+    });
+    expect(home.projectLabel()).toBe("notes");
+  });
+
+  it("a member cannot type a system path from the UI", async () => {
+    const posts = backend({});
+    const home = await mountNewProject("/etc/passwd", false);
+    await home.send();
+    expect(posts).toHaveLength(0);
+    expect(home.toasts.error).toHaveBeenCalledWith(expect.stringContaining("一层文件夹名"));
+    expect(home.textarea.value).toBe(PROMPT);
+  });
+
+  it("an admin must start a system path with / (no ~ paths)", async () => {
+    const posts = backend({});
+    const home = await mountNewProject("~/work/app", true);
+    await home.send();
+    expect(posts).toHaveLength(0);
+    expect(home.toasts.error).toHaveBeenCalledWith(expect.stringContaining("以 / 开头"));
   });
 });
