@@ -203,20 +203,25 @@ describe("Sidebar SSR structure", () => {
     expect(html.match(/<title>首页<\/title>/g) ?? []).toHaveLength(2);
   });
 
-  it("side-bottom merges user info + 设置 into one row (user left, settings right)", () => {
+  it("side-bottom is ONE clickable row: the whole side-user-row opens 设置", () => {
     const html = renderSidebar([row()]);
     const bottom = html.slice(html.indexOf('class="side-bottom"'), html.indexOf('data-testid="side-mini"'));
-    const rowAt = bottom.indexOf('data-testid="side-user-row"');
-    const userAt = bottom.indexOf('class="side-user"');
-    const settingsAt = bottom.indexOf('data-testid="side-settings"');
-    expect(rowAt).toBeGreaterThanOrEqual(0);
-    expect(userAt).toBeGreaterThan(rowAt);
-    expect(settingsAt).toBeGreaterThan(userAt);
-    // Both live inside the single footer row — no separate settings row below.
-    const rowHtml = bottom.slice(rowAt, bottom.indexOf("</div></div>", rowAt));
-    expect(rowHtml).toContain('class="side-user"');
+    // The footer row itself is the <button data-testid="side-settings"> that
+    // wraps both the user info (left) and the 设置 pill (right).
+    const rowStart = bottom.indexOf('<button');
+    const rowEnd = bottom.indexOf("</button>", rowStart);
+    expect(rowStart).toBeGreaterThanOrEqual(0);
+    const rowHtml = bottom.slice(rowStart, rowEnd);
+    expect(rowHtml).toContain('class="side-user-row');
     expect(rowHtml).toContain('data-testid="side-settings"');
+    expect(rowHtml).toContain('class="side-user"');
+    expect(rowHtml).toContain('class="side-settings-pill"');
+    expect(rowHtml.indexOf('class="side-user"')).toBeLessThan(
+      rowHtml.indexOf('class="side-settings-pill"'),
+    );
     expect(rowHtml).toContain("设置");
+    // No nested button (invalid HTML) and no separate settings row below.
+    expect(rowHtml.slice(rowHtml.indexOf(">") + 1)).not.toContain("<button");
     expect(bottom).not.toContain('class="sflow');
   });
 

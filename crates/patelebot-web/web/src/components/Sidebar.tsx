@@ -482,26 +482,28 @@ export function Sidebar({
         </div>
 
         <div className="side-bottom">
-          <div className="side-user-row" data-testid="side-user-row">
-            <div className="side-user">
+          {/* The WHOLE footer row is the settings entry: user info on the
+              left, the 设置 pill on the right — clicking anywhere opens 设置. */}
+          <button
+            type="button"
+            className={`side-user-row ${settingsActive ? "active" : ""}`}
+            onClick={onOpenSettings}
+            data-testid="side-settings"
+            title={t("settings")}
+            aria-label={t("settings")}
+            aria-current={settingsActive ? "page" : undefined}
+          >
+            <span className="side-user">
               <span className="avatar" style={{ width: 26, height: 26, fontSize: 11, ...avatarStyle }}>
                 {userInitial}
               </span>
               <span className="side-user-name" title={userName}>{userName}</span>
-            </div>
-            <button
-              type="button"
-              className={`side-settings-btn ${settingsActive ? "active" : ""}`}
-              onClick={onOpenSettings}
-              data-testid="side-settings"
-              title={t("settings")}
-              aria-label={t("settings")}
-              aria-current={settingsActive ? "page" : undefined}
-            >
+            </span>
+            <span className="side-settings-pill">
               <Settings />
               <span>{t("settings")}</span>
-            </button>
-          </div>
+            </span>
+          </button>
         </div>
       </div>
 
