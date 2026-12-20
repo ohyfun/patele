@@ -46,8 +46,8 @@ describe("I18N dictionary", () => {
   it("makeT curries the language", () => {
     const tt = makeT("en");
     expect(tt("quickStart")).toBe("Quick start");
-    expect(t("zh", "setOps")).toBe("运维总览");
-    expect(tt("setOps")).toBe("Ops & Hosts");
+    expect(t("zh", "setGeneral")).toBe("通用");
+    expect(tt("setGeneral")).toBe("General");
     expect(t("zh", "setAdmin")).toBe("管理员");
     expect(tt("setAdmin")).toBe("Admin");
   });

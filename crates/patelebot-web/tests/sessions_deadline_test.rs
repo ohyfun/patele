@@ -189,7 +189,7 @@ async fn http_queue_and_vendor_deadlines_are_classified_and_recover() {
     std::env::set_var("PATELEBOT_GATEWAY_QUEUE_DEADLINE_MS", "1000");
     assert_eq!(
         client
-            .get(format!("{base}/status"))
+            .get(format!("{base}/projects"))
             .send()
             .await
             .unwrap()
@@ -223,7 +223,7 @@ async fn http_queue_and_vendor_deadlines_are_classified_and_recover() {
     adapter.stall_submit.store(false, Ordering::SeqCst);
     assert_eq!(
         client
-            .get(format!("{base}/status"))
+            .get(format!("{base}/projects"))
             .send()
             .await
             .unwrap()

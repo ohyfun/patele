@@ -1,5 +1,5 @@
 // v0.8.19 W2 — Badge. Centralizes the ~6 differently-spelled status-pill
-// implementations (Marketplace source/installed, StatusView activity, Hosts
+// implementations (Marketplace source/installed, status activity, host
 // ready/needs-config) into one variant prop.
 
 import { cva, type VariantProps } from "class-variance-authority";

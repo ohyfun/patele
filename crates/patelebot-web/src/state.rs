@@ -10,7 +10,6 @@
 //! `crate::ring`), so this state carries no file-watcher bus anymore.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use patelebot_core::PatelebotPaths;
@@ -79,18 +78,6 @@ pub struct AppState {
     /// it is spawned alongside the gateway in [`Self::with_gateway`], because
     /// closing a node needs one.
     pub native_bindings: Arc<patelebot_im::native_bindings::NativeBindings>,
-    /// v0.8.8 F4 — IM credentials file path the `config/im/*` handlers
-    /// read + write. Defaults to `patelebot_im::credentials::default_path()`
-    /// (`~/.patelebot/im/credentials.json`); integration tests override it via
-    /// [`AppState::with_creds_path`] to a tempdir so they never touch the
-    /// real user creds (CLAUDE.md test-isolation discipline).
-    pub creds_path: Arc<PathBuf>,
-    /// v0.8.8 F4 — single-slot status for the async Telegram `chat_id`
-    /// capture (`POST .../chat-id/start` spawns a background poll; the
-    /// `GET .../chat-id` poller reads this). `None` = no capture has been
-    /// started this process. Single slot is enough: the web config flow is
-    /// one operator binding one chat at a time.
-    pub im_poll: Arc<Mutex<Option<TelegramChatIdPoll>>>,
     /// v0.8.22 P1 (review §3.1-3) — per-session SSE replay ring + live tap
     /// (see `crate::ring`'s module doc). Always present (even with no
     /// gateway — it just never gets fed), so the SSE handler doesn't need a
@@ -119,25 +106,7 @@ pub struct AppState {
     /// a standalone/default state gets its own (empty) hub — handlers work,
     /// spawns simply find no connected hosts.
     pub host_hub: Arc<patelebot_harness::HostChannelHub>,
-    /// Coalesces concurrent daemon-wide status aggregations. The completed
-    /// result is never retained after its in-flight computation finishes.
-    pub(crate) status_singleflight: crate::routes::status::StatusSingleflight,
     pub(crate) file_previews: Arc<crate::routes::files::PreviewRegistry>,
-}
-
-/// v0.8.8 F4 — state of an in-flight Telegram `chat_id` long-poll capture
-/// (the async `POST .../chat-id/start` → `GET .../chat-id` flow).
-#[derive(Debug, Clone, PartialEq)]
-pub enum TelegramChatIdPoll {
-    /// A background poll is running; the owner hasn't DMed the bot yet.
-    Pending,
-    /// Captured the owner's `chat_id` (persisted into
-    /// `credentials.telegram.allowed_chat_ids` by the GET poller).
-    Captured(i64),
-    /// The poll window elapsed with no incoming message.
-    Timeout,
-    /// The poll failed (HTTP / API error); carries a human reason.
-    Error(String),
 }
 
 /// Shared map of `chat_id` → live web-chat socket count.
@@ -181,14 +150,11 @@ impl AppState {
             gateway: None,
             session_principals: None,
             native_bindings: Arc::new(patelebot_im::native_bindings::NativeBindings::new()),
-            creds_path: Arc::new(patelebot_im::credentials::default_path()),
-            im_poll: Arc::new(Mutex::new(None)),
             session_ring: Arc::new(crate::ring::SessionEventRing::new()),
             global_ring: Arc::new(crate::ring::GlobalEventRing::new()),
             mcp_sink: None,
             mcp_pending: None,
             host_hub: Arc::new(patelebot_harness::HostChannelHub::default()),
-            status_singleflight: crate::routes::status::StatusSingleflight::default(),
             file_previews: Arc::new(crate::routes::files::PreviewRegistry::default()),
         }
     }
@@ -277,17 +243,6 @@ impl AppState {
     pub fn with_gateway_owned(self, gateway: patelebot_im::gateway::Gateway) -> Self {
         let principals = gateway.principals();
         self.with_gateway(Arc::new(Mutex::new(gateway)), principals)
-    }
-
-    /// v0.8.8 F4 — point the `config/im/*` handlers at a non-default
-    /// credentials file. Integration tests pass a tempdir path so reading
-    /// and writing IM creds never touches the real
-    /// `~/.patelebot/im/credentials.json` (CLAUDE.md test-isolation rule). Not
-    /// `#[cfg(test)]` because `patelebot-web` tests live in a separate crate
-    /// (own compilation unit) and can't see `cfg(test)` items.
-    pub fn with_creds_path(mut self, path: PathBuf) -> Self {
-        self.creds_path = Arc::new(path);
-        self
     }
 
     /// v0.9 T4 — attach the MCP dispatch pieces the daemon composition root

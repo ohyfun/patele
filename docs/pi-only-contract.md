@@ -38,7 +38,7 @@ Removed: all non-Pi `*_BIN` variables, Claude/Codex/DSH variables (`CLAUDE_CONFI
 
 ## 4. Telegram
 
-- Configured in Web Console **Settings → Access → Telegram**; token stored in the credentials store, read API returns only `bot_token_last4` (masked).
+- Configured on the host via `patelebot config` (choose the Telegram bot token entry); the token is stored in the credentials store and never echoed back.
 - Commands: `/new`, `/use`, `/role`, `/stop`, `/rename`, `/cd`, `/sessions`, `/newproject`, `/interrupt`, `/account`, plus pass-through native Pi commands (`/compact`, `/clear`, ...).
 - Messages, screenshots and files route to the active session; notifications push completion back to the bound chat.
 - Webhook-free: long polling (Telegram Bot API).

@@ -1,10 +1,7 @@
-// REST client for the host-keyed agent report (`GET /api/v1/hosts` +
-// `/{host}` + `DELETE /{host}` + the join-token pair).
+// REST client for the host report (`GET /api/v1/hosts` + `/{host}`) used by
+// the home view's project host picker.
 //
-// Backend SoT: `crates/patelebot-web/src/routes/hosts.rs`. Auth + error mapping
-// mirror `statusApi` / `sessionsApi`:
-//   401 → throw Error("UNAUTHENTICATED")  (global TokenEntryGate kicks in)
-//   other non-2xx → throw Error("HTTP <status>")
+// Backend SoT: `crates/patelebot-web/src/routes/hosts.rs`.
 
 import { httpError } from "./httpError";
 
@@ -67,28 +64,6 @@ export interface HostProjectView {
   catalog_slug: string | null;
 }
 
-/** `GET`/`POST /api/v1/hosts/join-token` response. `token` is
- *  null when none has been minted / all are spent (GET only). */
-export interface JoinTokenInfo {
-  token: string | null;
-  label?: string | null;
-  minted_at?: string;
-  max_uses?: number | null;
-  uses?: number;
-  command?: string;
-}
-
-/** `GET /api/v1/hosts/join-token` — newest still-valid join token (or
- *  `{token: null}`). */
-export function getJoinToken(): Promise<JoinTokenInfo> {
-  return getJson<JoinTokenInfo>("/api/v1/hosts/join-token");
-}
-
-/** `POST /api/v1/hosts/join-token` — mint a fresh join token. */
-export function mintJoinToken(label?: string): Promise<JoinTokenInfo> {
-  return postJson<JoinTokenInfo>("/api/v1/hosts/join-token", { label: label ?? null });
-}
-
 /** `GET /api/v1/hosts` — list every host (today just `local`). */
 export function getHosts(): Promise<HostsResponse> {
   return getJson<HostsResponse>("/api/v1/hosts");
@@ -101,59 +76,11 @@ export function getHostDetail(host: string, refresh = false): Promise<HostDetail
   return getJson<HostDetail>(`/api/v1/hosts/${encodeURIComponent(host)}${q}`);
 }
 
-/** `DELETE /api/v1/hosts/{host}` — deregister a satellite (`routes/hosts.rs`
- *  `handle_host_remove`, TEAM-5). `local` is refused 400 server-side; an
- *  ONLINE host is refused 409 unless `force: true` (an offline host never
- *  needs it — the backend's own online check makes passing it harmless
- *  either way). Returns `{host}` on success; non-2xx surfaces the server's
- *  `{error}` body text when present (so a 409/404/400 reads as the real
- *  reason, not just `HTTP 409`). */
-export function deleteHost(host: string, opts?: { force?: boolean }): Promise<{ host: string }> {
-  const q = opts?.force ? "?force=true" : "";
-  return deleteJson<{ host: string }>(`/api/v1/hosts/${encodeURIComponent(host)}${q}`);
-}
-
 async function getJson<T>(url: string): Promise<T> {
   let res: Response;
   try {
     res = await fetch(url, {
       headers: { Accept: "application/json" },
-      credentials: "same-origin",
-    });
-  } catch (e) {
-    throw new Error(`network: ${e instanceof Error ? e.message : "connection failed"}`);
-  }
-  if (res.status === 401) throw new Error("UNAUTHENTICATED");
-  if (!res.ok) throw await httpError(res);
-  return (await res.json()) as T;
-}
-
-async function deleteJson<T>(url: string): Promise<T> {
-  let res: Response;
-  try {
-    res = await fetch(url, {
-      method: "DELETE",
-      headers: { Accept: "application/json" },
-      credentials: "same-origin",
-    });
-  } catch (e) {
-    throw new Error(`network: ${e instanceof Error ? e.message : "connection failed"}`);
-  }
-  if (res.status === 401) throw new Error("UNAUTHENTICATED");
-  if (!res.ok) throw await httpError(res);
-  return (await res.json()) as T;
-}
-
-async function postJson<T>(url: string, body?: unknown): Promise<T> {
-  let res: Response;
-  try {
-    res = await fetch(url, {
-      method: "POST",
-      headers:
-        body === undefined
-          ? { Accept: "application/json" }
-          : { Accept: "application/json", "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
       credentials: "same-origin",
     });
   } catch (e) {

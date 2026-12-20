@@ -127,8 +127,7 @@ async fn serve_scalar_js() -> impl IntoResponse {
         (name = "capabilities", description = "Harness vendor probe"),
         (name = "models", description = "Spawn-tuning discovery: per-vendor observed model ids + reasoning-effort ladders (advisory affordance, never a spawn allowlist)"),
         (name = "hosts", description = "Host registry + pi report (local + satellites: join-token/join; reverse control channel + exec dial-back ride WS at /hosts/channel and /hosts/exec/{nonce})"),
-        (name = "users", description = "档1 per-user web tenant management (admin-gated; web-first, no CLI — mint personal links, list, delete)"),
-        (name = "status", description = "Daemon-wide status snapshot (health · sessions live/idle · 24h cost · budget cap · per-session cost)"),
+        (name = "users", description = "Per-user web account management (admin-gated; list, create, reset password, delete)"),
         (name = "projects", description = "Project lifecycle + detail"),
         (name = "roles", description = "Project-scoped agent roles (`.claude/agents/<role>.md`)"),
         (name = "skills", description = "User-level global skill library"),
@@ -136,8 +135,6 @@ async fn serve_scalar_js() -> impl IntoResponse {
         (name = "workflow", description = "Project progress/cost dashboard panels (artifacts / cost / jobs)"),
         (name = "agents", description = "Global SSE feed used by the session rail lifecycle refresher"),
         (name = "auth", description = "Web-token introspection"),
-        (name = "config", description = "IM credential configuration (masked read; never echoes secrets)"),
-        (name = "enroll", description = "Enrollment credentials for hand-started / external agents: mint a scoped credential + its ready-to-paste per-vendor MCP config, list (secrets redacted), revoke"),
     ),
 )]
 struct ApiDoc;
@@ -181,23 +178,6 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
         .routes(routes!(super::users::handle_delete_user))
         // Admin-issued password reset (forces a change at next login).
         .routes(routes!(super::users::handle_reset_user_password))
-        // v0.8.20 F2 — per-user IM bot config (self-serve `/me/im` + admin).
-        .routes(routes!(
-            super::users::handle_put_me_im,
-            super::users::handle_get_me_im
-        ))
-        .routes(routes!(super::users::handle_put_me_require_mention))
-        // Per-tenant Telegram chat binding — a per-tenant bot is fail-closed,
-        // so the tenant needs a way to bind its own chat.
-        .routes(routes!(
-            super::users::handle_get_me_telegram_chat_id_candidates
-        ))
-        .routes(routes!(
-            super::users::handle_put_me_telegram_allowed_chats
-        ))
-        .routes(routes!(super::users::handle_put_user_im))
-        // v0.8.9 Phase 4 — daemon-wide status aggregate (cost pill + Status view)
-        .routes(routes!(super::status::handle_status))
         .routes(routes!(super::api_v1::handle_me))
         // v0.8.24 — admin self-serve web-token rotation (live, atomic).
         .routes(routes!(super::api_v1::handle_reset_token))
@@ -207,7 +187,6 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
             super::api_v1::handle_projects,
             super::projects::handle_create_project
         ))
-        .routes(routes!(super::projects::handle_import_project))
         .routes(routes!(
             super::api_v1::handle_project,
             super::projects::handle_delete_project
@@ -274,24 +253,6 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
         // v0.8.21 — history list, resume stopped session.
         .routes(routes!(super::sessions_api::handle_session_history_list))
         .routes(routes!(super::sessions_api::handle_session_resume))
-        // v0.8.8 F4 — IM credential config (masked read + validate-before-persist
-        // PUTs + async telegram chat_id capture). All inside the web-token gate.
-        .routes(routes!(super::im_config::handle_get_im_config))
-        .routes(routes!(super::im_config::handle_put_telegram))
-        .routes(routes!(super::im_config::handle_telegram_chat_id_start))
-        .routes(routes!(super::im_config::handle_telegram_chat_id_poll))
-        .routes(routes!(super::im_config::handle_put_require_mention))
-        // Enrollment credentials for external / hand-started agents. GET list
-        // (redacted) + the USER-scoped mint share `/api/v1/enroll`; DELETE
-        // revokes one. The PROJECT-scoped mint deliberately lives under
-        // `/api/v1/projects/{slug}/...` so `auth::project_acl_layer` gates it by
-        // path shape instead of a hand-written check in the handler.
-        .routes(routes!(
-            super::enroll::handle_list_enrollments,
-            super::enroll::handle_mint_enrollment
-        ))
-        .routes(routes!(super::enroll::handle_mint_project_enrollment))
-        .routes(routes!(super::enroll::handle_revoke_enrollment))
         // Global SSE feed used by the session rail's lifecycle refresher.
         .routes(routes!(super::agents::handle_agents_events))
 }

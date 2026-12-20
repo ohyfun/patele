@@ -394,9 +394,7 @@ fn unauthorized() -> Response {
                       session's own principal, written into its curated MCP config at spawn) \
                       or `Authorization: Bearer patelebot-enroll:<id>:<secret>` plus the \
                       `Mcp-Session-Id` from `initialize` (any other client: `patelebot config` \
-                      writes one into each vendor's global config, and the web console's \
-                      project page mints a project-scoped one via \
-                      `POST /api/v1/projects/{slug}/enroll`). A web-console token \
+                      writes one into each vendor's global config). A web-console token \
                       (`patelebot:<hex>`) authenticates `/api/v1/**`, never this endpoint."
         })),
     )

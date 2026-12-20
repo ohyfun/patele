@@ -59,7 +59,7 @@ async fn stable_snapshot(
 }
 
 #[tokio::test]
-async fn status_and_projects_etags_track_projection_ingest() {
+async fn projects_etag_tracks_projection_ingest() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let patelebot_home = tmp.path().join("patelebot-home");
@@ -85,33 +85,12 @@ async fn status_and_projects_etags_track_projection_ingest() {
     );
     let addr = spawn(state).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let status_url = format!("http://{addr}/api/v1/status");
     let projects_url = format!("http://{addr}/api/v1/projects");
-
-    let (status_etag, status_body, status_code) = stable_snapshot(&client, &status_url).await;
-    assert_eq!(status_code, 200);
-    assert_eq!(status_body["warming_up"], false);
-    let status_version = status_body["version"].as_u64().unwrap();
 
     let (projects_etag, projects_body, projects_code) =
         stable_snapshot(&client, &projects_url).await;
     assert_eq!(projects_code, 200);
     let projects_version = projects_body[0]["version"].as_u64().unwrap();
-    assert_eq!(projects_version, status_version);
-
-    let status_not_modified = client
-        .get(&status_url)
-        .header(IF_NONE_MATCH, &status_etag)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(status_not_modified.status(), 304);
-    assert_eq!(status_not_modified.headers()[ETAG], status_etag);
-    assert_eq!(
-        status_not_modified.headers()[CACHE_CONTROL],
-        "private, no-cache"
-    );
-    assert!(status_not_modified.bytes().await.unwrap().is_empty());
 
     let projects_not_modified = client
         .get(&projects_url)
@@ -127,51 +106,38 @@ async fn status_and_projects_etags_track_projection_ingest() {
     );
     assert!(projects_not_modified.bytes().await.unwrap().is_empty());
 
-    for (url, etag) in [(&status_url, &status_etag), (&projects_url, &projects_etag)] {
-        for candidate in [format!("W/{etag}"), format!("\"unrelated\", W/{etag}")] {
-            let response = client
-                .get(url)
-                .header(IF_NONE_MATCH, candidate)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 304);
-            assert_eq!(response.headers()[ETAG], etag.as_str());
-            assert_eq!(response.headers()[CACHE_CONTROL], "private, no-cache");
-            assert!(response.bytes().await.unwrap().is_empty());
-        }
-
+    for candidate in [
+        format!("W/{projects_etag}"),
+        format!("\"unrelated\", W/{projects_etag}"),
+    ] {
         let response = client
-            .get(url)
-            .header(IF_NONE_MATCH, "W/\"not-this-one\", \"nor-this-one\"")
+            .get(&projects_url)
+            .header(IF_NONE_MATCH, candidate)
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 200);
-        assert_eq!(response.headers()[ETAG], etag.as_str());
+        assert_eq!(response.status(), 304);
+        assert_eq!(response.headers()[ETAG], projects_etag.as_str());
         assert_eq!(response.headers()[CACHE_CONTROL], "private, no-cache");
-        assert!(!response.bytes().await.unwrap().is_empty());
+        assert!(response.bytes().await.unwrap().is_empty());
     }
+
+    let response = client
+        .get(&projects_url)
+        .header(IF_NONE_MATCH, "W/\"not-this-one\", \"nor-this-one\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()[ETAG], projects_etag.as_str());
+    assert_eq!(response.headers()[CACHE_CONTROL], "private, no-cache");
+    assert!(!response.bytes().await.unwrap().is_empty());
 
     append_event(
         &paths,
         "demo",
         json!({"event": "agent_done", "cost_usd": 1.0, "vendor": "claude"}),
     );
-
-    let changed_status = client
-        .get(&status_url)
-        .header(IF_NONE_MATCH, &status_etag)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(changed_status.status(), 200);
-    assert_eq!(changed_status.headers()[CACHE_CONTROL], "private, no-cache");
-    let changed_status_etag = changed_status.headers()[ETAG].to_str().unwrap().to_string();
-    assert_ne!(changed_status_etag, status_etag);
-    let changed_status_body = changed_status.json::<Value>().await.unwrap();
-    let changed_version = changed_status_body["version"].as_u64().unwrap();
-    assert!(changed_version > status_version);
 
     let changed_projects = client
         .get(&projects_url)
@@ -186,5 +152,6 @@ async fn status_and_projects_etags_track_projection_ingest() {
     );
     assert_ne!(changed_projects.headers()[ETAG], projects_etag);
     let changed_projects_body = changed_projects.json::<Value>().await.unwrap();
-    assert_eq!(changed_projects_body[0]["version"], changed_version);
+    let changed_version = changed_projects_body[0]["version"].as_u64().unwrap();
+    assert!(changed_version > projects_version);
 }

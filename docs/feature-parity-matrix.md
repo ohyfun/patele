@@ -22,7 +22,6 @@ Status reflects the current working copy; evidence commands/chains are recorded 
 | Telegram provider | KEEP | Config validation, send/receive, commands, mapping, notifications | `cargo test -q -p patelebot-im` |
 | Slack / Lark / Discord providers | REMOVE | Providers, features, deps, config, web UI, docs, tests | grep census whitelist-only |
 | `im_config` / credentials / ACL | ADAPT | Telegram-only schema | `cargo test -q -p patelebot-im --test credentials_test` |
-| Web IM config API | ADAPT | Token masked as `bot_token_last4` | `cargo test -q -p patelebot-web --test im_config_test` |
 
 ## Web Console — backend
 

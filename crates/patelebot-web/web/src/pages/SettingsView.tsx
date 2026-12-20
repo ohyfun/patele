@@ -1,25 +1,9 @@
-// v0.8.24 Track A — 设置 top-level view (prototype `#view-settings`):
-// set-nav second column of sub-pages. Every identity sees 运维总览 / 接入 /
-// 通用 / 账号; only an admin sees 管理员. 运维总览 combines Status + Hosts;
-// 管理员 carries user management.
-//
-// ACL (fail-closed via useMe): only 管理员 is an admin-only nav item. The 账号
-// panel absorbs the old AvatarMenu entirely (头像 / 昵称 / 语言入口 / 登出 +
-// web token); tenant self-serve IM and global admin credentials live as the
-// two identity-specific shapes of Access.
+// Settings top-level view: the set-nav second column of sub-pages.
+// Every identity sees 通用 / 账号; only an admin sees 管理员 (user management).
 
 import { useMemo, useState } from "react";
-import {
-  Activity,
-  PlugZap,
-  SlidersHorizontal,
-  User,
-  Users,
-} from "lucide-react";
-import HostsView from "./HostsView";
-import StatusView from "./StatusView";
+import { SlidersHorizontal, User, Users } from "lucide-react";
 import { UserManagementSection } from "./SettingsPage";
-import AccessView from "./AccessView";
 import { copyText } from "../lib/clipboard";
 import { makeT, type Lang } from "../lib/i18n";
 import { useWebSettings } from "../hooks/useWebSettings";
@@ -28,11 +12,9 @@ import { issueApiToken, logout as apiLogout, revokeApiToken } from "../lib/authA
 import { confirmLabel, useArmedConfirm } from "../hooks/useArmedConfirm";
 import { toastBus } from "../lib/toastBus";
 
-export type SettingsTab = "ops" | "access" | "general" | "account" | "admin";
+export type SettingsTab = "general" | "account" | "admin";
 
 const ITEMS: { id: SettingsTab; labelKey: string; adminOnly: boolean; icon: React.ReactNode }[] = [
-  { id: "ops", labelKey: "setOps", adminOnly: false, icon: <Activity /> },
-  { id: "access", labelKey: "setAccess", adminOnly: false, icon: <PlugZap /> },
   { id: "general", labelKey: "setGeneral", adminOnly: false, icon: <SlidersHorizontal /> },
   { id: "account", labelKey: "setAccount", adminOnly: false, icon: <User /> },
   { id: "admin", labelKey: "setAdmin", adminOnly: true, icon: <Users /> },
@@ -45,21 +27,13 @@ export function visibleSettingsItems(isAdmin: boolean): SettingsTab[] {
   return ITEMS.filter((it) => isAdmin || !it.adminOnly).map((it) => it.id);
 }
 
-/** Resolve the routed tab against the caller's visible items. Legacy routes:
- *  hosts/status → ops. Retired tabs are not aliased (pre-v1 no-shim policy). */
+/** Resolve the routed tab against the caller's visible items. Retired tabs
+ *  (ops / access / status / hosts) and unknown values fall back to 通用. */
 // eslint-disable-next-line react-refresh/only-export-components -- pure helper co-located for unit tests.
 export function resolveSettingsTab(tab: string | undefined, isAdmin: boolean): SettingsTab {
   const visible = visibleSettingsItems(isAdmin);
-  const normalized = tab === "hosts" || tab === "status" ? "ops" : tab;
-  if (normalized && (visible as string[]).includes(normalized)) return normalized as SettingsTab;
-  return "ops";
-}
-
-// eslint-disable-next-line react-refresh/only-export-components -- pure helper co-located for unit tests.
-export function settingsDetailWidthClass(active: SettingsTab): string {
-  if (active === "ops") return "ops-wide";
-  if (active === "access") return "access-wide";
-  return "";
+  if (tab && (visible as string[]).includes(tab)) return tab as SettingsTab;
+  return "general";
 }
 
 const AVATARS = ["#f59e0b", "#3b82f6", "#22c55e", "#a855f7", "#64748b"];
@@ -104,13 +78,7 @@ export default function SettingsView({
       </div>
 
       <div className="set-detail">
-        <div
-          className={`set-detail-inner fade-in ${settingsDetailWidthClass(active)}`}
-          key={active}
-        >
-          {active === "ops" ? <OpsPanel lang={lang} /> : null}
-          {active === "access" ? <AccessView lang={lang} /> : null}
-
+        <div className="set-detail-inner fade-in" key={active}>
           {active === "admin" && isAdmin ? <AdminPanel lang={lang} /> : null}
 
           {active === "general" ? (
@@ -136,26 +104,6 @@ export default function SettingsView({
         </div>
       </div>
     </section>
-  );
-}
-
-/** Status · 运维总览: single vertical stack —
- *  daemon health first, then per-host agent cards (full width). */
-export function OpsPanel({ lang }: { lang: Lang }) {
-  const t = makeT(lang);
-  return (
-    <div className="ops-stack" data-testid="ops-view">
-      <header>
-        <h1>{t("setOps")}</h1>
-        <p>{t("statusDesc")}</p>
-      </header>
-      <section className="ops-panel" aria-label="Status">
-        <StatusView embedded />
-      </section>
-      <section className="ops-panel" aria-label="Hosts">
-        <HostsView embedded lang={lang} />
-      </section>
-    </div>
   );
 }
 

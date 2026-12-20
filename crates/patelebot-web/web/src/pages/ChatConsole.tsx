@@ -6,7 +6,7 @@
 //                               the first message (HomeView).
 //   Conversation (`/chat/s/:sid`) — the per-sid chat/terminal (SessionView,
 //                               keyed by sid → atomic per-sid state reset).
-//   设置 (`/settings/:tab?`)   — 运维总览 / 接入 / 通用 / 账号 / 管理员
+//   设置 (`/settings/:tab?`)   — 通用 / 账号 / 管理员
 //                               (SettingsView, set-nav layout; only user
 //                               management stays fail-closed via useMe).
 //

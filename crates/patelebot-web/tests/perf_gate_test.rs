@@ -194,11 +194,11 @@ async fn perf_gate() {
     let base = format!("http://{addr}");
 
     for _ in 0..5 {
-        assert_ok(&client, &format!("{base}/api/v1/status")).await;
+        assert_ok(&client, &format!("{base}/api/v1/projects")).await;
     }
     let projection_before = projection.metrics();
     let journal_before = patelebot_core::journal::metrics();
-    let status_samples = measure_gets(&client, &format!("{base}/api/v1/status"), 25).await;
+    let status_samples = measure_gets(&client, &format!("{base}/api/v1/projects"), 25).await;
     let projection_after = projection.metrics();
     let journal_after = patelebot_core::journal::metrics();
     let status_p95 = percentile(&status_samples, 95);
@@ -210,13 +210,13 @@ async fn perf_gate() {
         .saturating_sub(journal_before.bytes_read);
     let read_per_call = journal_bytes / status_samples.len() as u64;
     println!(
-        "perf-gate status: target p95<100ms/ingest≈0/read<10MiB measured={:.2}ms/{}B/{:.3}MiB hydration={:.2}s",
+        "perf-gate projects: target p95<100ms/ingest≈0/read<10MiB measured={:.2}ms/{}B/{:.3}MiB hydration={:.2}s",
         status_p95.as_secs_f64() * 1000.0,
         projection_bytes,
         read_per_call as f64 / MIB as f64,
         hydration_time.as_secs_f64()
     );
-    assert_release(status_p95 < Duration::from_millis(100), "status p95");
+    assert_release(status_p95 < Duration::from_millis(100), "projects p95");
     assert_eq!(projection_bytes, 0);
     assert!(read_per_call < 10 * MIB);
 
@@ -225,7 +225,7 @@ async fn perf_gate() {
     let mut status_workers = Vec::new();
     for _ in 0..4 {
         let client = client.clone();
-        let url = format!("{base}/api/v1/status");
+        let url = format!("{base}/api/v1/projects");
         let keep_running = Arc::clone(&keep_status_running);
         let started = Arc::clone(&status_started);
         status_workers.push(tokio::spawn(async move {
@@ -245,7 +245,7 @@ async fn perf_gate() {
     }
     let health_p99 = percentile(&health_samples, 99);
     println!(
-        "perf-gate health-during-status: target p99<10ms measured={:.2}ms probes={}",
+        "perf-gate health-during-projects: target p99<10ms measured={:.2}ms probes={}",
         health_p99.as_secs_f64() * 1000.0,
         health_samples.len()
     );

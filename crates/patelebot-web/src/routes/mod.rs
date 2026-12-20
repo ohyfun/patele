@@ -32,20 +32,11 @@ pub mod capabilities;
 // successor to the flat `capabilities` probe; shares `hosts::probe_bin`.
 pub mod chat_ws;
 pub mod dashboard;
-// Enrollment credentials for hand-started / EXTERNAL agents: the console's
-// one-click "copy an MCP config another machine can paste" surface
-// (`GET`/`POST /api/v1/enroll` + `DELETE /api/v1/enroll/{id}`). Merged into the
-// `/api/v1` OpenApiRouter (see `openapi::build_api_v1`), so it rides the same
-// auth gate as every other resource route.
-pub mod enroll;
 // 2026-09-01 — `GET /api/v1/projects/{slug}/flow-runs`: the run-level envelope
 // of `patelebot flow run`, folded back out of the project ledger.
 pub mod files;
 pub mod health;
 pub mod hosts;
-// patelebot — web IM credential configuration (Telegram; masked
-// read that never echoes secrets; validate-before-persist; restart-required).
-pub mod im_config;
 // V0.6.1 F139 — `POST /internal/hook/:kind[/:action]` daemon-side hook
 // dispatcher (replaces per-hook `patelebot internal hook ...` cold spawn).
 // Inline media allowlist + Range file serving (uploads route + public share media).
@@ -84,10 +75,6 @@ pub mod sessions_api;
 // Read-only public chat sharing (`/share/{id}` outside auth + session-scoped
 // share management inside the normal auth/ACL gate).
 pub mod share;
-// v0.8.9 Phase 4 — daemon-wide status aggregate (`GET /api/v1/status`) for the
-// unified-shell cost pill + Status view. Merged into the `/api/v1`
-// OpenApiRouter (auto auth-gated).
-pub mod status;
 // v0.8.8 B5 — 共享「sid → per-session pane 名」解析(pty_ws + pane_snapshot
 // 共用,避免 vendor 分支两份漂移)。
 pub mod session_pane;

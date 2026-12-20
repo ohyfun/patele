@@ -1,15 +1,7 @@
-// Per-session statusline formatter — a pure (dependency-free, node-testable)
-// helper that turns a `SessionStatus` into the single display string the
-// SessionView bar renders. No React / DOM here so it can be unit-tested
-// directly (mirrors `marketplaceFormat.ts`).
-//
-// The server already renders the line (`SessionStatus.status_line`, =
-// `ThreadStatus::status_suffix()` on the backend, e.g.
-// `"claude-opus-4-8[1m] · ctx 188k / 1M (19%)"`) — prefer it verbatim. The
-// structured `model` / `context` fields are a fallback when an older daemon
-// (or a partial payload) gives us numbers but no pre-rendered line.
+// Per-session statusline formatting helpers (dependency-free, node-testable)
+// used by the SessionView bar. No React / DOM here.
 
-import type { SessionContext, SessionStatus, TurnStatus } from "./sessionsApi";
+import type { SessionContext, TurnStatus } from "./sessionsApi";
 
 /** Humanize a token count the way the backend does: `1_000_000 → "1M"`,
  *  `200_000 → "200k"`, `188_000 → "188k"`. Whole millions render as `<n>M`;
@@ -39,25 +31,6 @@ export function formatContext(context: SessionContext): string {
     ? Math.round(context.pct as number)
     : 0;
   return `ctx ${used} / ${window} (${pct}%)`;
-}
-
-/** The display line for a session's statusline bar, or `null` to render
- *  nothing. Prefers the server-rendered `status_line` verbatim when it is a
- *  non-empty string; else falls back to `<model> · ctx …` built from the
- *  structured `model` / `context` fields (joining with " · " only the parts we
- *  have); else (a brand-new session: all null) returns `null`. */
-export function formatStatusLine(status: SessionStatus): string | null {
-  if (typeof status.status_line === "string" && status.status_line.trim()) {
-    return status.status_line;
-  }
-  const parts: string[] = [];
-  if (typeof status.model === "string" && status.model.trim()) {
-    parts.push(status.model);
-  }
-  if (status.context) {
-    parts.push(formatContext(status.context));
-  }
-  return parts.length > 0 ? parts.join(" · ") : null;
 }
 
 /** Context occupancy (%) at and above which a window is flagged `⚠` — one

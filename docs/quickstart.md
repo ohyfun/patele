@@ -24,7 +24,7 @@ Open the Web address printed in your terminal from any desktop or mobile browser
 - **Projects & Sessions:** Click **+ New project…** on Home to add any local directory. Pick a Pi model, paste screenshots or files, and chat. Click any past session in the sidebar to resume it with full context.
 - **Files:** Open the right-side file browser to read source files or preview Markdown / HTML beside your chat.
 - **Team:** Watch live cross-agent delegation trees, active models, and daily spend; click any node to open its chat.
-- **Settings → Ops:** Check daemon health, daily spend, and update the Pi CLI.
+- **Settings:** General (language / theme) and Account (avatar, personal API token, sign out); admins also manage users.
 
 ---
 

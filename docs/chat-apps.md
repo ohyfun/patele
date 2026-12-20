@@ -2,14 +2,14 @@
 
 **English** · [简体中文](zh-CN/chat-apps.md)
 
-Steer your Pi coding sessions from your phone with zero public URLs, domains, or webhooks. All setup happens inside the Web Console under **Settings → Access**.
+Steer your Pi coding sessions from your phone with zero public URLs, domains, or webhooks. Configure the bot on the host with `patelebot config`.
 
 ---
 
 ## 1. Connect Telegram
 
 1. Create a bot via `@BotFather` and copy the bot token.
-2. Paste it in **Settings → Access → Telegram** and save.
+2. Run `patelebot config` on the host, choose **1) set the IM (Telegram) bot token**, and paste it.
 3. DM your bot once to bind your chat.
 
 ---

@@ -82,19 +82,6 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         ("DELETE", "/api/v1/users/{id}"),
         // v0.8.20 F3 — admin re-reveals a tenant's personal login link.
         ("POST", "/api/v1/users/{id}/password"),
-        // v0.8.20 F2 — per-user IM bot config (self-serve + admin).
-        ("PUT", "/api/v1/me/im"),
-        // The caller's own bots, masked (same shape as GET /config/im).
-        ("GET", "/api/v1/me/im"),
-        // The group-reply switch, one route for every IM (owner + tenant).
-        ("PUT", "/api/v1/me/im/{platform}/require-mention"),
-        // A per-tenant bot is fail-closed, so the tenant needs a way to
-        // discover and bind its own chat id.
-        ("GET", "/api/v1/me/im/telegram/chat-id-candidates"),
-        ("PUT", "/api/v1/me/im/telegram/allowed-chats"),
-        ("PUT", "/api/v1/users/{id}/im"),
-        // v0.8.9 Phase 4 — daemon-wide status snapshot (cost pill + Status view).
-        ("GET", "/api/v1/status"),
         // v0.8.18 档1 — caller identity (SPA branches admin-only surfaces).
         ("GET", "/api/v1/me"),
         // v0.8.24 — admin self-serve web-token rotation.
@@ -102,7 +89,6 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         // projects
         ("GET", "/api/v1/projects"),
         ("POST", "/api/v1/projects"),
-        ("POST", "/api/v1/projects/import"),
         ("GET", "/api/v1/projects/{slug}"),
         ("DELETE", "/api/v1/projects/{slug}"),
         ("GET", "/api/v1/projects/{slug}/sessions/{sid}"),
@@ -160,21 +146,7 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         // v0.8.21 — history resume.
         ("GET", "/api/v1/projects/{slug}/sessions/history"),
         ("POST", "/api/v1/projects/{slug}/sessions/{sid}/resume"),
-        // v0.8.8 F4 — IM credential config (masked read + validate-before-persist).
-        ("GET", "/api/v1/config/im"),
-        ("PUT", "/api/v1/config/im/telegram"),
-        ("POST", "/api/v1/config/im/telegram/chat-id/start"),
-        ("GET", "/api/v1/config/im/telegram/chat-id"),
-        ("PUT", "/api/v1/config/im/{platform}/require-mention"),
         ("GET", "/api/v1/agents/events"),
-        // Enrollment credentials for external / hand-started agents (mint +
-        // ready-to-paste vendor snippets, redacted list, revoke). The
-        // project-scoped mint sits under `/projects/{slug}/` on purpose: that
-        // path shape is what `auth::project_acl_layer` gates.
-        ("GET", "/api/v1/enroll"),
-        ("POST", "/api/v1/enroll"),
-        ("POST", "/api/v1/projects/{slug}/enroll"),
-        ("DELETE", "/api/v1/enroll/{id}"),
     ]
     .into_iter()
     .collect()
@@ -321,8 +293,6 @@ async fn openapi_json_and_docs_served_under_auth() {
         .expect("components.schemas object");
     for name in [
         "CapabilitiesResponse",
-        // v0.8.9 Phase 4 — daemon-wide status snapshot response body.
-        "StatusResponse",
         "HarnessCapability",
         "DashboardRow",
         "AuthToken",

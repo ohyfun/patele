@@ -7,7 +7,6 @@ use std::net::SocketAddr;
 use patelebot_core::tenants::TenantRegistry;
 use patelebot_core::PatelebotPaths;
 use patelebot_web::{router_with_state, AppState, AuthState};
-use serial_test::serial;
 use tokio::net::TcpListener;
 
 const ADMIN_HEX: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
@@ -35,7 +34,7 @@ fn client() -> reqwest::Client {
 }
 
 #[tokio::test]
-async fn tenant_token_keeps_only_user_management_and_global_im_admin_only() {
+async fn tenant_token_keeps_only_user_management() {
     let tmp = tempfile::TempDir::new().unwrap();
     let paths = fake_paths(tmp.path());
     std::fs::create_dir_all(&paths.root).unwrap();
@@ -58,48 +57,8 @@ async fn tenant_token_keeps_only_user_management_and_global_im_admin_only() {
     let addr = spawn(state).await;
     let c = client();
 
-    // The admin's global IM credentials stay admin-only.
-    let r = c
-        .get(format!("http://{addr}/api/v1/config/im"))
-        .header("Authorization", format!("Bearer patelebot:{tenant_tok}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 403, "tenant must be 403 on global IM config");
-    // …including the Telegram write (denied before any token validation).
-    let r = c
-        .put(format!("http://{addr}/api/v1/config/im/telegram"))
-        .header("Authorization", format!("Bearer patelebot:{tenant_tok}"))
-        .json(&serde_json::json!({"bot_token": "111:x"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        r.status(),
-        403,
-        "tenant must be 403 on the global Telegram config"
-    );
-    // …and the global Telegram setup helpers (chat-id capture, allowlist).
-    for (method, path) in [
-        ("GET", "/api/v1/config/im/telegram/chat-id"),
-        ("PUT", "/api/v1/config/im/telegram/require-mention"),
-    ] {
-        let req = if method == "GET" {
-            c.get(format!("http://{addr}{path}"))
-        } else {
-            c.put(format!("http://{addr}{path}"))
-                .json(&serde_json::json!({"require_mention": true}))
-        };
-        let r = req
-            .header("Authorization", format!("Bearer patelebot:{tenant_tok}"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 403, "tenant must be 403 on {method} {path}");
-    }
-
     // Shared operational/library surfaces are available to every identity.
-    for path in ["/api/v1/hosts", "/api/v1/status", "/api/v1/skills"] {
+    for path in ["/api/v1/hosts", "/api/v1/skills"] {
         let r = c
             .get(format!("http://{addr}{path}"))
             .header("Authorization", format!("Bearer patelebot:{tenant_tok}"))
@@ -108,15 +67,6 @@ async fn tenant_token_keeps_only_user_management_and_global_im_admin_only() {
             .unwrap();
         assert_eq!(r.status(), 200, "tenant reaches shared surface {path}");
     }
-
-    // The admin reaches the global surface (200).
-    let r = c
-        .get(format!("http://{addr}/api/v1/config/im"))
-        .header("Authorization", format!("Bearer patelebot:{ADMIN_HEX}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200, "admin reads IM config");
 
     // User management is admin-only.
     let r = c
@@ -358,221 +308,6 @@ async fn session_cookie_beats_stale_bearer_header() {
     );
 }
 
-/// patelebot: per-user IM bot config — PUT /api/v1/me/im (self-serve) + admin
-/// /api/v1/users/{id}/im. Covers storage + ACL + replace semantics. The
-/// Telegram `getMe` path is mocked in-test (no network call) via
-/// `PATELEBOT_TELEGRAM_API_BASE`, so the test is `#[serial]`.
-#[tokio::test]
-#[serial]
-async fn per_tenant_im_config_self_serve_and_admin() {
-    use axum::{http::Uri, routing::get, Json, Router};
-    use serde_json::Value;
-
-    // --- in-test Telegram Bot API mock (getMe) ----------------------------
-    let mock = Router::new().fallback(get(|uri: Uri| async move {
-        let path = uri.path();
-        if path.ends_with("/getMe") {
-            Json(serde_json::json!({
-                "ok": true,
-                "result": {"username": "tenant_bot"},
-            }))
-        } else {
-            Json(serde_json::json!({"ok": false}))
-        }
-    }));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, mock).await.unwrap();
-    });
-    tokio::task::yield_now().await;
-    std::env::set_var("PATELEBOT_TELEGRAM_API_BASE", format!("http://{mock_addr}"));
-
-    let tmp = tempfile::TempDir::new().unwrap();
-    let paths = fake_paths(tmp.path());
-    std::fs::create_dir_all(&paths.root).unwrap();
-    let mut reg = TenantRegistry::default();
-    let alice = reg.add("alice");
-    let bob = reg.add("bob");
-    reg.save(&paths.users_dir()).unwrap();
-    let alice_tok = alice.web_token.clone();
-    let tenants_path = paths.users_dir();
-    let probe_path = paths.im_state_dir().join("rejected-senders.jsonl");
-
-    let state = AppState::with_auth(paths, AuthState::enabled(ADMIN_HEX.into()));
-    let addr = spawn(state).await;
-    let c = client();
-
-    // 1. Self-serve: alice sets her OWN Telegram bot via /me/im → lands on alice.
-    let r = c
-        .put(format!("http://{addr}/api/v1/me/im"))
-        .header("Authorization", format!("Bearer patelebot:{alice_tok}"))
-        .json(&serde_json::json!({"telegram_bot_token": "111:alice-token"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200, "alice configures her own IM bot");
-    let a = TenantRegistry::load(&tenants_path);
-    let a = a.by_id(&alice.id).unwrap().clone();
-    assert_eq!(a.telegram.as_ref().unwrap().bot_token, "111:alice-token");
-    assert!(
-        a.telegram.as_ref().unwrap().allowed_chat_ids.is_empty(),
-        "a fresh bot has no chat bound yet",
-    );
-
-    // 1b. Setup-helper capture is tenant-scoped: alice only sees probes from
-    // her own `telegram@<tenant>` bot, then can save that chat id without
-    // re-submitting the token.
-    std::fs::create_dir_all(probe_path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &probe_path,
-        format!(
-            "{}\n{}\n",
-            serde_json::json!({
-                "channel": format!("telegram@{}", alice.id),
-                "sender_id": "777001",
-                "chat_id": "777001",
-                "message_id": "m1",
-                "timestamp": 2000_u64
-            }),
-            serde_json::json!({
-                "channel": format!("telegram@{}", bob.id),
-                "sender_id": "888002",
-                "chat_id": "888002",
-                "message_id": "m2",
-                "timestamp": 2001_u64
-            }),
-        ),
-    )
-    .unwrap();
-    let candidates: Value = c
-        .get(format!(
-            "http://{addr}/api/v1/me/im/telegram/chat-id-candidates?since=1500"
-        ))
-        .header("Authorization", format!("Bearer patelebot:{alice_tok}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(
-        candidates["candidates"][0]["sender_id"],
-        serde_json::json!("777001"),
-    );
-    assert_eq!(
-        candidates["candidates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|c| c["sender_id"] == "888002")
-            .count(),
-        0,
-        "alice must not see bob's rejected chat probes",
-    );
-    let r = c
-        .put(format!("http://{addr}/api/v1/me/im/telegram/allowed-chats"))
-        .header("Authorization", format!("Bearer patelebot:{alice_tok}"))
-        .json(&serde_json::json!({"allowed_chat_ids": [" 777001 ", "777001"]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200, "alice saves captured allowlist");
-    let a = TenantRegistry::load(&tenants_path);
-    assert_eq!(
-        a.by_id(&alice.id)
-            .unwrap()
-            .telegram
-            .as_ref()
-            .unwrap()
-            .allowed_chat_ids,
-        vec!["777001"],
-        "allowlist-only update trims + dedups without needing the token",
-    );
-
-    // 2. A tenant can NOT set another tenant's bot via the admin route.
-    let r = c
-        .put(format!("http://{addr}/api/v1/users/{}/im", bob.id))
-        .header("Authorization", format!("Bearer patelebot:{alice_tok}"))
-        .json(&serde_json::json!({"telegram_bot_token": "111:x"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 403, "tenant can't set another tenant's IM");
-
-    // 3. The admin CAN set a tenant's bot (and the chat binding carries over
-    //    across a token change).
-    let r = c
-        .put(format!("http://{addr}/api/v1/users/{}/im", bob.id))
-        .header("Authorization", format!("Bearer patelebot:{ADMIN_HEX}"))
-        .json(&serde_json::json!({"telegram_bot_token": "222:bob-token"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200, "admin sets bob's IM bot");
-    let b = TenantRegistry::load(&tenants_path);
-    let b = b.by_id(&bob.id).unwrap().clone();
-    assert_eq!(b.telegram.as_ref().unwrap().bot_token, "222:bob-token");
-
-    // 4. The owner has no per-user bot — /me/im is 400 (uses /config/im).
-    let r = c
-        .put(format!("http://{addr}/api/v1/me/im"))
-        .header("Authorization", format!("Bearer patelebot:{ADMIN_HEX}"))
-        .json(&serde_json::json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 400, "owner uses global /config/im, not /me/im");
-
-    // 5. Per-platform PATCH semantics: absent means "leave it alone" (the
-    //    form never pre-fills the secret, so a re-save must not wipe it)...
-    let r = c
-        .put(format!("http://{addr}/api/v1/me/im"))
-        .header("Authorization", format!("Bearer patelebot:{alice_tok}"))
-        .json(&serde_json::json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200);
-    let kept = TenantRegistry::load(&tenants_path);
-    assert_eq!(
-        kept.by_id(&alice.id)
-            .unwrap()
-            .telegram
-            .as_ref()
-            .expect("an empty PUT must not clear an untouched platform")
-            .bot_token,
-        "111:alice-token",
-    );
-
-    // ...and clearing is still possible, it just has to be said out loud.
-    let r = c
-        .put(format!("http://{addr}/api/v1/me/im"))
-        .header("Authorization", format!("Bearer patelebot:{alice_tok}"))
-        .json(&serde_json::json!({"telegram_bot_token": null}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200);
-    let cleared = TenantRegistry::load(&tenants_path);
-    assert!(
-        cleared.by_id(&alice.id).unwrap().telegram.is_none(),
-        "an explicit null clears the platform",
-    );
-
-    std::env::remove_var("PATELEBOT_TELEGRAM_API_BASE");
-}
-
-/// CROSS-USER (2026-07-28 owner report) — the project-ownership choke point must cover EVERY
-/// project-addressed route family, not just `/api/v1/projects/{slug}/…`.
-///
-/// The regression: the legacy action routes (`/api/{slug}/pause|resume|btw|
-/// inject_decision`), the pane snapshots (`/api/{slug}[/{sid}]/pane-snapshot
-/// .ansi`) and the live terminal sockets (`/ws/{slug}[/{sid}]/pty`) named a
-/// project but sat OUTSIDE `project_acl_layer` and extracted no `Identity` of
-/// their own — so any authenticated tenant could snapshot, attach a terminal
-/// to, or pause another user's project. A new route in those families is now
-/// covered automatically, which is the whole point of a choke point.
 #[tokio::test]
 async fn project_acl_covers_legacy_action_pane_and_pty_routes() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -752,123 +487,4 @@ async fn fleet_surfaces_are_owner_scoped() {
         serde_json::json!("adminproj"),
         "the owner still sees its own projects on the host page",
     );
-}
-
-/// A per-tenant Telegram bot is fail-closed, and the tenant can bind its own
-/// chat without ever re-typing the bot token.
-///
-/// The hole this closes (2026-07-30): `apply_tenant_im` always wrote
-/// `allowed_chat_ids: []`, `TelegramChannel` read an empty allowlist as OPEN,
-/// and `Gateway::principal` stamps everything arriving on `telegram@<tenant>`
-/// with that tenant's identity — with no way, anywhere in the product, to
-/// populate the list. Every self-serve Telegram bot was therefore world-open:
-/// whoever found the bot username spoke as that tenant.
-#[tokio::test]
-async fn tenant_telegram_binds_its_own_chat_and_starts_unbound() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let paths = fake_paths(tmp.path());
-    std::fs::create_dir_all(&paths.root).unwrap();
-    let mut reg = TenantRegistry::default();
-    let alice = reg.add("alice");
-    let bob = reg.add("bob");
-    // Seed the bot directly: the PUT path would call Telegram's `getMe`.
-    reg.set_telegram(
-        &alice.id,
-        Some(patelebot_core::tenants::TenantTelegram {
-            bot_token: "111:AAA".into(),
-            allowed_chat_ids: Vec::new(),
-            require_mention: false,
-        }),
-    );
-    reg.save(&paths.users_dir()).unwrap();
-    let alice_tok = alice.web_token.clone();
-    let tenants_path = paths.users_dir();
-    let probe_path = paths.im_state_dir().join("rejected-senders.jsonl");
-
-    let state = AppState::with_auth(paths, AuthState::enabled(ADMIN_HEX.into()));
-    let addr = spawn(state).await;
-    let c = client();
-
-    // The daemon records the chats this fail-closed bot dropped; alice sees
-    // hers, and never another tenant's.
-    std::fs::create_dir_all(probe_path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &probe_path,
-        format!(
-            "{}\n{}\n",
-            serde_json::json!({
-                "channel": format!("telegram@{}", alice.id),
-                "sender_id": "339498819",
-                "chat_id": "339498819",
-                "message_id": "42",
-                "timestamp": 2000_u64
-            }),
-            serde_json::json!({
-                "channel": format!("telegram@{}", bob.id),
-                "sender_id": "777777",
-                "chat_id": "777777",
-                "message_id": "43",
-                "timestamp": 2001_u64
-            }),
-        ),
-    )
-    .unwrap();
-    let candidates: serde_json::Value = c
-        .get(format!(
-            "http://{addr}/api/v1/me/im/telegram/chat-id-candidates?since=1500"
-        ))
-        .header("Authorization", format!("Bearer patelebot:{alice_tok}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(
-        candidates["candidates"][0]["sender_id"],
-        serde_json::json!("339498819"),
-    );
-    assert_eq!(
-        candidates["candidates"].as_array().unwrap().len(),
-        1,
-        "alice must not see another tenant's rejected chats",
-    );
-
-    // Binding takes the chat id alone — the token is write-only, so demanding
-    // it again to bind would be a dead end.
-    let r = c
-        .put(format!("http://{addr}/api/v1/me/im/telegram/allowed-chats"))
-        .header("Authorization", format!("Bearer patelebot:{alice_tok}"))
-        .json(&serde_json::json!({"allowed_chat_ids": [" 339498819 ", "339498819"]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200, "alice binds her own chat");
-    let a = TenantRegistry::load(&tenants_path);
-    let tg = a.by_id(&alice.id).unwrap().telegram.clone().unwrap();
-    assert_eq!(tg.allowed_chat_ids, vec!["339498819"], "trimmed + deduped");
-    assert_eq!(tg.bot_token, "111:AAA", "binding never touches the token");
-
-    // The owner's bot is the global one — this surface is not for them.
-    let r = c
-        .put(format!("http://{addr}/api/v1/me/im/telegram/allowed-chats"))
-        .header("Authorization", format!("Bearer patelebot:{ADMIN_HEX}"))
-        .json(&serde_json::json!({"allowed_chat_ids": ["1"]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 400, "owner uses /config/im");
-
-    // A tenant with no Telegram bot gets a reason, not a silent no-op.
-    let r = c
-        .put(format!("http://{addr}/api/v1/me/im/telegram/allowed-chats"))
-        .header(
-            "Authorization",
-            format!("Bearer patelebot:{}", bob.web_token),
-        )
-        .json(&serde_json::json!({"allowed_chat_ids": ["1"]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 400, "no bot configured → 400 with a reason");
 }

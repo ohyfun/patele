@@ -2,14 +2,14 @@
 
 [English](../chat-apps.md) · **简体中文**
 
-在手机上直接操控 Pi 编程会话，无需公网 IP、域名或 Webhook。所有配置均在 Web 控制台 **设置 → 接入（Settings → Access）** 中完成。
+在手机上直接操控 Pi 编程会话，无需公网 IP、域名或 Webhook。在主机上运行 `patelebot config` 完成配置。
 
 ---
 
 ## 1. 接入 Telegram
 
 1. 在 Telegram 找 `@BotFather` 创建机器人并复制 Bot Token。
-2. 粘贴到 **设置 → 接入 → Telegram** 保存。
+2. 在主机上运行 `patelebot config`，选择 **1) set the IM (Telegram) bot token**，粘贴 Token 保存。
 3. 私聊机器人一次完成绑定。
 
 ---

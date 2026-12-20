@@ -1,5 +1,5 @@
 // v0.8.19 W2 — Card family. The hairline `ring-1 ring-surface-700/50` reads
-// subtler than the solid borders StatusView/HostsView hand-roll, and the
+// subtler than the solid borders older panels hand-rolled, and the
 // Header/Title/Content/Footer slots standardize the card-with-action pattern
 // both pages re-derive.
 

@@ -146,35 +146,6 @@ export async function createProject(
   return { ...created, existing: resp.status === 200 };
 }
 
-/** Catalog a project already registered on a satellite. The optional `slug`
- * is the daemon-side alias; omitted means reuse `remoteSlug`. */
-export async function importProject(
-  host: string,
-  remoteSlug: string,
-  slug?: string,
-): Promise<CreatedProject> {
-  const body: Record<string, unknown> = { host, remote_slug: remoteSlug };
-  if (slug) body.slug = slug;
-  const resp = await fetch("/api/v1/projects/import", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (resp.status === 401) throw new Error("UNAUTHENTICATED");
-  if (!resp.ok) {
-    let detail = `HTTP ${resp.status}`;
-    try {
-      const data = (await resp.json()) as { error?: string };
-      if (typeof data.error === "string" && data.error) detail = data.error;
-    } catch {
-      // keep status fallback
-    }
-    throw new Error(detail);
-  }
-  return (await resp.json()) as CreatedProject;
-}
-
 /** `DELETE /api/v1/projects/{slug}` — DEREGISTER ONLY. Removes the slug from
  *  patelebot's registry (`config.yaml`) and stops its live sessions via the spine.
  *  NEVER touches the project directory or its `.patelebot` (both stay on disk;

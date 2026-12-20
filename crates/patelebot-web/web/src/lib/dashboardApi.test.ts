@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createProject, fetchDashboard, importProject, type DashboardRow } from "./dashboardApi";
+import { createProject, fetchDashboard, type DashboardRow } from "./dashboardApi";
 
 // Spy on the global `fetch` per-test so the production code keeps using
 // the platform API verbatim. We restore in afterEach so cross-file test
@@ -145,18 +145,4 @@ describe("createProject", () => {
     expect(sent).toEqual({ slug: "demo", path: "/srv/demo", host: "sat-1", team: "qa" });
   });
 
-  it("imports a satellite project with its remote slug", async () => {
-    const fetchMock = vi.mocked(globalThis.fetch);
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse(201, { slug: "demo-local", host: "sat-1", path: "/data/demo-local" }),
-    );
-    const got = await importProject("sat-1", "demo", "demo-local");
-    expect(fetchMock).toHaveBeenCalledWith("/api/v1/projects/import", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ host: "sat-1", remote_slug: "demo", slug: "demo-local" }),
-    });
-    expect(got.host).toBe("sat-1");
-  });
 });

@@ -162,10 +162,8 @@ async fn the_401_names_both_accepted_families_and_where_to_get_one() {
         "patelebot-enroll:<id>:<secret>",
         // the header an enrolled client must echo after `initialize`
         "Mcp-Session-Id",
-        // where an enrollment credential comes from: the CLI writes one per
-        // vendor, the console mints a project-scoped one
+        // where an enrollment credential comes from: the CLI writes one per vendor
         "patelebot config",
-        "POST /api/v1/projects/{slug}/enroll",
         // and what the credential in hand IS good for, so the operator stops
         // trying it here
         "/api/v1/**",

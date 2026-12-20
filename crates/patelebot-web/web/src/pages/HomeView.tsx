@@ -592,7 +592,7 @@ export default function HomeView({
                     type="button"
                     className="sel-item new"
                     onClick={() => {
-                      onOpenSettings("market");
+                      onOpenSettings("general");
                       close();
                     }}
                   >

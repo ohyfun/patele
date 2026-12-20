@@ -1,21 +1,8 @@
-// Pure statusline formatter tests (no fetch / no DOM). Guard the passthrough
-// of the server-rendered line + the structured fallback the SessionView bar
-// renders.
+// Pure statusline formatter tests (no fetch / no DOM).
 
 import { describe, expect, it } from "vitest";
 
-import type { SessionStatus } from "./sessionsApi";
-import { contextPct, formatContext, formatStatusLine, formatTurnStatus, humanizeTokens, formatElapsed } from "./statusLine";
-
-function status(over: Partial<SessionStatus> = {}): SessionStatus {
-  return {
-    sid: "s8",
-    model: null,
-    context: null,
-    status_line: null,
-    ...over,
-  };
-}
+import { contextPct, formatContext, formatTurnStatus, humanizeTokens, formatElapsed } from "./statusLine";
 
 describe("humanizeTokens", () => {
   it("renders whole millions as <n>M and everything ≥1000 as <n>k", () => {
@@ -66,63 +53,6 @@ describe("formatContext", () => {
     expect(formatContext({ used_tokens: 5_000, window_tokens: 0, pct: null })).toBe(
       "ctx 5k (window unknown)",
     );
-  });
-});
-
-describe("formatStatusLine", () => {
-  it("returns the server-rendered status_line verbatim when present", () => {
-    const line = "claude-opus-4-8[1m] · ctx 188k / 1M (19%)";
-    expect(formatStatusLine(status({ status_line: line, model: "ignored" }))).toBe(line);
-  });
-
-  it("falls back to model + context when there is no status_line", () => {
-    expect(
-      formatStatusLine(
-        status({
-          model: "claude-opus-4-8[1m]",
-          context: { used_tokens: 188_000, window_tokens: 1_000_000, pct: 18.8 },
-        }),
-      ),
-    ).toBe("claude-opus-4-8[1m] · ctx 188k / 1M (19%)");
-  });
-
-  it("builds from a 1M window vs a 200k window in the fallback", () => {
-    expect(
-      formatStatusLine(
-        status({
-          model: "m",
-          context: { used_tokens: 50_000, window_tokens: 1_000_000, pct: 5 },
-        }),
-      ),
-    ).toBe("m · ctx 50k / 1M (5%)");
-    expect(
-      formatStatusLine(
-        status({
-          model: "m",
-          context: { used_tokens: 50_000, window_tokens: 200_000, pct: 25 },
-        }),
-      ),
-    ).toBe("m · ctx 50k / 200k (25%)");
-  });
-
-  it("falls back to model alone or context alone when only one is present", () => {
-    expect(formatStatusLine(status({ model: "claude-opus-4-8[1m]" }))).toBe(
-      "claude-opus-4-8[1m]",
-    );
-    expect(
-      formatStatusLine(
-        status({ context: { used_tokens: 188_000, window_tokens: 1_000_000, pct: 19 } }),
-      ),
-    ).toBe("ctx 188k / 1M (19%)");
-  });
-
-  it("returns null for an all-null (brand-new) session → render nothing", () => {
-    expect(formatStatusLine(status())).toBeNull();
-  });
-
-  it("treats an empty / whitespace status_line as absent (falls through)", () => {
-    expect(formatStatusLine(status({ status_line: "   " }))).toBeNull();
-    expect(formatStatusLine(status({ status_line: "", model: "m" }))).toBe("m");
   });
 });
 
