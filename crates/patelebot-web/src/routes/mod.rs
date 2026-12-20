@@ -123,15 +123,12 @@ pub fn stateful_router() -> Router<AppState> {
         .merge(openapi::api_v1_router())
         .merge(chat_ws::router())
         .merge(pty_ws::router())
+        // Liveness + daemon identity. It lives in the stateful router so the
+        // auth layer can tell an anonymous probe (bare status) from a
+        // logged-in caller (full identity); `auth_layer` exempts only GET.
+        .merge(health::router())
     // NOTE: `mcp::router()` (`POST /mcp`) is deliberately NOT merged here — it
     // mounts OUTSIDE auth_layer in `lib::router_with_state` because it
     // authenticates itself (`patelebot-sid:<sid>:<secret>` or
     // `patelebot-enroll:<id>:<secret>`, neither of which auth_layer understands).
-}
-
-/// Stateless routers (currently just `/health`). M5.3 keeps `/health`
-/// outside the auth gate so ops monitoring works without baking in
-/// the secret token.
-pub fn stateless_router(identity: std::sync::Arc<health::HealthIdentity>) -> Router {
-    Router::new().merge(health::router(identity))
 }

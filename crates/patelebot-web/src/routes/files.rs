@@ -1,6 +1,10 @@
 //! #219: project-contained, read-only files and sandboxed HTML previews.
-//! Preview capabilities carry the minting identity, never a web bearer. Even
-//! cookieless requests from an opaque sandbox pass the ordinary project ACL.
+//! A preview DOCUMENT is a private resource: it requires the ordinary login
+//! (or API token) and the ticket must belong to that account. Because the
+//! document renders in an opaque-origin sandbox (`allow-scripts`, no
+//! `allow-same-origin`), its relative script/style/image requests cannot carry
+//! the SameSite session cookie; those subresource-only requests may present
+//! the preview ticket itself and still pass the ordinary project ACL.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -97,36 +101,43 @@ impl PreviewRegistry {
         Ok(token)
     }
 
-    fn principal(&self, slug: &str, token: &str) -> Option<Identity> {
+    pub(crate) fn principal(&self, slug: &str, token: &str) -> Option<Identity> {
         let grants = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let grant = grants.get(token)?;
         (grant.slug == slug && grant.expires > Instant::now()).then(|| grant.identity.clone())
     }
 
-    fn scope(&self, slug: &str, token: &str) -> Option<(PathBuf, PreviewKind)> {
+    /// Resolve a preview ticket, requiring the caller to be the account that
+    /// minted it. A ticket URL is therefore not transferable to another user
+    /// (even one who is logged in).
+    fn scope(
+        &self,
+        slug: &str,
+        token: &str,
+        identity: &Identity,
+    ) -> Option<(PathBuf, PreviewKind)> {
         let grants = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let grant = grants.get(token)?;
-        (grant.slug == slug && grant.expires > Instant::now())
+        (grant.slug == slug && grant.identity == *identity && grant.expires > Instant::now())
             .then(|| (grant.directory.clone(), grant.kind))
     }
 }
 
-/// Only preview-resource GET/HEADs can authenticate with this capability.
-/// Normal cookies must not override it (including after a login switch).
-pub(crate) fn preview_identity(
-    app: &AppState,
-    method: &Method,
-    path: &str,
-) -> Option<Option<Identity>> {
+/// Parse a preview-resource path into `(slug, ticket)` for GET/HEAD requests.
+/// Used only by the auth layer's sandboxed-subresource fallback; a document
+/// navigation without a session cookie is rejected before this runs.
+pub(crate) fn preview_ticket_path(method: &Method, path: &str) -> Option<(String, String)> {
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return None;
+    }
     let rest = path.strip_prefix("/api/v1/projects/")?;
     let (slug, rest) = rest.split_once('/')?;
     let rest = rest.strip_prefix("files/preview/")?;
-    let (ticket, _) = rest.split_once('/')?;
-    Some(if method == Method::GET || method == Method::HEAD {
-        app.file_previews.principal(slug, ticket)
-    } else {
-        None
-    })
+    let (ticket, tail) = rest.split_once('/')?;
+    if slug.is_empty() || ticket.is_empty() || tail.is_empty() {
+        return None;
+    }
+    Some((slug.to_string(), ticket.to_string()))
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -845,6 +856,7 @@ pub(crate) async fn handle_mint_preview(
 pub(crate) async fn handle_preview(
     State(app): State<AppState>,
     Path((slug, ticket, relative)): Path<(String, String, String)>,
+    Extension(identity): Extension<Identity>,
 ) -> Response {
     let root = match project_root(&app, &slug) {
         Ok(p) => p,
@@ -854,7 +866,7 @@ pub(crate) async fn handle_preview(
         Ok(p) => p,
         Err(s) => return error(s, "Preview resource unavailable"),
     };
-    let Some((directory, grant_kind)) = app.file_previews.scope(&slug, &ticket) else {
+    let Some((directory, grant_kind)) = app.file_previews.scope(&slug, &ticket, &identity) else {
         return error(StatusCode::UNAUTHORIZED, "Preview expired");
     };
     // A page (and any third-party script it includes) can read its ticket.

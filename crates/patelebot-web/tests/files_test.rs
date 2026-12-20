@@ -6,6 +6,27 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 const TOKEN: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+const PREVIEW_USER: &str = "previewer";
+const PREVIEW_PASSWORD: &str = "preview-pass-1";
+
+/// Log in through the real account endpoint; returns the `Cookie` header value.
+async fn login_cookie(client: &reqwest::Client, addr: &std::net::SocketAddr) -> String {
+    let resp = client
+        .post(format!("http://{addr}/api/v1/auth/login"))
+        .json(&json!({"username": PREVIEW_USER, "password": PREVIEW_PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "preview test login must succeed");
+    resp.headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .expect("a session cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
 
 #[tokio::test]
 async fn markdown_preview_renders_documents_and_links_without_executing_html() {
@@ -32,6 +53,7 @@ async fn markdown_preview_renders_documents_and_links_without_executing_html() {
     let url = link["url"].as_str().unwrap();
     let response = client
         .get(format!("http://{addr}{url}"))
+        .bearer_auth(format!("patelebot:{TOKEN}"))
         .send()
         .await
         .unwrap();
@@ -54,6 +76,7 @@ async fn markdown_preview_renders_documents_and_links_without_executing_html() {
             "http://{addr}{}",
             url.replace("README.md", "next.markdown")
         ))
+        .bearer_auth(format!("patelebot:{TOKEN}"))
         .send()
         .await
         .unwrap();
@@ -97,10 +120,28 @@ async fn ownership_changes_revoke_previews_and_remote_projects_never_read_local_
         .await
         .unwrap();
     let url = format!("http://{addr}{}", preview["url"].as_str().unwrap());
-    assert_eq!(client.get(&url).send().await.unwrap().status(), 200);
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth(format!("patelebot:{alice_token}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
     state.owner = Some("user:web-api".into());
     state.save(&paths.project_state("demo")).unwrap();
-    assert_eq!(client.get(url).send().await.unwrap().status(), 404);
+    assert_eq!(
+        client
+            .get(url)
+            .bearer_auth(format!("patelebot:{alice_token}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
     let config = PatelebotConfig {
         projects: vec![ProjectEntry {
             slug: "demo".into(),
@@ -172,6 +213,19 @@ async fn fixture() -> (TempDir, PatelebotPaths, SocketAddr, reqwest::Client) {
     std::fs::write(root.join("web/next.markdown"), "# Next document").unwrap();
     std::fs::write(root.join("outside.html"), "outside preview directory").unwrap();
     std::fs::write(root.join("large.txt"), vec![b'a'; 2 * 1024 * 1024 + 1]).unwrap();
+    // A real account for the browser preview tests: the preview document is
+    // gated by the ordinary session cookie (only a sandboxed iframe's
+    // subresources may present the preview ticket itself).
+    let mut registry = patelebot_core::tenants::TenantRegistry::default();
+    let previewer = registry.add("previewer");
+    registry.set_role(&previewer.id, patelebot_core::tenants::UserRole::Admin);
+    registry.set_password(
+        &previewer.id,
+        Some(patelebot_web::accounts::hash_password(PREVIEW_PASSWORD).unwrap()),
+        false,
+    );
+    registry.save(&paths.users_dir()).unwrap();
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router_with_state(AppState::with_auth(
@@ -310,6 +364,8 @@ async fn preview_runs_relative_modules_and_css_inside_an_opaque_browser_sandbox(
         .arg(format!("http://{addr}"))
         .arg(link["url"].as_str().unwrap())
         .arg(markdown["url"].as_str().unwrap())
+        .arg(PREVIEW_USER)
+        .arg(PREVIEW_PASSWORD)
         .status()
         .await
         .unwrap();
@@ -317,12 +373,13 @@ async fn preview_runs_relative_modules_and_css_inside_an_opaque_browser_sandbox(
 }
 
 #[tokio::test]
-async fn preview_capability_loads_relative_assets_without_login_and_cannot_cross_projects() {
+async fn preview_document_requires_login_and_tickets_stay_scoped() {
     let (_tmp, _paths, addr, client) = fixture().await;
     let base = format!("http://{addr}");
+    let cookie = login_cookie(&client, &addr).await;
     let link: Value = client
         .post(format!("{base}/api/v1/projects/demo/files/preview"))
-        .bearer_auth(format!("patelebot:{TOKEN}"))
+        .header("cookie", &cookie)
         .json(&json!({"path":"web/index.html"}))
         .send()
         .await
@@ -331,7 +388,25 @@ async fn preview_capability_loads_relative_assets_without_login_and_cannot_cross
         .await
         .unwrap();
     let url = link["url"].as_str().unwrap();
-    let response = client.get(format!("{base}{url}")).send().await.unwrap();
+
+    // The preview DOCUMENT is a private resource: a pasted URL without a
+    // session is 401, not a public page.
+    assert_eq!(
+        client
+            .get(format!("{base}{url}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    // A logged-in caller renders it through the normal session gate.
+    let response = client
+        .get(format!("{base}{url}"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), 200);
     let csp = response.headers()["content-security-policy"]
         .to_str()
@@ -339,10 +414,25 @@ async fn preview_capability_loads_relative_assets_without_login_and_cannot_cross
     assert!(csp.contains("sandbox allow-scripts"));
     assert!(!csp.contains("allow-same-origin"));
     assert_eq!(response.headers()["referrer-policy"], "no-referrer");
-    assert!(response.headers().get("set-cookie").is_none());
+    assert_eq!(response.headers()["cache-control"], "no-store");
+
+    // A sandboxed iframe's relative assets present the ticket (no cookies)
+    // plus browser Fetch Metadata; a bare curl with the path is refused.
     let asset = url.replace("index.html", "assets/app.js");
+    assert_eq!(
+        client
+            .get(format!("{base}{asset}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401,
+        "without Fetch Metadata the ticket is not a public capability"
+    );
     let response = client
         .get(format!("{base}{asset}"))
+        .header("SEC-FETCH-DEST", "script")
+        .header("SEC-FETCH-SITE", "cross-site")
         .header("Origin", "null")
         .send()
         .await
@@ -350,21 +440,24 @@ async fn preview_capability_loads_relative_assets_without_login_and_cannot_cross
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["access-control-allow-origin"], "*");
     assert!(response.text().await.unwrap().contains("dataset.loaded"));
+
     let wrong_project = url.replace("/projects/demo/", "/projects/other/");
     assert_eq!(
         client
             .get(format!("{base}{wrong_project}"))
-            .bearer_auth(format!("patelebot:{TOKEN}"))
+            .header("cookie", &cookie)
             .send()
             .await
             .unwrap()
             .status(),
-        401
+        404,
+        "a ticket only addresses its own project"
     );
     let private = url.replace("web/index.html", ".env");
     assert_eq!(
         client
             .get(format!("{base}{private}"))
+            .header("cookie", &cookie)
             .send()
             .await
             .unwrap()
@@ -379,6 +472,7 @@ async fn preview_capability_loads_relative_assets_without_login_and_cannot_cross
         assert_eq!(
             client
                 .get(format!("{base}{path}"))
+                .header("cookie", &cookie)
                 .send()
                 .await
                 .unwrap()
@@ -391,6 +485,7 @@ async fn preview_capability_loads_relative_assets_without_login_and_cannot_cross
             .get(format!(
                 "{base}/api/v1/projects/demo/files/preview/bad/web/index.html"
             ))
+            .header("cookie", &cookie)
             .send()
             .await
             .unwrap()

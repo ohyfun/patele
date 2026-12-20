@@ -381,14 +381,27 @@ pub(crate) fn live_health(paths: &PatelebotPaths) -> Option<serde_json::Value> {
             .timeout(HEALTH_TIMEOUT)
             .build()
             .ok()?;
-        client
-            .get(format!("http://{host}/health"))
-            .send()
-            .await
-            .ok()?
-            .json()
-            .await
-            .ok()
+        let mut request = client.get(format!("http://{host}/health"));
+        // The full daemon identity requires a login; the admin API token in
+        // the secret file is the CLI's credential. Without it (e.g. rotated
+        // away) the probe still succeeds with the bare liveness body, which
+        // carries no `home` — the caller then reports identity as unknown.
+        let token_path = dcore::read_pid_record(&dcore::pidfile_path(paths))
+            .and_then(|record| record.args)
+            .and_then(|args| {
+                dcore::arg_value(&args, "--web-token-file").map(std::path::PathBuf::from)
+            })
+            .unwrap_or_else(|| paths.web_token_path());
+        if let Ok(token) = std::fs::read_to_string(token_path) {
+            let token = token.trim();
+            if !token.is_empty() {
+                request = request.header(
+                    "Authorization",
+                    format!("{}{}", patelebot_web::auth::TOKEN_PREFIX, token),
+                );
+            }
+        }
+        request.send().await.ok()?.json().await.ok()
     })?;
     // A stale publication can outlive its daemon and point at whatever now
     // owns the port. Only an answer from OUR home is this daemon's.

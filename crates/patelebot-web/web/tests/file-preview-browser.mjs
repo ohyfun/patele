@@ -2,11 +2,22 @@
 import assert from "node:assert/strict";
 import { chromium } from "@playwright/test";
 
-const [base, path, markdownPath] = process.argv.slice(2);
+const [base, path, markdownPath, username, password] = process.argv.slice(2);
 const browser = await chromium.launch({ headless: true });
 try {
-  const page = await browser.newPage();
+  const context = await browser.newContext();
+  const page = await context.newPage();
   await page.goto(`${base}/app/`);
+  // The preview document itself requires a normal login. The sandboxed
+  // iframe then loads its relative assets with the preview ticket.
+  await page.evaluate(async ({ username, password }) => {
+    const res = await fetch("/api/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+    if (!res.ok) throw new Error(`preview test login failed: ${res.status}`);
+  }, { username, password });
   await page.evaluate(() => { localStorage.setItem("preview-parent-secret", "must-stay-private"); });
   await page.setContent(`<iframe title="preview" sandbox="allow-scripts" src="${base}${path}"></iframe>`);
   const frame = page.frameLocator("iframe");
@@ -19,7 +30,7 @@ try {
   assert.equal(await frame.locator("body").evaluate(() => {
     try { return localStorage.getItem("preview-parent-secret"); } catch { return "isolated"; }
   }), "isolated");
-  const direct = await browser.newPage();
+  const direct = await context.newPage();
   await direct.goto(`${base}${path}`);
   await direct.locator("body[data-loaded=yes]").waitFor();
   assert.equal(await direct.evaluate(() => {

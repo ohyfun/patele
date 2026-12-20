@@ -148,7 +148,6 @@ pub fn router_with_state(state: AppState) -> Router {
     // projection with the gateway-owned Arc. This avoids hydrating the same
     // large journals twice during daemon startup.
     state.progress_projection.start_hydration();
-    let health = std::sync::Arc::clone(&state.health);
     let stateful = routes::stateful_router()
         // v0.8.18 档1 — project-ownership ACL for every `/projects/{slug}/...`
         // route. Layered INSIDE `auth_layer` (which is added after it, so it
@@ -166,14 +165,13 @@ pub fn router_with_state(state: AppState) -> Router {
     // spawn came out rootless (the v0.9.2 "delegation parent lost over HTTP"
     // fix). The web token is not a credential HERE at all: it names a browser
     // session and authenticates `/api/v1/**`, never the MCP data plane.
-    // Public chat share pages (`GET /share/{id}`) are read by people without
-    // an account, so they mount OUTSIDE `auth_layer` — like `/health` and
-    // `/mcp`, the handler itself guarantees the page carries nothing but the
-    // shared article text.
+    // Public chat share pages (`GET /share/{id}` + its scoped media) are read
+    // by people without an account, so they mount OUTSIDE `auth_layer` — like
+    // `/mcp`, the handlers themselves guarantee the page carries nothing but
+    // the shared article text and referenced attachments.
     let share = routes::share::public_router().with_state(state.clone());
     let mcp = routes::mcp::router().with_state(state);
     Router::new()
-        .merge(routes::stateless_router(health))
         .merge(mcp)
         .merge(share)
         .merge(stateful)

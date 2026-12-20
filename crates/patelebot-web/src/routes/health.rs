@@ -15,13 +15,19 @@
 //! documents everywhere else (AGENTS.md §三).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
-use axum::{extract::State, routing::get, Json, Router};
+use axum::{
+    extract::{Extension, State},
+    routing::get,
+    Json, Router,
+};
 use serde_json::{json, Value};
 
 use patelebot_core::PatelebotPaths;
+
+use crate::auth::Identity;
+use crate::state::AppState;
 
 /// The identity facts `/health` reports. Resolved once at daemon start
 /// (the binds are only known after `TcpListener::bind`, so `serve` builds
@@ -91,15 +97,23 @@ fn canonical_home(root: &Path) -> PathBuf {
     std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
-/// Build the `GET /health` router.
-pub fn router(identity: Arc<HealthIdentity>) -> Router {
-    Router::new()
-        .route("/health", get(handle_health))
-        .with_state(identity)
+/// Build the `GET /health` router. Mounted inside the auth-gated stateful
+/// router; the middleware lets anonymous GETs through only far enough to reach
+/// this handler, which answers a bare `{status:"ok"}`. The detailed identity
+/// is returned only when the request authenticated (cookie or API token).
+pub fn router() -> Router<AppState> {
+    Router::new().route("/health", get(handle_health))
 }
 
-async fn handle_health(State(identity): State<Arc<HealthIdentity>>) -> Json<Value> {
-    Json(identity.body())
+async fn handle_health(
+    State(app): State<AppState>,
+    identity: Option<Extension<Identity>>,
+) -> Json<Value> {
+    if identity.is_some() {
+        Json(app.health.body())
+    } else {
+        Json(json!({"status": "ok"}))
+    }
 }
 
 #[cfg(test)]
@@ -120,8 +134,13 @@ mod tests {
         // (lib.rs); here we just assert the body shape so a churn in
         // the JSON contract is loud.
         let tmp = tempfile::TempDir::new().unwrap();
-        let identity = Arc::new(HealthIdentity::unbound(&paths(tmp.path().to_path_buf())));
-        let Json(body) = handle_health(State(identity)).await;
+        let app = AppState::new(paths(tmp.path().to_path_buf()));
+        let Json(anonymous) = handle_health(State(app.clone()), None).await;
+        assert_eq!(anonymous["status"], "ok");
+        assert!(anonymous.get("home").is_none());
+        assert!(anonymous.get("pid").is_none());
+        assert!(anonymous.get("version").is_none());
+        let Json(body) = handle_health(State(app), Some(Extension(Identity::admin()))).await;
         assert_eq!(body["status"], "ok");
         assert!(body["version"].as_str().is_some_and(|s| !s.is_empty()));
     }

@@ -561,17 +561,22 @@ async fn handle_public_share_media(
     if !referenced {
         return missing();
     }
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        return missing();
+    }
     let candidate = patelebot_im::transport::project_uploads_dir(&project_dir).join(&name);
     let path = match super::uploads::canonical_project_upload(&project_dir, &candidate) {
         Ok(path) => path,
         Err(_) => return missing(),
     };
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    // Revoking a share must stop media immediately — never let a browser or
+    // proxy replay it from cache after the link is gone.
     crate::routes::media::serve_file(
         &path,
         crate::routes::media::inline_media_content_type(&path),
         range,
-        "public, max-age=300",
+        "no-store",
     )
     .await
 }

@@ -1,30 +1,23 @@
-//! V0.3 M5.3 — token-based auth middleware for the patelebot web layer.
+//! Auth middleware for the patelebot web layer.
 //!
-//! ## Decision: whole-app gate (no read/write split)
+//! ## Decision: whole-app gate (default deny)
 //!
-//! When [`AuthState::enabled`] is true, **every** route on the
-//! stateful router (`/`, `/project/<slug>`, `/sse/...`,
-//! `/api/<slug>/...`) requires either:
+//! When [`AuthState::enabled`] is true, every resource route requires either
+//! an account session cookie (`patelebot_session`, from
+//! `POST /api/v1/auth/login`) or an API token (`Authorization: Bearer
+//! patelebot:<hex>`). The ONLY anonymous surfaces are:
 //!
-//! - `Authorization: Bearer patelebot:<token>` on the request, or
-//! - the `patelebot_token` cookie set by the URL shim.
-//!
-//! `/health` is exempt so ops monitoring keeps working without baking
-//! the token into a probe. (Body is `{status, version}` — no project
-//! state leak.)
-//!
-//! ## Browser flow
-//!
-//! On first visit the user pastes
-//! `http://<host>:<port>/?token=patelebot:<hex>`. The middleware:
-//!
-//! 1. extracts `token` from the query string,
-//! 2. validates it (constant-time) against the loaded token,
-//! 3. sets a HttpOnly `patelebot_token` cookie (persistent — `Max-Age` =
-//!    [`COOKIE_MAX_AGE_DAYS`] so it survives a browser restart yet forces a
-//!    re-login after at most that long) + 302-redirects to the same path
-//!    minus the `token` query parameter,
-//! 4. subsequent GETs / SSE include the cookie automatically.
+//! - `GET /share/{id}` + `GET /share/{id}/media/{name}` — published chats
+//!   (mounted outside this layer by `routes::share::public_router`);
+//! - `POST /api/v1/auth/login` — the credential exchange;
+//! - the static SPA/PWA shell (`/`, `/app/*`, `/assets/spa/*`, root PWA
+//!   files) so the login form can render;
+//! - `GET /health` — a bare `{status:"ok"}` liveness probe; the detailed
+//!   daemon identity is returned only to authenticated callers;
+//! - `POST /mcp` — self-gated with its own session/enrollment bearer (never
+//!   cookies, never anonymous);
+//! - sandboxed preview SUBRESOURCES inside a preview document the user
+//!   already opened; the preview document itself requires login.
 //!
 //! ## CSRF defense (SameSite=Strict cookie)
 //!
@@ -277,11 +270,13 @@ pub struct PresentedToken(pub String);
 /// here (the list is filtered per-identity in `build_projects`).
 pub async fn project_acl_layer(State(app): State<AppState>, req: Request, next: Next) -> Response {
     if let Some(slug) = project_slug_from_path(req.uri().path()) {
-        let identity = req
-            .extensions()
-            .get::<Identity>()
-            .cloned()
-            .unwrap_or_else(Identity::admin);
+        // Fail closed: this layer sits INSIDE `auth_layer`, so a request
+        // without an authenticated identity must never inherit an admin
+        // fallback (a future route mounted outside the gate would otherwise
+        // become an ownership bypass).
+        let Some(identity) = req.extensions().get::<Identity>().cloned() else {
+            return (StatusCode::UNAUTHORIZED, "auth required").into_response();
+        };
         if !crate::routes::api_v1::can_see_project(&app, &identity, slug) {
             return (
                 StatusCode::NOT_FOUND,
@@ -492,19 +487,6 @@ pub async fn auth_layer(
     next: Next,
 ) -> Response {
     let auth = app.auth.clone();
-    if let Some(identity) =
-        crate::routes::files::preview_identity(&app, req.method(), req.uri().path())
-    {
-        let Some(identity) = identity else {
-            return (
-                StatusCode::UNAUTHORIZED,
-                "Preview expired; reopen it from Files",
-            )
-                .into_response();
-        };
-        req.extensions_mut().insert(identity);
-        return next.run(req).await;
-    }
     if !auth.enabled {
         // Loopback / --no-auth: the local operator IS the owner → admin identity.
         req.extensions_mut().insert(Identity::admin());
@@ -604,10 +586,38 @@ pub async fn auth_layer(
         }
     }
 
-    // 3. Unauthenticated request for the SPA shell (index.html + hashed bundle
+    // 3. Sandboxed file-preview SUBRESOURCES only. The preview document is an
+    //    opaque-origin iframe (no `allow-same-origin`), so its relative
+    //    script/style/image requests do not carry the SameSite session cookie.
+    //    A preview URL therefore opens ONLY after a normal login on the
+    //    document; assets inside that document may present the preview ticket
+    //    itself — never a top-level navigation (a pasted preview URL is a
+    //    401, not a public resource). The handler additionally checks that
+    //    the ticket was minted by the authenticated caller.
+    if (req.method() == Method::GET || req.method() == Method::HEAD)
+        && preview_subresource_request(&req)
+    {
+        if let Some((slug, ticket)) =
+            crate::routes::files::preview_ticket_path(req.method(), req.uri().path())
+        {
+            if let Some(identity) = app.file_previews.principal(&slug, &ticket) {
+                req.extensions_mut().insert(identity);
+                return next.run(req).await;
+            }
+        }
+    }
+
+    // 4. Unauthenticated request for the SPA shell (index.html + hashed bundle
     //    + the `/` → `/app/` redirect): SERVE it instead of 401, so the login
     //    form can render. Every `/api/*` route stays gated. GET-only.
     if req.method() == Method::GET && is_public_shell_path(req.uri().path()) {
+        return next.run(req).await;
+    }
+
+    // 5. Liveness probe: anonymous callers only learn that the daemon is up.
+    //    The detailed identity (home, pid, build, bind) requires a login; the
+    //    handler checks whether an Identity extension is present.
+    if req.method() == Method::GET && req.uri().path() == "/health" {
         return next.run(req).await;
     }
 
@@ -646,12 +656,10 @@ pub fn session_cookie(jar: &CookieJar) -> Option<&str> {
 /// the console must be reachable far enough to change the password, and nothing
 /// else.
 fn is_password_change_allowed(path: &str) -> bool {
-    path.starts_with("/api/v1/auth/")
-        || path == "/api/v1/me"
-        || path == "/health"
-        || path == "/"
-        || path.starts_with("/app")
-        || path.starts_with("/assets/")
+    matches!(
+        path,
+        "/api/v1/auth/me" | "/api/v1/auth/password" | "/api/v1/auth/logout" | "/health"
+    ) || is_public_shell_path(path)
 }
 
 /// Whether a state-changing request names THIS origin (or names none). Browsers
@@ -690,6 +698,32 @@ fn same_origin(req: &Request) -> bool {
 /// served to unauthenticated visitors (see [`auth_layer`] step 5) so the
 /// in-browser token flow can run; they hold no project state or secrets. Every
 /// other path — notably all of `/api/...` — stays behind the token gate.
+/// Whether a request carries the Fetch Metadata a browser attaches to an
+/// embedded subresource (script/style/image/font/…) or to a navigation that
+/// originates inside the opaque sandboxed preview iframe. Missing metadata
+/// (curl, direct address-bar navigation) is never a preview subresource.
+fn preview_subresource_request(req: &Request) -> bool {
+    let header_value = |name: &str| {
+        req.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_ascii_lowercase)
+    };
+    let Some(dest) = header_value("sec-fetch-dest") else {
+        return false;
+    };
+    // Only a sandboxed iframe's opaque origin is cross-site. A same-origin
+    // page (or a normal navigation) must use the real session cookie, so a
+    // leaked ticket cannot turn an authenticated surface into a public one.
+    if header_value("sec-fetch-site").as_deref() != Some("cross-site") {
+        return false;
+    }
+    !matches!(
+        dest.as_str(),
+        "" | "document" | "empty" | "embed" | "object"
+    )
+}
+
 fn is_public_shell_path(path: &str) -> bool {
     path == "/"
         || path == "/app"

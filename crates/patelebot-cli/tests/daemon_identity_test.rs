@@ -76,13 +76,18 @@ impl Drop for Sandbox {
 
 /// `GET http://<addr>/health`, parsed. Hand-rolled over std so the test
 /// needs no HTTP client: one loopback request, one JSON body.
-fn http_get_json(addr: &str) -> serde_json::Value {
+fn http_get_json(addr: &str, token: &str) -> serde_json::Value {
     use std::io::{Read, Write};
     let mut stream =
         std::net::TcpStream::connect(addr).unwrap_or_else(|err| panic!("connect {addr}: {err}"));
-    stream
-        .write_all(format!("GET /health HTTP/1.0\r\nHost: {addr}\r\n\r\n").as_bytes())
-        .expect("write request");
+    let request = if token.is_empty() {
+        format!("GET /health HTTP/1.0\r\nHost: {addr}\r\n\r\n")
+    } else {
+        format!(
+            "GET /health HTTP/1.0\r\nHost: {addr}\r\nAuthorization: Bearer patelebot:{token}\r\n\r\n"
+        )
+    };
+    stream.write_all(request.as_bytes()).expect("write request");
     let mut raw = String::new();
     stream.read_to_string(&mut raw).expect("read response");
     let body = raw
@@ -185,7 +190,9 @@ fn status_reports_the_bind_the_daemon_serves_not_the_one_that_was_requested() {
 
     // The reported address is the one /health actually answers on, and it
     // is the same daemon (same pid, same home).
-    let health = http_get_json(reported);
+    let token =
+        std::fs::read_to_string(sb.patelebot_home.join("secrets/web-token")).unwrap_or_default();
+    let health = http_get_json(reported, token.trim());
     assert_eq!(health["pid"], status["pid"], "{health} vs {status}");
     assert_eq!(health["home"], status["home"], "{health} vs {status}");
     assert_eq!(
