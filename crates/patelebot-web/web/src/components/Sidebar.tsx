@@ -18,13 +18,11 @@ import {
   Folder,
   FolderMinus,
   MoreHorizontal,
-  Pencil,
   Plus,
   Search,
   Settings,
 } from "lucide-react";
 import { CcLogo } from "./Logo";
-import { InlineRename } from "./InlineRename";
 import { VendorChip } from "./VendorChip";
 import { Dialog, Input } from "./ui";
 import { copyText } from "../lib/clipboard";
@@ -179,8 +177,6 @@ export function Sidebar({
   onOpenSettings,
   onOpenRow,
   onStopRow,
-  onRenameRow,
-  onDeleteRow,
   onRemoveProject,
   projectPaths = {},
 }: {
@@ -208,13 +204,6 @@ export function Sidebar({
   onOpenSettings: () => void;
   onOpenRow: (row: RailRow) => void;
   onStopRow: (row: RailRow) => void;
-  /** Rename a row's session (live or stopped) — double-click a row, or use
-   *  its ✎ button. Optional so embedding surfaces can omit the affordance. */
-  onRenameRow?: (sid: string, title: string) => void;
-  /** Delete a row's chat: records, vendor context AND the session record, so
-   *  the row disappears. The caller owns the API call + toast + refresh and
-   *  resolves `true` on success (closes the dialog). Omitted ⇒ no affordance. */
-  onDeleteRow?: (sid: string) => Promise<boolean>;
   /** Remove a project FROM PATELEBOT (deregister only — disk untouched). The
    *  caller owns the API call + toast + list refresh and resolves `true` on
    *  success (closes the dialog). Omitted ⇒ the ⋯ menu hides the entry. */
@@ -223,13 +212,9 @@ export function Sidebar({
   const t = makeT(lang);
   const [closedWs, setClosedWs] = useState<Record<string, boolean>>({});
   const [expandedWs, setExpandedWs] = useState<Record<string, boolean>>({});
-  /** sid currently being renamed inline (at most one at a time). */
-  const [renaming, setRenaming] = useState<string | null>(null);
   /** Project whose ⋯ menu is open (at most one), and the remove-confirm
    *  dialog's target + typed echo + in-flight flag. */
   const [menuFor, setMenuFor] = useState<string | null>(null);
-  const [deleteFor, setDeleteFor] = useState<string | null>(null);
-  const [deleteBusy, setDeleteBusy] = useState(false);
   const [removeFor, setRemoveFor] = useState<string | null>(null);
   const [removeTyped, setRemoveTyped] = useState("");
   const [removeBusy, setRemoveBusy] = useState(false);
@@ -242,14 +227,6 @@ export function Sidebar({
     document.addEventListener("click", close);
     return () => document.removeEventListener("click", close);
   }, [menuFor]);
-
-  const confirmDelete = async () => {
-    if (!onDeleteRow || !deleteFor || deleteBusy) return;
-    setDeleteBusy(true);
-    const done = await onDeleteRow(deleteFor);
-    setDeleteBusy(false);
-    if (done) setDeleteFor(null);
-  };
 
   const confirmRemove = async () => {
     if (!onRemoveProject || !removeFor || removeBusy) return;
@@ -455,64 +432,15 @@ export function Sidebar({
                               className={`srow ${row.sid === activeSid ? "active" : ""} ${row.history ? "hist" : ""}`}
                               role="button"
                               tabIndex={0}
-                              title={`${row.sid} · ${row.vendor}${row.model ? ` ${row.model}` : ""}${row.history ? ` · ${t("historySec")}` : ""}${onRenameRow ? ` · ${t("renameTip")}` : ""}`}
-                              onClick={() => {
-                                if (renaming !== row.sid) onOpenRow(row);
-                              }}
-                              onDoubleClick={() => {
-                                if (onRenameRow) setRenaming(row.sid);
-                              }}
+                              title={`${row.sid} · ${row.vendor}${row.model ? ` ${row.model}` : ""}${row.history ? ` · ${t("historySec")}` : ""}`}
+                              onClick={() => onOpenRow(row)}
                               onKeyDown={(e) => {
-                                if (e.key === "Enter" && renaming !== row.sid) onOpenRow(row);
+                                if (e.key === "Enter") onOpenRow(row);
                               }}
                             >
                               <VendorChip vendor={row.vendor} />
-                              {renaming === row.sid && onRenameRow ? (
-                                <InlineRename
-                                  className="name rename-input"
-                                  initial={row.label}
-                                  ariaLabel={`${t("renameTip")} ${row.sid}`}
-                                  onSubmit={(title) => {
-                                    setRenaming(null);
-                                    onRenameRow(row.sid, title);
-                                  }}
-                                  onCancel={() => setRenaming(null)}
-                                />
-                              ) : (
-                                <span className="name">{row.label}</span>
-                              )}
-                              {onRenameRow && renaming !== row.sid ? (
-                                <button
-                                  type="button"
-                                  className="stop rename"
-                                  title={t("renameTip")}
-                                  aria-label={`${t("renameTip")} ${row.sid}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setRenaming(row.sid);
-                                  }}
-                                >
-                                  <Pencil />
-                                </button>
-                              ) : null}
-                              {onDeleteRow && renaming !== row.sid ? (
-                                <button
-                                  type="button"
-                                  className="stop clear"
-                                  data-testid={`srow-delete-${row.sid}`}
-                                  title={t("deleteChat")}
-                                  aria-label={`${t("deleteChat")} ${row.sid}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setDeleteFor(row.sid);
-                                  }}
-                                >
-                                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
-                                    <path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13" />
-                                  </svg>
-                                </button>
-                              ) : null}
-                              {rowStoppable(row) && renaming !== row.sid ? (
+                              <span className="name">{row.label}</span>
+                              {rowStoppable(row) ? (
                                 <button
                                   type="button"
                                   className="stop"
@@ -636,40 +564,6 @@ export function Sidebar({
           <Settings />
         </button>
       </div>
-
-      {deleteFor && onDeleteRow ? (
-        <Dialog
-          open
-          onClose={() => {
-            if (!deleteBusy) setDeleteFor(null);
-          }}
-          title={`${t("deleteChat")} · ${deleteFor}`}
-          className="max-w-md"
-        >
-          <div className="flex flex-col gap-3" data-testid={`delete-chat-dialog-${deleteFor}`}>
-            <p className="text-xs leading-relaxed text-text-muted">{t("deleteChatHint")}</p>
-            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-              <button
-                type="button"
-                className="btn ghost mini"
-                onClick={() => setDeleteFor(null)}
-                disabled={deleteBusy}
-              >
-                {t("cancel")}
-              </button>
-              <button
-                type="button"
-                className="btn danger mini"
-                data-testid="delete-chat-go"
-                disabled={deleteBusy}
-                onClick={() => void confirmDelete()}
-              >
-                {deleteBusy ? t("deleteChatBusy") : t("deleteChatConfirm")}
-              </button>
-            </div>
-          </div>
-        </Dialog>
-      ) : null}
 
       {removeFor && onRemoveProject ? (
         <RemoveProjectDialog

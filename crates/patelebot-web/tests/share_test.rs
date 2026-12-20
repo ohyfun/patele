@@ -1,0 +1,460 @@
+//! Public chat sharing integration tests: the authenticated share-management
+//! endpoints (`GET/POST/DELETE /api/v1/sessions/{sid}/share`) and the
+//! login-free reading page (`GET /share/{id}`).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use futures::stream::{self, BoxStream};
+use patelebot_core::PatelebotPaths;
+use patelebot_harness::execution::turns_mirror::{append_turn, ToolCallSummary, TurnRecord};
+use patelebot_harness::{
+    AgentSpecBrief, AgentVendor, Directive, DirectiveOutcome, ExecutionMode, HarnessAdapter,
+    HarnessError, SpawnCtx, ThreadEvent, ThreadHandle, ThreadStatus, TurnId, TurnInput,
+};
+use patelebot_web::{router_with_state, AppState};
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+
+fn fake_paths(root: &std::path::Path) -> PatelebotPaths {
+    PatelebotPaths {
+        root: root.join(".patelebot"),
+        projects_root: root.join("projects"),
+    }
+}
+
+struct FakeAdapter {
+    vendor: AgentVendor,
+}
+
+#[async_trait::async_trait]
+impl HarnessAdapter for FakeAdapter {
+    fn name(&self) -> &'static str {
+        "web-test"
+    }
+
+    fn vendor(&self) -> AgentVendor {
+        self.vendor
+    }
+
+    async fn start_thread(
+        &self,
+        _spec: &AgentSpecBrief,
+        ctx: &SpawnCtx,
+    ) -> Result<ThreadHandle, HarnessError> {
+        Ok(ThreadHandle {
+            vendor: self.vendor,
+            mode: ExecutionMode::Chat,
+            identity: format!("{}-{}", ctx.slug, ctx.sid),
+            started_at: chrono::Utc::now(),
+            raw_extras: serde_json::Value::Null,
+        })
+    }
+
+    async fn submit_turn(
+        &self,
+        _h: &ThreadHandle,
+        _input: TurnInput,
+    ) -> Result<TurnId, HarnessError> {
+        Ok(TurnId::new("turn-web-test"))
+    }
+
+    async fn submit_turn_routed(
+        &self,
+        h: &ThreadHandle,
+        input: TurnInput,
+        _routing: patelebot_harness::TurnRouting,
+    ) -> Result<patelebot_harness::TurnSubmission, HarnessError> {
+        self.submit_turn(h, input)
+            .await
+            .map(patelebot_harness::TurnSubmission::started)
+    }
+
+    async fn rebuild_tool_surface(
+        &self,
+        _h: &ThreadHandle,
+    ) -> Result<patelebot_harness::ToolSurfaceRebuild, HarnessError> {
+        Ok(patelebot_harness::ToolSurfaceRebuild::RespawnRequired {
+            reason: "test double".to_string(),
+        })
+    }
+
+    fn event_attachment(&self) -> patelebot_harness::EventAttachment {
+        patelebot_harness::EventAttachment::OneShot
+    }
+
+    fn events(&self, _h: &ThreadHandle) -> BoxStream<'static, ThreadEvent> {
+        Box::pin(stream::empty())
+    }
+
+    async fn resume_thread(&self, _persistent_id: &str) -> Result<ThreadHandle, HarnessError> {
+        Err(HarnessError::NotImplemented {
+            reason: "web-test".into(),
+        })
+    }
+
+    async fn close_thread(&self, _h: &ThreadHandle) -> Result<(), HarnessError> {
+        Ok(())
+    }
+
+    async fn handle_directive(
+        &self,
+        _h: &ThreadHandle,
+        d: Directive,
+    ) -> Result<DirectiveOutcome, HarnessError> {
+        Ok(DirectiveOutcome::Done { receipt: d.name })
+    }
+
+    async fn thread_status(&self, _h: &ThreadHandle) -> Result<ThreadStatus, HarnessError> {
+        Ok(ThreadStatus::default())
+    }
+}
+
+async fn spawn_server(state: AppState) -> SocketAddr {
+    std::env::set_var("NO_PROXY", "127.0.0.1,localhost,::1");
+    std::env::set_var("no_proxy", "127.0.0.1,localhost,::1");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router_with_state(state);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    tokio::task::yield_now().await;
+    addr
+}
+
+async fn new_session(client: &reqwest::Client, base: &str) -> String {
+    client
+        .post(format!("{base}/projects/demo/sessions"))
+        .json(&serde_json::json!({"role": "", "vendor": "pi"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["sid"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn seed_turn(project_dir: &std::path::Path, sid: &str, user: &str, assistant: &str) {
+    append_turn(
+        project_dir,
+        sid,
+        &TurnRecord {
+            turn_id: format!("{sid}-{}", user.len()),
+            exec_turn_id: None,
+            continues_exec_turn: None,
+            ts: chrono::Utc::now(),
+            vendor: "pi".into(),
+            role: String::new(),
+            user: user.into(),
+            assistant: assistant.into(),
+            conclusion: None,
+            usage: serde_json::json!({"input_tokens": 42}),
+            status: None,
+            tool_calls: vec![ToolCallSummary {
+                name: "bash".into(),
+                summary: Some("TOOL_CALL_MUST_NOT_BE_SHARED".into()),
+            }],
+            attachments: Vec::new(),
+            outcome: None,
+            error_kind: None,
+            error: Some("ERROR_MUST_NOT_BE_SHARED".into()),
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn share_create_public_page_custom_id_and_revoke() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let factory = Arc::new(|vendor, _protocol| {
+        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
+    });
+    let gateway =
+        patelebot_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
+    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+    let sid = new_session(&client, &base).await;
+    seed_turn(
+        &project_dir,
+        &sid,
+        "帮我看看 <登录> bug",
+        "已经定位到原因 & 修复方案",
+    );
+
+    // Before sharing: not shared.
+    let body: Value = client
+        .get(format!("{base}/sessions/{sid}/share"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["shared"], false, "{body}");
+    assert!(body["share_id"].is_null());
+
+    // Create the share (empty body = generated id).
+    let resp = client
+        .post(format!("{base}/sessions/{sid}/share"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["shared"], true, "{body}");
+    let share_id = body["share_id"].as_str().unwrap().to_string();
+    assert_eq!(share_id.len(), 6, "{share_id}");
+    assert!(
+        share_id
+            .chars()
+            .all(patelebot_web::routes::share::is_share_id_char),
+        "generated id uses the safe alphabet: {share_id}"
+    );
+    assert_eq!(body["path"], format!("/share/{share_id}"));
+
+    // The public page is reachable WITHOUT an account and shows the article
+    // text only — no tool-call summary, no error text, no usage, no path.
+    let page = client
+        .get(format!("http://{addr}/share/{share_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 200);
+    assert!(page
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+    let html = page.text().await.unwrap();
+    assert!(html.contains("帮我看看 &lt;登录&gt; bug"), "{html}");
+    assert!(html.contains("已经定位到原因 &amp; 修复方案"), "{html}");
+    assert!(!html.contains("TOOL_CALL_MUST_NOT_BE_SHARED"), "{html}");
+    assert!(!html.contains("ERROR_MUST_NOT_BE_SHARED"), "{html}");
+    assert!(!html.contains("input_tokens"), "{html}");
+    assert!(!html.contains(&sid), "sid must not leak: {html}");
+    assert!(
+        !html.contains("projects/demo"),
+        "path must not leak: {html}"
+    );
+
+    // Idempotent: posting again without an id keeps the same link.
+    let again: Value = client
+        .post(format!("{base}/sessions/{sid}/share"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(again["share_id"], share_id);
+
+    // Custom id replaces the generated one; the old link stops working.
+    let custom: Value = client
+        .post(format!("{base}/sessions/{sid}/share"))
+        .json(&serde_json::json!({"share_id": "My23cd"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(custom["share_id"], "my23cd", "{custom}");
+    assert_eq!(custom["path"], "/share/my23cd");
+    let old = client
+        .get(format!("http://{addr}/share/{share_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old.status(), 404, "re-keyed share must drop the old id");
+    let new_page = client
+        .get(format!("http://{addr}/share/my23cd"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_page.status(), 200);
+
+    // Invalid custom id → 400 with a non-empty error.
+    let bad = client
+        .post(format!("{base}/sessions/{sid}/share"))
+        .json(&serde_json::json!({"share_id": "abc0"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+    let bad_body: Value = bad.json().await.unwrap();
+    assert!(bad_body["error"].as_str().is_some_and(|e| !e.is_empty()));
+
+    // Another session cannot take the same custom id → 409.
+    let sid2 = new_session(&client, &base).await;
+    let conflict = client
+        .post(format!("{base}/sessions/{sid2}/share"))
+        .json(&serde_json::json!({"share_id": "my23cd"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 409);
+
+    // Renaming the session refreshes the public page's title.
+    let renamed = client
+        .patch(format!("{base}/sessions/{sid}"))
+        .json(&serde_json::json!({"title": "登录问题排查"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renamed.status(), 200);
+    let page = client
+        .get(format!("http://{addr}/share/my23cd"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("登录问题排查"), "{page}");
+
+    // Revoke: the page 404s and the state reads back unshared.
+    let deleted = client
+        .delete(format!("{base}/sessions/{sid}/share"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 200);
+    let deleted_body: Value = deleted.json().await.unwrap();
+    assert_eq!(deleted_body["removed"], true);
+    let gone = client
+        .get(format!("http://{addr}/share/my23cd"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), 404);
+    let state: Value = client
+        .get(format!("{base}/sessions/{sid}/share"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(state["shared"], false);
+
+    // Revoking again is idempotent (removed:false).
+    let again = client
+        .delete(format!("{base}/sessions/{sid}/share"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(again["removed"], false);
+}
+
+#[tokio::test]
+async fn deleting_a_shared_session_removes_its_public_link() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let factory = Arc::new(|vendor, _protocol| {
+        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
+    });
+    let gateway =
+        patelebot_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
+    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+    let sid = new_session(&client, &base).await;
+    seed_turn(&project_dir, &sid, "hi", "hello");
+
+    let shared: Value = client
+        .post(format!("{base}/sessions/{sid}/share"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = shared["share_id"].as_str().unwrap().to_string();
+
+    let del = client
+        .delete(format!("{base}/sessions/{sid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 200);
+
+    let page = client
+        .get(format!("http://{addr}/share/{id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 404, "deleting the chat drops its share");
+}
+
+#[tokio::test]
+async fn unknown_share_and_unknown_session_behave() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let factory = Arc::new(|vendor, _protocol| {
+        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
+    });
+    let gateway =
+        patelebot_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
+    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
+    let client = reqwest::Client::new();
+
+    // Unknown share id → HTML 404 page.
+    let page = client
+        .get(format!("http://{addr}/share/zzzzzz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 404);
+    assert!(page.text().await.unwrap().contains("分享不存在"));
+
+    // Malformed share id (forbidden characters) → 404 without touching disk.
+    let bad = client
+        .get(format!("http://{addr}/share/00ii11"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 404);
+
+    // Session-scoped share routes 404 for an unknown sid.
+    let base = format!("http://{addr}/api/v1");
+    let resp = client
+        .get(format!("{base}/sessions/s999/share"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    let resp = client
+        .post(format!("{base}/sessions/s999/share"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    let resp = client
+        .delete(format!("{base}/sessions/s999/share"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+}

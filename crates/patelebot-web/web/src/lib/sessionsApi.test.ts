@@ -18,10 +18,13 @@ import {
   resolveApproval,
   resumeSession,
   deleteSession,
+  deleteSessionShare,
+  getSessionShare,
   sessionUrl,
   sessionsUrl,
   setSessionEffort,
   setSessionModel,
+  setSessionShare,
   stopSession,
   submitTurn,
   type HistorySessionView,
@@ -305,6 +308,61 @@ describe("sessionsApi", () => {
     const fetchMock = vi.mocked(globalThis.fetch);
     fetchMock.mockResolvedValueOnce(jsonResponse(404, { error: "unknown session" }));
     await expect(deleteSession("s9")).rejects.toThrow("NOT_FOUND");
+  });
+
+  it("getSessionShare GETs /sessions/{sid}/share", async () => {
+    const fetchMock = vi.mocked(globalThis.fetch);
+    const body = { sid: "s4", shared: true, share_id: "ab23cd", path: "/share/ab23cd" };
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, body));
+    const got = await getSessionShare("s4");
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/sessions/s4/share",
+      expect.objectContaining({ credentials: "same-origin" }),
+    );
+    expect(got).toEqual(body);
+  });
+
+  it("setSessionShare POSTs {} to create and {share_id} to set a custom id", async () => {
+    const fetchMock = vi.mocked(globalThis.fetch);
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, { sid: "s4", shared: true, share_id: "ab23cd", path: "/share/ab23cd" }),
+    );
+    await setSessionShare("s4");
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/v1/sessions/s4/share", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: "{}",
+    });
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, { sid: "s4", shared: true, share_id: "my23cd", path: "/share/my23cd" }),
+    );
+    const got = await setSessionShare("s4", "my23cd");
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/v1/sessions/s4/share", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ share_id: "my23cd" }),
+    });
+    expect(got.share_id).toBe("my23cd");
+  });
+
+  it("setSessionShare surfaces the server's validation message (400)", async () => {
+    const fetchMock = vi.mocked(globalThis.fetch);
+    fetchMock.mockResolvedValueOnce(jsonResponse(400, { error: "分享 ID 不能包含 `0`" }));
+    await expect(setSessionShare("s4", "abc0")).rejects.toThrow("分享 ID 不能包含");
+  });
+
+  it("deleteSessionShare DELETEs /sessions/{sid}/share", async () => {
+    const fetchMock = vi.mocked(globalThis.fetch);
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { sid: "s4", shared: false, removed: true }));
+    const got = await deleteSessionShare("s4");
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/sessions/s4/share", {
+      method: "DELETE",
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    });
+    expect(got.removed).toBe(true);
   });
 
   it("resolveApproval POSTs {token,selection} to /sessions/{sid}/resolve (R-H1)", async () => {

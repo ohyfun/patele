@@ -468,8 +468,6 @@ export default function ChatConsole() {
         }}
         onOpenRow={openRow}
         onStopRow={stopRow}
-        onRenameRow={renameRow}
-        onDeleteRow={deleteSession}
         onRemoveProject={removeProject}
       />
 
@@ -500,6 +498,7 @@ export default function ChatConsole() {
             session={activeSession}
             lang={lang}
             onRename={renameRow}
+            onDelete={deleteSession}
           />
         ) : view === "settings" ? (
           <SettingsView

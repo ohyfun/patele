@@ -118,18 +118,15 @@ describe("Sidebar SSR structure", () => {
     expect(html).not.toContain("退出登录");
   });
 
-  it("puts a delete control on every session row", () => {
+  it("keeps edit/delete out of session rows — they live in the chat settings dialog", () => {
     const html = renderSidebar(
       [row({ sid: "s1", vendor: "pi" }), row({ sid: "s2", vendor: "pi", history: true })],
-      { onDeleteRow: async () => true },
     );
-    expect(html).toContain('data-testid="srow-delete-s1"');
-    expect(html).toContain('data-testid="srow-delete-s2"');
-    expect(html).toContain('aria-label="删除会话 s1"');
-    // Without the hook (an embedding surface) the affordance is absent.
-    expect(renderSidebar([row({ sid: "s9", vendor: "pi" })])).not.toContain(
-      'data-testid="srow-delete-s9"',
-    );
+    expect(html).not.toContain("srow-delete-");
+    expect(html).not.toContain('aria-label="删除会话');
+    expect(html).not.toContain("重命名");
+    // The hover stop for live rows stays.
+    expect(html).toContain("停止(状态保留");
   });
 
   it("caps each workspace at WS_SHOW rows and offers 展开显示(还有 N 个)", () => {
@@ -153,21 +150,6 @@ describe("Sidebar SSR structure", () => {
     expect(html).toContain("停止(状态保留");
     // history row is dimmed (`hist`) and offers no stop button.
     expect(html).toContain("srow  hist");
-  });
-
-  it("offers rename on every row — live AND stopped — when the shell wires it", () => {
-    const html = renderSidebar([row({ sid: "s1" }), row({ sid: "s2", history: true })], {
-      onRenameRow: () => {},
-    });
-    // One pencil per row (a stopped session is renameable too).
-    expect(html.match(/aria-label="重命名\(双击标题也可以\) s\d"/g) ?? []).toHaveLength(2);
-    // The row tooltip advertises the double-click shortcut.
-    expect(html).toContain("重命名(双击标题也可以)");
-  });
-
-  it("renders no rename affordance when the shell does not wire one", () => {
-    const html = renderSidebar([row()]);
-    expect(html).not.toContain("重命名");
   });
 
   it("puts the project-bound remote host on the group header and marks offline", () => {

@@ -31,13 +31,13 @@ import {
   Check,
   Copy,
   FolderTree,
-  Pencil,
+  Settings,
   X,
 } from "lucide-react";
 import { ChatComposer } from "../components/ChatComposer";
 import { createFilePreviewResolver, type FileTarget } from "../lib/filesApi";
 import "../components/fileWorkspace.css";
-import { InlineRename } from "../components/InlineRename";
+import { ChatSettingsDialog } from "../components/ChatSettingsDialog";
 import { copyText } from "../lib/clipboard";
 import { toastBus } from "../lib/toastBus";
 import type { TurnAttachment } from "../lib/attachmentsApi";
@@ -263,14 +263,18 @@ export default function SessionView({
   session,
   lang = "zh",
   onRename,
+  onDelete,
 }: {
   sid: string;
   session: SessionSummary | null;
   lang?: Lang;
   /** Rename this session's title (the shell owns the request + toast, so the
-   *  rail and this header stay in lockstep). Omitted ⇒ the title is plain
-   *  text, no edit affordance. */
+   *  rail and this header stay in lockstep). Omitted ⇒ the settings dialog's
+   *  title field is read-only. */
   onRename?: (sid: string, title: string) => void | Promise<void>;
+  /** Delete this chat (records + context + session record). The shell owns the
+   *  request + toast + navigation; the settings dialog closes on `true`. */
+  onDelete?: (sid: string) => Promise<boolean>;
 }) {
   const t = makeT(lang);
   const previewProject = session?.project;
@@ -278,14 +282,27 @@ export default function SessionView({
     () => previewProject ? createFilePreviewResolver(previewProject) : undefined,
     [previewProject],
   );
-  // Inline title edit in the header. `pendingTitle` is the optimistic value
-  // shown only WHILE the shell's rename is in flight — without it the header
-  // visibly snaps back to the old title for a beat after Enter. It is cleared
-  // the moment the request settles (the shell refreshes the session list
+  // The chat-settings dialog (title rename + public share + delete) — the ONE
+  // place a chat is edited/deleted/shared. `pendingTitle` is the optimistic
+  // value shown only WHILE the shell's rename is in flight — without it the
+  // header visibly snaps back to the old title for a beat after Save. It is
+  // cleared once the request settles (the shell refreshes the session list
   // before resolving), so a server-side truncation — or a failure — always
   // wins over what the user typed.
-  const [editingTitle, setEditingTitle] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [pendingTitle, setPendingTitle] = useState<string | null>(null);
+  const renameFromSettings = useCallback(
+    async (targetSid: string, next: string) => {
+      if (!onRename) return;
+      setPendingTitle(next);
+      try {
+        await onRename(targetSid, next);
+      } finally {
+        setPendingTitle(null);
+      }
+    },
+    [onRename],
+  );
   // The turn this page sent, as a watermark into the SSE buffer (see
   // `turnInFlight`); `null` = no turn of ours is running.
   const [turnMark, setTurnMark] = useState<TurnMark | null>(null);
@@ -888,46 +905,9 @@ export default function SessionView({
             title={t("connLost")}
           />
         ) : null}
-        {editingTitle && onRename ? (
-          <InlineRename
-            className="title rename-input"
-            initial={title}
-            ariaLabel={`${t("renameTip")} ${sid}`}
-            onSubmit={(next) => {
-              setEditingTitle(false);
-              setPendingTitle(next);
-              void Promise.resolve(onRename(sid, next)).finally(() =>
-                setPendingTitle(null),
-              );
-            }}
-            onCancel={() => setEditingTitle(false)}
-          />
-        ) : (
-          <span
-            className="title"
-            data-testid="conv-title"
-            title={
-              onRename ? `${t("renameTip")} · ${t("renameHint")}` : undefined
-            }
-            onDoubleClick={() => {
-              if (onRename) setEditingTitle(true);
-            }}
-          >
-            {title}
-          </span>
-        )}
-        {onRename && !editingTitle ? (
-          <button
-            type="button"
-            className="icon-btn sm rename-title"
-            data-testid="conv-rename"
-            title={t("renameTip")}
-            aria-label={`${t("renameTip")} ${sid}`}
-            onClick={() => setEditingTitle(true)}
-          >
-            <Pencil />
-          </button>
-        ) : null}
+        <span className="title" data-testid="conv-title" title={title}>
+          {title}
+        </span>
         {session?.role ? <span className="chip session-role" data-testid="session-role" title={session.role}>{session.role}</span> : null}
         <span className="session-model" data-testid="session-model" title={displayStatusModel ?? vendor}>
           {displayStatusModel ?? vendor}
@@ -937,6 +917,17 @@ export default function SessionView({
           role="toolbar"
           aria-label={t("rightPanelTools")}
         >
+          <button
+            type="button"
+            className="icon-btn sm panel-toggle chat-settings-btn"
+            data-testid="conv-settings"
+            title={t("chatSettings")}
+            aria-label={`${t("chatSettings")} ${sid}`}
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Settings />
+            <span>{t("chatSettings")}</span>
+          </button>
           <button
             ref={filesToggleRef}
             type="button"
@@ -1375,6 +1366,17 @@ export default function SessionView({
           </>
         ) : null}
       </Group>
+      {settingsOpen ? (
+        <ChatSettingsDialog
+          open
+          onClose={() => setSettingsOpen(false)}
+          sid={sid}
+          title={title}
+          lang={lang}
+          onRename={onRename ? renameFromSettings : undefined}
+          onDelete={onDelete}
+        />
+      ) : null}
     </section>
   );
 }

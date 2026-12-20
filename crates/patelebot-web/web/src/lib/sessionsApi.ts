@@ -507,6 +507,46 @@ export async function deleteSession(sid: string): Promise<{ deleted: boolean }> 
   return (await res.json()) as { deleted: boolean };
 }
 
+/** Public share state for one chat (`GET /api/v1/sessions/{sid}/share`). */
+export interface SessionShare {
+  sid: string;
+  shared: boolean;
+  /** The public id (`/share/<share_id>`) while shared; `null` otherwise. */
+  share_id: string | null;
+  /** Origin-relative public link (`/share/<id>`) while shared; `null` otherwise. */
+  path: string | null;
+  title?: string | null;
+  created_at?: string | null;
+}
+
+/** `GET /api/v1/sessions/{sid}/share` — is this chat shared, and under which id. */
+export function getSessionShare(sid: string): Promise<SessionShare> {
+  return getJson<SessionShare>(`${sessionUrl(sid)}/share`);
+}
+
+/** `POST /api/v1/sessions/{sid}/share` — create the share link, or keep it;
+ *  pass `shareId` to set a custom id (re-keys the share: the old link dies).
+ *  The server validates the id against the share alphabet (no 0/1/4/i/l/o). */
+export function setSessionShare(sid: string, shareId?: string): Promise<SessionShare> {
+  const body = shareId === undefined ? {} : { share_id: shareId };
+  return postJson<SessionShare>(`${sessionUrl(sid)}/share`, body);
+}
+
+/** `DELETE /api/v1/sessions/{sid}/share` — revoke the public link (idempotent). */
+export async function deleteSessionShare(
+  sid: string,
+): Promise<{ sid: string; shared: false; removed: boolean }> {
+  const res = await fetch(`${sessionUrl(sid)}/share`, {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: { Accept: "application/json" },
+  });
+  if (res.status === 401) throw new Error("UNAUTHENTICATED");
+  if (res.status === 404) throw new Error("NOT_FOUND");
+  if (!res.ok) throw new Error(await errorMessage(res));
+  return (await res.json()) as { sid: string; shared: false; removed: boolean };
+}
+
 /** Options for {@link createSession}. `permission_mode` defaults to skip
  *  server-side when omitted; pass `"hitl"` to opt the new session into W2
  *  IM-approval prompts for non-allowlist tool calls. */

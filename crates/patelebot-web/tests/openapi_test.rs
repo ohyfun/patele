@@ -153,6 +153,10 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         ("POST", "/api/v1/sessions/{sid}/model"),
         ("POST", "/api/v1/sessions/{sid}/effort"),
         ("DELETE", "/api/v1/sessions/{sid}"),
+        // Read-only public chat sharing (share state + link management).
+        ("GET", "/api/v1/sessions/{sid}/share"),
+        ("POST", "/api/v1/sessions/{sid}/share"),
+        ("DELETE", "/api/v1/sessions/{sid}/share"),
         // v0.8.21 — history resume.
         ("GET", "/api/v1/projects/{slug}/sessions/history"),
         ("POST", "/api/v1/projects/{slug}/sessions/{sid}/resume"),

@@ -51,16 +51,17 @@ const SESSION: SessionSummary = {
 function render(
   session: SessionSummary | null = SESSION,
   onRename?: (sid: string, title: string) => void,
+  onDelete?: (sid: string) => Promise<boolean>,
 ) {
   // CostPill (conv-head) navigates → needs a Router context under SSR.
   return renderToString(
     <MemoryRouter>
-      <SessionView sid="s9" session={session} onRename={onRename} />
+      <SessionView sid="s9" session={session} onRename={onRename} onDelete={onDelete} />
     </MemoryRouter>,
   );
 }
 
-describe("conversation header rename affordance", () => {
+describe("conversation header chat-settings affordance", () => {
   beforeEach(() => {
     globalThis.fetch = vi.fn().mockReturnValue(new Promise(() => {}));
     vi.spyOn(globalThis.localStorage, "getItem").mockReturnValue(null);
@@ -69,17 +70,21 @@ describe("conversation header rename affordance", () => {
     vi.restoreAllMocks();
   });
 
-  it("offers the rename control (and the keyboard hint) when the shell wires it", () => {
-    const html = render({ ...SESSION, title: "Fix the login bug" }, () => {});
-    expect(html).toContain('data-testid="conv-rename"');
+  it("offers the chat-settings gear (title edit, share and delete live there)", () => {
+    const html = render({ ...SESSION, title: "Fix the login bug" }, () => {}, async () => true);
+    expect(html).toContain('data-testid="conv-settings"');
+    expect(html).toContain("会话设置");
     expect(html).toContain("Fix the login bug");
-    // The title itself advertises the double-click + key hints.
-    expect(html).toContain("回车保存,Esc 取消");
+    // The old inline rename pencil is gone — one entry point, the settings dialog.
+    expect(html).not.toContain('data-testid="conv-rename"');
+    // The dialog is closed until the gear is pressed.
+    expect(html).not.toContain('data-testid="chat-settings-dialog"');
   });
 
-  it("renders a plain title with no control when renaming is not wired", () => {
+  it("keeps the settings gear even when rename/delete are not wired", () => {
     const html = render({ ...SESSION, title: "Fix the login bug" });
     expect(html).toContain('data-testid="conv-title"');
+    expect(html).toContain('data-testid="conv-settings"');
     expect(html).not.toContain('data-testid="conv-rename"');
   });
 });

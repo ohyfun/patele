@@ -261,6 +261,13 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
         .routes(routes!(super::sessions_api::handle_session_stop))
         .routes(routes!(super::sessions_api::handle_session_model))
         .routes(routes!(super::sessions_api::handle_session_effort))
+        // Read-only public chat share: GET/POST/DELETE the session's share
+        // (the public reading page itself is `/share/{id}`, outside auth).
+        .routes(routes!(
+            super::share::handle_get_session_share,
+            super::share::handle_post_session_share,
+            super::share::handle_delete_session_share
+        ))
         // v0.8.19 — interrupt the running turn WITHOUT destroying the session
         // (the non-destructive twin of /stop; keeps context for a /model switch).
         .routes(routes!(super::sessions_api::handle_session_interrupt))

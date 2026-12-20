@@ -166,10 +166,16 @@ pub fn router_with_state(state: AppState) -> Router {
     // spawn came out rootless (the v0.9.2 "delegation parent lost over HTTP"
     // fix). The web token is not a credential HERE at all: it names a browser
     // session and authenticates `/api/v1/**`, never the MCP data plane.
+    // Public chat share pages (`GET /share/{id}`) are read by people without
+    // an account, so they mount OUTSIDE `auth_layer` — like `/health` and
+    // `/mcp`, the handler itself guarantees the page carries nothing but the
+    // shared article text.
+    let share = routes::share::public_router().with_state(state.clone());
     let mcp = routes::mcp::router().with_state(state);
     Router::new()
         .merge(routes::stateless_router(health))
         .merge(mcp)
+        .merge(share)
         .merge(stateful)
         .layer(CompressionLayer::new().gzip(true).br(true))
         .layer(axum::middleware::from_fn(metrics::record_request_latency))

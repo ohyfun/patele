@@ -79,6 +79,9 @@ pub mod skills;
 pub mod uploads;
 // v0.8.6 W5b ResSessions — session resource API over the gateway spine.
 pub mod sessions_api;
+// Read-only public chat sharing (`/share/{id}` outside auth + session-scoped
+// share management inside the normal auth/ACL gate).
+pub mod share;
 // v0.8.9 Phase 4 — daemon-wide status aggregate (`GET /api/v1/status`) for the
 // unified-shell cost pill + Status view. Merged into the `/api/v1`
 // OpenApiRouter (auto auth-gated).

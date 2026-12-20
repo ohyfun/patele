@@ -107,7 +107,7 @@ pub(crate) fn no_gateway() -> Response {
 }
 
 /// 404 body for a `sid` the gateway does not track.
-fn unknown_session(sid: &str) -> Response {
+pub(super) fn unknown_session(sid: &str) -> Response {
     (
         StatusCode::NOT_FOUND,
         Json(json!({"error": format!("unknown session: {sid}")})),
@@ -217,7 +217,11 @@ pub(crate) fn project_not_visible(slug: &str) -> Response {
 /// (`/api/v1/projects/<tenant-slug>/…` 404s), yet every by-sid door
 /// (`GET /sessions/{sid}`, `/status`, `/events`, `POST /turn`, `/stop`, …)
 /// stayed wide open on the same resources. One door, one policy.
-async fn gate_sid(app: &AppState, identity: &crate::auth::Identity, sid: &str) -> Option<Response> {
+pub(super) async fn gate_sid(
+    app: &AppState,
+    identity: &crate::auth::Identity,
+    sid: &str,
+) -> Option<Response> {
     // No live gateway → the handler runs its own no-gateway path; don't gate.
     let gw = app.gateway.as_ref()?;
     let project = {
@@ -631,7 +635,11 @@ pub(crate) async fn handle_patch_session(
         guard.rename_session(&sid, &body.title).await
     };
     match result {
-        Ok(renamed) => Json(rename_payload(&renamed)).into_response(),
+        Ok(renamed) => {
+            // A shared chat's public page shows the title too — keep it current.
+            super::share::retitle_shares_for_sid(&app, &sid, &renamed.title).await;
+            Json(rename_payload(&renamed)).into_response()
+        }
         Err(err) => {
             tracing::warn!(%sid, %err, "rename_session failed");
             unknown_session(&sid)
@@ -1930,7 +1938,11 @@ pub(crate) async fn handle_delete_session(
         return no_gateway();
     };
     match patelebot_im::gateway::Gateway::delete_session_shared(gw, &sid).await {
-        Ok(()) => Json(json!({"deleted": true})).into_response(),
+        Ok(()) => {
+            // The chat is gone, so its public share must stop resolving too.
+            super::share::remove_shares_for_sid(&app, &sid).await;
+            Json(json!({"deleted": true})).into_response()
+        }
         Err(err) if err.to_string().starts_with("unknown session") => unknown_session(&sid),
         Err(err) => {
             tracing::warn!(%sid, %err, "delete_session failed");
