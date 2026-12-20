@@ -1019,10 +1019,11 @@ pub(crate) async fn handle_session_turn(
     }
     let resume_slug = (!is_live).then_some(project);
     if let Some(slug) = resume_slug {
+        let caller_identity = format!("web:{}", identity.web_chat_id());
         if let Err(err) = patele_im::gateway::Gateway::resume_stopped_session_shared(
             Arc::clone(gw),
             &sid,
-            &identity.owner_tag(),
+            &caller_identity,
             Some(&slug),
             deadline,
         )
@@ -1953,7 +1954,7 @@ pub(crate) async fn handle_session_resume(
     let Some(gw) = app.gateway.as_ref() else {
         return no_gateway();
     };
-    let caller_identity = identity.owner_tag();
+    let caller_identity = format!("web:{}", identity.web_chat_id());
     let result = patele_im::gateway::Gateway::resume_stopped_session_shared(
         Arc::clone(gw),
         &sid,

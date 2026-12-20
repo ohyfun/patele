@@ -21250,13 +21250,15 @@ async fn adopted_pi_session_restores_media_attachments_and_upgrades_legacy_impor
         error_kind: None,
         error: None,
     };
-    let _ = std::fs::remove_file(
-        workspace_dir
-            .join(".patele")
-            .join("chat")
-            .join(&sid)
-            .join("pi-import-v2"),
-    );
+    for marker in ["pi-import-v2", "pi-import-v3"] {
+        let _ = std::fs::remove_file(
+            workspace_dir
+                .join(".patele")
+                .join("chat")
+                .join(&sid)
+                .join(marker),
+        );
+    }
     std::fs::write(
         turns_jsonl_path(&workspace_dir, &sid),
         serde_json::to_string(&legacy).unwrap() + "\n",
@@ -21277,6 +21279,133 @@ async fn adopted_pi_session_restores_media_attachments_and_upgrades_legacy_impor
         .join(".patele")
         .join("chat")
         .join(&sid)
-        .join("pi-import-v2")
+        .join("pi-import-v3")
         .is_file());
+}
+
+#[tokio::test]
+async fn resuming_from_owner_identity_binds_web_delivery_target() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let mut gateway = Gateway::new(fake, "alpha", tmp.path());
+    let sid = spawn_managed(&mut gateway).await;
+    gateway.stop_session_detached(&sid).await.unwrap();
+    gateway
+        .resume_stopped_session(&sid, "user:web-api", None)
+        .await
+        .unwrap();
+    let target = gateway.reply_target_for(&sid).expect("live reply target");
+    assert_eq!(target.channel, "web");
+    assert_eq!(target.chat_id, "web-api");
+}
+
+#[tokio::test]
+async fn backfills_missing_pi_media_for_existing_live_transcript() {
+    use patele_harness::execution::turns_mirror::{read_all_turns, turns_jsonl_path};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let paths = PatelePaths {
+        root: tmp.path().join("home"),
+        projects_root: tmp.path().join("projects"),
+    };
+    let other_dir = tmp.path().join("other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let workspace_dir = tmp.path().join("workspace").join("alice").join("demo");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    patele_core::create_project(
+        &paths,
+        &patele_core::NewProject {
+            slug: "demo",
+            dir: &workspace_dir,
+            team: Some("dev"),
+            owner: Some("user:web-api"),
+        },
+    )
+    .unwrap();
+    let source = workspace_dir.join("art").join("snow_dog_walk.png");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"snow-png").unwrap();
+
+    let pi_root = tmp.path().join("pi-agent");
+    let canonical = workspace_dir.canonicalize().unwrap();
+    let bucket = pi_root
+        .join("sessions")
+        .join(patele_harness::execution::pi_sessions::encode_cwd(
+            &canonical,
+        ));
+    std::fs::create_dir_all(&bucket).unwrap();
+    let body = [
+        serde_json::json!({"type":"session","version":3,"id":"pi-live-1","timestamp":"2026-01-01T10:00:00Z","cwd":workspace_dir}),
+        serde_json::json!({"type":"message","id":"u1","timestamp":"2026-01-01T10:00:01Z","message":{"role":"user","content":"draw a snow dog"}}),
+        serde_json::json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T10:00:02Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"patele_chat_send_file","arguments":{"path":source.to_string_lossy(),"caption":"snow dog"}},{"type":"text","text":"sent"}]}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(bucket.join("2026-01-01T10-00-00_pi-live-1.jsonl"), body).unwrap();
+
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let mut gateway = Gateway::new(fake, "other", &other_dir);
+    gateway.enable_project_creation(paths.clone());
+    let previous = std::env::var("PI_CODING_AGENT_DIR").ok();
+    std::env::set_var("PI_CODING_AGENT_DIR", &pi_root);
+    let listed = gateway.list_history_sessions("demo");
+    match previous {
+        Some(value) => std::env::set_var("PI_CODING_AGENT_DIR", value),
+        None => std::env::remove_var("PI_CODING_AGENT_DIR"),
+    }
+    assert_eq!(listed.len(), 1);
+    let sid = listed[0].sid.clone();
+    // Simulate a live transcript whose final text was mirrored but whose
+    // chat_send_file media row is missing (the resumed-session reply-target
+    // regression): keep the normal turn, mark v2 as already migrated.
+    let live_turn = patele_harness::execution::turns_mirror::TurnRecord {
+        turn_id: format!("{sid}-1"),
+        exec_turn_id: None,
+        continues_exec_turn: None,
+        ts: chrono::Utc::now(),
+        vendor: "pi".into(),
+        role: String::new(),
+        user: "draw a snow dog".into(),
+        assistant: "sent".into(),
+        conclusion: None,
+        usage: serde_json::Value::Null,
+        status: None,
+        tool_calls: Vec::new(),
+        attachments: Vec::new(),
+        outcome: None,
+        error_kind: None,
+        error: None,
+    };
+    let chat_dir = workspace_dir.join(".patele").join("chat").join(&sid);
+    let _ = std::fs::remove_file(chat_dir.join("pi-import-v3"));
+    std::fs::write(
+        turns_jsonl_path(&workspace_dir, &sid),
+        serde_json::to_string(&live_turn).unwrap() + "\n",
+    )
+    .unwrap();
+
+    let previous = std::env::var("PI_CODING_AGENT_DIR").ok();
+    std::env::set_var("PI_CODING_AGENT_DIR", &pi_root);
+    let again = gateway.list_history_sessions("demo");
+    match previous {
+        Some(value) => std::env::set_var("PI_CODING_AGENT_DIR", value),
+        None => std::env::remove_var("PI_CODING_AGENT_DIR"),
+    }
+    assert_eq!(again.len(), 1);
+    let turns = read_all_turns(&workspace_dir, &sid).unwrap();
+    assert_eq!(
+        turns.len(),
+        2,
+        "live turn kept + recovered media row: {turns:?}"
+    );
+    assert_eq!(turns[0].turn_id, format!("{sid}-1"));
+    assert_eq!(turns[0].assistant, "sent");
+    assert_eq!(turns[1].attachments.len(), 1);
+    assert_eq!(turns[1].attachments[0].name, "snow_dog_walk.png");
+    assert!(crate::transport::project_uploads_dir(&workspace_dir)
+        .join(&turns[1].attachments[0].id)
+        .is_file());
+    assert!(chat_dir.join("pi-import-v3").is_file());
 }

@@ -3800,6 +3800,7 @@ fn materialize_pi_attachment(
 fn write_pi_import_marker(cwd: &Path, sid: &str) -> std::io::Result<()> {
     let dir = patele_harness::execution::turns_mirror::chat_dir(cwd, sid);
     std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("pi-import-v3"), b"v3\n")?;
     std::fs::write(dir.join("pi-import-v2"), b"v2\n")
 }
 
@@ -3855,29 +3856,35 @@ fn known_pi_sessions(cwd: &Path, metas: &[SessionMeta]) -> (HashSet<PathBuf>, Ha
 
 /// Backfill `turns.jsonl` for an adopted Pi native session whose patele chat
 /// directory has no mirrored transcript yet (older adopted sessions such as
-/// s20 were listed/resumed with an empty turns.jsonl), or upgrade a legacy
-/// text-only import created before media import existed. Never overwrites a
+/// s20 were listed/resumed with an empty turns.jsonl), upgrade a legacy
+/// text-only import created before media import existed, or recover media
+/// calls missing from an earlier live transcript. Never overwrites a
 /// transcript that contains live patele turns.
 pub fn ensure_adopted_turns(cwd: &Path, sid: &str, meta: &SessionMeta) {
+    use patele_harness::execution::pi_sessions::PiAttachmentKind;
+    use patele_harness::execution::turns_mirror::AttachmentRefKind;
+
     let turns_path = patele_harness::execution::turns_mirror::turns_jsonl_path(cwd, sid);
-    let marker_path =
-        patele_harness::execution::turns_mirror::chat_dir(cwd, sid).join("pi-import-v2");
+    let markers = patele_harness::execution::turns_mirror::chat_dir(cwd, sid);
+    let marker_v3 = markers.join("pi-import-v3");
+    let marker_v2 = markers.join("pi-import-v2");
     let has_existing = turns_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
-    if has_existing {
-        if marker_path.exists() {
-            return;
-        }
+    if has_existing && marker_v3.exists() {
+        return;
+    }
+    let existing = if has_existing {
         let Ok(existing) = patele_harness::execution::turns_mirror::read_all_turns(cwd, sid) else {
             return;
         };
-        let import_only = !existing.is_empty()
-            && existing.iter().enumerate().all(|(idx, record)| {
-                record.vendor == "pi" && record.turn_id == format!("{sid}-pi-import-{idx}")
-            });
-        if !import_only {
-            return;
-        }
-    }
+        existing
+    } else {
+        Vec::new()
+    };
+    let import_only = !existing.is_empty()
+        && existing.iter().enumerate().all(|(idx, record)| {
+            record.vendor == "pi" && record.turn_id == format!("{sid}-pi-import-{idx}")
+        });
+    let rebuild_legacy = has_existing && !marker_v2.exists() && import_only;
     let Some(value) = read_pi_sidecar(cwd, sid) else {
         return;
     };
@@ -3899,6 +3906,70 @@ pub fn ensure_adopted_turns(cwd: &Path, sid: &str, meta: &SessionMeta) {
         return;
     };
     let imported = patele_harness::execution::pi_sessions::pi_session_turns(&session_file);
+    if has_existing && !rebuild_legacy {
+        // Existing turns are authoritative. One v3 pass recovers any media
+        // attachment from Pi's transcript not yet referenced by a turn (e.g.
+        // a chat_send_file call made while a resumed session had the wrong
+        // reply target).
+        for (turn_idx, turn) in imported.iter().enumerate() {
+            let mut missing = Vec::new();
+            for attachment in &turn.attachments {
+                let name = crate::transport::sanitize_attachment_name(&attachment.name);
+                let kind = match attachment.kind {
+                    PiAttachmentKind::Image => AttachmentRefKind::Image,
+                    PiAttachmentKind::File => AttachmentRefKind::File,
+                };
+                if existing.iter().any(|record| {
+                    record.attachments.iter().any(|reference| {
+                        if reference.name != name || reference.kind != kind {
+                            return false;
+                        }
+                        reference
+                            .id
+                            .split_once('-')
+                            .and_then(|(prefix, _)| prefix.parse::<i64>().ok())
+                            .is_some_and(|millis| {
+                                millis.abs_diff(attachment.ts.timestamp_millis()) <= 600_000
+                            })
+                    })
+                }) {
+                    continue;
+                }
+                if let Some(reference) = materialize_pi_attachment(cwd, attachment) {
+                    missing.push(reference);
+                }
+            }
+            if missing.is_empty() {
+                continue;
+            }
+            let record = patele_harness::execution::turns_mirror::TurnRecord {
+                turn_id: format!("{sid}-pi-media-{turn_idx}"),
+                exec_turn_id: None,
+                continues_exec_turn: None,
+                ts: turn.ts,
+                vendor: "pi".to_string(),
+                role: meta.role.clone(),
+                user: String::new(),
+                assistant: String::new(),
+                conclusion: None,
+                usage: serde_json::Value::Null,
+                status: None,
+                tool_calls: Vec::new(),
+                attachments: missing,
+                outcome: None,
+                error_kind: None,
+                error: None,
+            };
+            if let Err(err) =
+                patele_harness::execution::turns_mirror::append_turn(cwd, sid, &record)
+            {
+                tracing::warn!(%sid, %err, "could not append recovered Pi media turn");
+                return;
+            }
+        }
+        let _ = write_pi_import_marker(cwd, sid);
+        return;
+    }
     if has_existing && imported.is_empty() {
         let _ = write_pi_import_marker(cwd, sid);
         return;
@@ -3939,7 +4010,7 @@ pub fn ensure_adopted_turns(cwd: &Path, sid: &str, meta: &SessionMeta) {
             error: None,
         });
     }
-    if has_existing {
+    if rebuild_legacy {
         if let Err(err) = patele_harness::execution::turns_mirror::replace_turns(cwd, sid, &records)
         {
             tracing::warn!(%sid, %err, "could not upgrade imported Pi transcript");
@@ -14331,6 +14402,19 @@ impl Gateway {
         Ok(meta)
     }
 
+    fn caller_chat_from_identity(identity: &str) -> ChatKey {
+        let mut caller = ChatKey::from_identity(identity)
+            .unwrap_or_else(|| ChatKey::new("web", "web-api", "web-api"));
+        // Canonical owner tags (`user:<tenant>`) are persisted identities, not a
+        // transport. A web console resume must bind `reply_to` to the web channel
+        // so live deliveries (notably chat_send_file) reach the SPA and stage
+        // project uploads instead of being queued to a non-existent `user` chat.
+        if caller.channel == "user" {
+            caller = ChatKey::new("web", &caller.chat_id, &caller.chat_id);
+        }
+        caller
+    }
+
     /// Resume a *stopped* patele session by its sid: read `meta.json`, re-insert
     /// into the live map, spawn the child via the fidelity ladder, persist state.
     /// The `caller` chat becomes the `reply_to` target for this session.
@@ -14341,8 +14425,7 @@ impl Gateway {
         caller_identity: &str,
         expected_slug: Option<&str>,
     ) -> Result<String> {
-        let caller = ChatKey::from_identity(caller_identity)
-            .unwrap_or_else(|| ChatKey::new("web", "web-api", "web-api"));
+        let caller = Self::caller_chat_from_identity(caller_identity);
         self.resume_stopped_session_as(sid, caller, expected_slug)
             .await
     }
@@ -14396,8 +14479,7 @@ impl Gateway {
         expected_slug: Option<&str>,
         deadline: GatewayDeadline,
     ) -> Result<String> {
-        let caller = ChatKey::from_identity(caller_identity)
-            .unwrap_or_else(|| ChatKey::new("web", "web-api", "web-api"));
+        let caller = Self::caller_chat_from_identity(caller_identity);
         Self::resume_stopped_session_shared_as(gateway, sid, caller, expected_slug, deadline).await
     }
 

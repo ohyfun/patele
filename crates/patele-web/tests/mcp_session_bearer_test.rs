@@ -160,6 +160,20 @@ async fn post_mcp(addr: SocketAddr, bearer: &str, body: Value) -> reqwest::Respo
 /// production non-loopback bind (the configuration where `/mcp` behind
 /// `auth_layer` used to 401 session bearers).
 async fn state_with_one_session(paths: PatelePaths, auth: AuthState) -> (AppState, String, String) {
+    let (app, sid, secrets) = state_with_one_session_and_secrets(paths, auth).await;
+    let secret = secrets
+        .lock()
+        .unwrap()
+        .get(&sid)
+        .cloned()
+        .expect("adapter recorded the session secret");
+    (app, sid, secret)
+}
+
+async fn state_with_one_session_and_secrets(
+    paths: PatelePaths,
+    auth: AuthState,
+) -> (AppState, String, Arc<StdMutex<HashMap<String, String>>>) {
     let project_dir = paths.projects_root.join("demo");
     std::fs::create_dir_all(&project_dir).unwrap();
     let secrets: Arc<StdMutex<HashMap<String, String>>> = Arc::new(StdMutex::new(HashMap::new()));
@@ -188,13 +202,11 @@ async fn state_with_one_session(paths: PatelePaths, auth: AuthState) -> (AppStat
         .await
         .unwrap()
         .sid;
-    let secret = secrets
-        .lock()
-        .unwrap()
-        .get(&sid)
-        .cloned()
-        .expect("adapter recorded the session secret");
-    assert_eq!(secret.len(), 32, "the minted secret is 128-bit hex");
+    assert_eq!(
+        secrets.lock().unwrap().get(&sid).map(String::len),
+        Some(32),
+        "the minted secret is 128-bit hex"
+    );
     // THE regression this registry exists for: OpenCode dials `/mcp` inside
     // `session/new` and Pi's bridge blocks `session_start` on `initialize` +
     // `tools/list`. When the principal was only registered at apply, that
@@ -206,7 +218,7 @@ async fn state_with_one_session(paths: PatelePaths, auth: AuthState) -> (AppStat
         "the session principal must verify WHILE the vendor is spawning"
     );
     let app = AppState::with_auth(paths, auth).with_gateway_owned(gateway);
-    (app, sid, secret)
+    (app, sid, secrets)
 }
 
 /// A vendor uses its principal DURING spawn — OpenCode dials `/mcp` inside
@@ -659,4 +671,154 @@ async fn session_bearer_denied_after_stop() {
     )
     .await;
     assert_eq!(denied.status(), 401, "stale bearer after stop → 401");
+}
+
+#[tokio::test]
+async fn session_bearer_chat_send_file_delivers_to_web_session() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let source = project_dir.join("art").join("snow_dog_walk.png");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"png-bytes").unwrap();
+
+    let (app, sid, secret) = state_with_one_session(paths, AuthState::disabled()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = app.with_mcp(Some(tx), None);
+    let addr = spawn_server(app).await;
+    let bearer = format!("patele-sid:{sid}:{secret}");
+    let resp = post_mcp(
+        addr,
+        &bearer,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "chat_send_file",
+                "arguments": {
+                    "path": source.to_string_lossy(),
+                    "caption": "the snow dog"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["result"]["isError"], false,
+        "chat_send_file failed: {body}"
+    );
+    let turned =
+        patele_harness::execution::turns_mirror::read_all_turns(&project_dir, &sid).unwrap();
+    assert_eq!(turned.len(), 1, "{turned:?}");
+    assert_eq!(turned[0].attachments.len(), 1);
+    assert_eq!(
+        turned[0].attachments[0].kind,
+        patele_harness::execution::turns_mirror::AttachmentRefKind::Image
+    );
+    let event = rx.try_recv().expect("web delivery event");
+    assert_eq!(event.channel, "web");
+    assert_eq!(event.sid.as_deref(), Some(sid.as_str()));
+    assert_eq!(event.attachments.len(), 1);
+}
+
+#[tokio::test]
+async fn web_auto_resume_routes_chat_send_file_to_web_uploads() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let source = project_dir.join("art").join("snow_dog_walk.png");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"png-bytes").unwrap();
+
+    let (app, sid, secrets) =
+        state_with_one_session_and_secrets(paths, AuthState::disabled()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = app.with_mcp(Some(tx), None);
+    let gateway = app.gateway.clone().expect("gateway");
+    let addr = spawn_server(app).await;
+    let c = client();
+
+    let stopped = c
+        .post(format!("http://{addr}/api/v1/sessions/{sid}/stop"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stopped.status(),
+        200,
+        "stop: {}",
+        stopped.text().await.unwrap()
+    );
+
+    let turn = c
+        .post(format!("http://{addr}/api/v1/sessions/{sid}/turn"))
+        .json(&json!({"text": "generate an image"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        turn.status().is_success(),
+        "auto-resume turn failed: {}",
+        turn.status()
+    );
+
+    let target = gateway
+        .lock()
+        .await
+        .reply_target_for(&sid)
+        .expect("live target");
+    assert_eq!(
+        target.channel, "web",
+        "auto-resume must bind the web channel"
+    );
+    assert_eq!(target.chat_id, "web-api");
+
+    let secret = secrets
+        .lock()
+        .unwrap()
+        .get(&sid)
+        .cloned()
+        .expect("resumed session secret");
+    let bearer = format!("patele-sid:{sid}:{secret}");
+    let resp = post_mcp(
+        addr,
+        &bearer,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "chat_send_file",
+                "arguments": {
+                    "path": source.to_string_lossy(),
+                    "caption": "the snow dog"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["result"]["isError"], false,
+        "chat_send_file failed: {body}"
+    );
+    let turns =
+        patele_harness::execution::turns_mirror::read_all_turns(&project_dir, &sid).unwrap();
+    assert!(
+        turns.iter().any(|turn| turn
+            .attachments
+            .iter()
+            .any(|a| a.name == "snow_dog_walk.png")),
+        "image attachment must be persisted for history/share: {turns:?}"
+    );
+    let event = rx.try_recv().expect("web delivery event");
+    assert_eq!(event.channel, "web");
+    assert_eq!(event.sid.as_deref(), Some(sid.as_str()));
+    assert_eq!(event.attachments.len(), 1);
 }

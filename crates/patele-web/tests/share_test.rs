@@ -723,7 +723,9 @@ async fn shared_adopted_pi_session_upgrades_legacy_import_to_show_images() {
         error: None,
     };
     let chat_dir = project_dir.join(".patele").join("chat").join(&sid);
-    let _ = std::fs::remove_file(chat_dir.join("pi-import-v2"));
+    for marker in ["pi-import-v2", "pi-import-v3"] {
+        let _ = std::fs::remove_file(chat_dir.join(marker));
+    }
     std::fs::write(
         patele_harness::execution::turns_mirror::turns_jsonl_path(&project_dir, &sid),
         serde_json::to_string(&legacy).unwrap() + "\n",
