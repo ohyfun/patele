@@ -24,14 +24,13 @@
 //! NotImplemented verdicts — no silent half-support.
 
 use axum::{
-    body::{self, Body},
+    body,
     extract::{Path, Query, Request, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use serde::Deserialize;
-use tokio_util::io::ReaderStream;
 
 use crate::state::AppState;
 
@@ -70,26 +69,6 @@ pub(crate) fn canonical_project_upload(
         return Err(UploadPathError::NotFound);
     }
     Ok(canonical)
-}
-
-/// Raster formats safe to render in an `<img>` on our authenticated origin.
-/// SVG is intentionally absent: upload classification may call it an image,
-/// but same-origin browser serving treats it as a download.
-fn inline_image_content_type(path: &std::path::Path) -> Option<&'static str> {
-    match path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        "bmp" => Some("image/bmp"),
-        _ => None,
-    }
 }
 
 /// Query params for the upload POST. `name` is the original client file name
@@ -258,8 +237,10 @@ pub(crate) async fn handle_project_upload(
 /// `GET /api/v1/projects/{slug}/uploads/{name}`
 ///
 /// Streams one project-owned attachment after canonical containment checks.
-/// Safe raster extensions are served with an image content type; every other
-/// file (including SVG) is forced to an opaque download. The route shape is
+/// Browser-safe media (raster images, audio, video) is served inline with its
+/// media content type and supports single HTTP Range requests (so `<video>` /
+/// `<audio>` in the chat transcript can play and seek); every other file
+/// (including SVG) is forced to an opaque download. The route shape is
 /// deliberately project-scoped so `auth::project_acl_layer` gates it.
 #[utoipa::path(
     get,
@@ -270,7 +251,9 @@ pub(crate) async fn handle_project_upload(
         ("name" = String, Path, description = "Stored upload basename"),
     ),
     responses(
-        (status = 200, description = "Raw attachment bytes (safe raster inline; all other types download)"),
+        (status = 200, description = "Raw attachment bytes (images/audio/video inline with Range support; all other types download)"),
+        (status = 206, description = "Partial content for a `Range` request"),
+        (status = 416, description = "Unsatisfiable `Range`"),
         (status = 400, description = "Invalid/outside-uploads path or remote-host project"),
         (status = 404, description = "Unknown project or missing attachment"),
     ),
@@ -278,6 +261,7 @@ pub(crate) async fn handle_project_upload(
 pub(crate) async fn handle_get_project_upload(
     State(app): State<AppState>,
     Path((slug, name)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
     if let Some(deny) = reject_unknown_project(&app, &slug) {
         return deny;
@@ -316,42 +300,14 @@ pub(crate) async fn handle_get_project_upload(
         }
     };
 
-    let file = match tokio::fs::File::open(&path).await {
-        Ok(file) => file,
-        Err(_) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "attachment not found"})),
-            )
-                .into_response();
-        }
-    };
-    let size = file.metadata().await.ok().map(|meta| meta.len());
-    let mut response = Response::new(Body::from_stream(ReaderStream::new(file)));
-    response.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    if let Some(content_type) = inline_image_content_type(&path) {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    } else {
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/octet-stream"),
-        );
-        response.headers_mut().insert(
-            header::CONTENT_DISPOSITION,
-            HeaderValue::from_static("attachment"),
-        );
-    }
-    if let Some(size) = size {
-        if let Ok(value) = HeaderValue::from_str(&size.to_string()) {
-            response.headers_mut().insert(header::CONTENT_LENGTH, value);
-        }
-    }
-    response
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    crate::routes::media::serve_file(
+        &path,
+        crate::routes::media::inline_media_content_type(&path),
+        range,
+        "private, max-age=3600",
+    )
+    .await
 }
 
 /// `GET /api/v1/projects/{slug}/skills`

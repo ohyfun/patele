@@ -151,6 +151,35 @@ describe("SessionView mount-empty invariant (key={sid} remount)", () => {
     expect(html).not.toContain('src="blob:');
   });
 
+  it("renders video and audio attachments as inline players (images inline, others download)", () => {
+    vi.spyOn(globalThis.localStorage, "getItem").mockImplementation((k) =>
+      k === rowsKeyFor("s9")
+        ? JSON.stringify([
+            {
+              id: "media-row",
+              kind: "assistant",
+              content: "",
+              attachments: [
+                { id: "1780000000000-clip.mp4", name: "clip.mp4", kind: "file", size: 2048 },
+                { id: "1780000000001-voice.mp3", name: "voice.mp3", kind: "file", size: 1024 },
+                { id: "1780000000002-notes.pdf", name: "notes.pdf", kind: "file", size: 512 },
+              ],
+            },
+          ])
+        : null,
+    );
+    const html = render();
+    expect(html).toContain('data-testid="outbound-video"');
+    expect(html).toMatch(/<video[^>]*controls/);
+    expect(html).toContain("/api/v1/projects/demo/uploads/1780000000000-clip.mp4");
+    expect(html).toContain('data-testid="outbound-audio"');
+    expect(html).toMatch(/<audio[^>]*controls/);
+    expect(html).toContain("/api/v1/projects/demo/uploads/1780000000001-voice.mp3");
+    // Non-media stays a download link, not an embed.
+    expect(html).toContain('download="notes.pdf"');
+    expect(html).not.toContain('src="data:');
+  });
+
   it("never offers the retired chat/terminal switch for any protocol", () => {
     const streamJson = render({ ...SESSION, protocol: "stream-json" });
     expect(streamJson).not.toContain('data-testid="terminal-tab"');

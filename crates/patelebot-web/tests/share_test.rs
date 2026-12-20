@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use futures::stream::{self, BoxStream};
 use patelebot_core::PatelebotPaths;
-use patelebot_harness::execution::turns_mirror::{append_turn, ToolCallSummary, TurnRecord};
+use patelebot_harness::execution::turns_mirror::{
+    append_turn, AttachmentRef, AttachmentRefKind, ToolCallSummary, TurnRecord,
+};
 use patelebot_harness::{
     AgentSpecBrief, AgentVendor, Directive, DirectiveOutcome, ExecutionMode, HarnessAdapter,
     HarnessError, SpawnCtx, ThreadEvent, ThreadHandle, ThreadStatus, TurnId, TurnInput,
@@ -166,6 +168,190 @@ fn seed_turn(project_dir: &std::path::Path, sid: &str, user: &str, assistant: &s
         },
     )
     .unwrap();
+}
+
+fn seed_attachment_turn(project_dir: &std::path::Path, sid: &str, attachments: Vec<AttachmentRef>) {
+    append_turn(
+        project_dir,
+        sid,
+        &TurnRecord {
+            turn_id: format!("{sid}-att"),
+            exec_turn_id: None,
+            continues_exec_turn: None,
+            ts: chrono::Utc::now(),
+            vendor: "pi".into(),
+            role: String::new(),
+            user: "发我看看".into(),
+            assistant: "好的，见附件".into(),
+            conclusion: None,
+            usage: serde_json::Value::Null,
+            status: None,
+            tool_calls: Vec::new(),
+            attachments,
+            outcome: None,
+            error_kind: None,
+            error: None,
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn shared_page_serves_media_with_range_and_only_referenced_files() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let factory = Arc::new(|vendor, _protocol| {
+        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
+    });
+    let gateway =
+        patelebot_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
+    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+    let sid = new_session(&client, &base).await;
+
+    let uploads = patelebot_im::transport::project_uploads_dir(&project_dir);
+    std::fs::create_dir_all(&uploads).unwrap();
+    std::fs::write(uploads.join("clip.mp4"), b"0123456789").unwrap();
+    std::fs::write(uploads.join("voice.mp3"), b"ID3-fake-audio").unwrap();
+    std::fs::write(uploads.join("pic.png"), b"\x89PNG-fake").unwrap();
+    // An upload the turn does NOT reference must stay private.
+    std::fs::write(uploads.join("secret.png"), b"SECRET").unwrap();
+    seed_attachment_turn(
+        &project_dir,
+        &sid,
+        vec![
+            AttachmentRef {
+                id: "clip.mp4".into(),
+                name: "clip.mp4".into(),
+                kind: AttachmentRefKind::File,
+                size: 10,
+            },
+            AttachmentRef {
+                id: "voice.mp3".into(),
+                name: "voice.mp3".into(),
+                kind: AttachmentRefKind::File,
+                size: 14,
+            },
+            AttachmentRef {
+                id: "pic.png".into(),
+                name: "pic.png".into(),
+                kind: AttachmentRefKind::Image,
+                size: 8,
+            },
+        ],
+    );
+
+    let shared: Value = client
+        .post(format!("{base}/sessions/{sid}/share"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = shared["share_id"].as_str().unwrap().to_string();
+
+    // The page embeds players / image and relaxes CSP just enough for them.
+    let page = client
+        .get(format!("http://{addr}/share/{id}"))
+        .send()
+        .await
+        .unwrap();
+    let csp = page
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp.contains("media-src 'self'"), "{csp}");
+    assert!(csp.contains("img-src 'self'"), "{csp}");
+    let html = page.text().await.unwrap();
+    assert!(html.contains(&format!(
+        "<video controls playsinline preload=\"metadata\" src=\"/share/{id}/media/clip.mp4\"></video>"
+    )), "{html}");
+    assert!(html.contains(&format!(
+        "<audio controls preload=\"metadata\" src=\"/share/{id}/media/voice.mp3\"></audio>"
+    )));
+    assert!(html.contains(&format!(
+        "<img loading=\"lazy\" src=\"/share/{id}/media/pic.png\""
+    )));
+
+    // Full media fetch: correct content type + range advertisement.
+    let media = client
+        .get(format!("http://{addr}/share/{id}/media/clip.mp4"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(media.status(), 200);
+    assert_eq!(media.headers().get("content-type").unwrap(), "video/mp4");
+    assert_eq!(media.headers().get("accept-ranges").unwrap(), "bytes");
+    assert_eq!(media.bytes().await.unwrap().as_ref(), b"0123456789");
+
+    let audio = client
+        .get(format!("http://{addr}/share/{id}/media/voice.mp3"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(audio.status(), 200);
+    assert_eq!(audio.headers().get("content-type").unwrap(), "audio/mpeg");
+    let img = client
+        .get(format!("http://{addr}/share/{id}/media/pic.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(img.headers().get("content-type").unwrap(), "image/png");
+
+    // Range request (what <video> seeking sends): 206 + exact slice.
+    let partial = client
+        .get(format!("http://{addr}/share/{id}/media/clip.mp4"))
+        .header("Range", "bytes=2-5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(partial.status(), 206);
+    assert_eq!(
+        partial.headers().get("content-range").unwrap(),
+        "bytes 2-5/10"
+    );
+    assert_eq!(partial.headers().get("content-length").unwrap(), "4");
+    assert_eq!(partial.bytes().await.unwrap().as_ref(), b"2345");
+
+    // Unsatisfiable range → 416.
+    let bad = client
+        .get(format!("http://{addr}/share/{id}/media/clip.mp4"))
+        .header("Range", "bytes=50-60")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 416);
+
+    // Unreferenced uploads and path tricks are not reachable through the share.
+    for name in ["secret.png", "..%2F..%2Fmeta.json", "nope.mp4"] {
+        let resp = client
+            .get(format!("http://{addr}/share/{id}/media/{name}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "{name} must not be served");
+    }
+
+    // Revoking the share kills the media route too.
+    client
+        .delete(format!("{base}/sessions/{sid}/share"))
+        .send()
+        .await
+        .unwrap();
+    let gone = client
+        .get(format!("http://{addr}/share/{id}/media/clip.mp4"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), 404);
 }
 
 #[tokio::test]

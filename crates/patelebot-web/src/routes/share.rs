@@ -27,13 +27,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::{
     extract::{Path as AxPath, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Extension, Json,
 };
 use chrono::Utc;
 use patelebot_harness::execution::session_meta::read_session_meta;
-use patelebot_harness::execution::turns_mirror::{chat_dir, read_all_turns, TurnRecord};
+use patelebot_harness::execution::turns_mirror::{
+    chat_dir, read_all_turns, AttachmentRef, AttachmentRefKind, TurnRecord,
+};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -454,10 +456,16 @@ pub(crate) async fn retitle_shares_for_sid(app: &AppState, sid: &str, title: &st
 
 // ── public page ──────────────────────────────────────────────────────────────
 
-/// Routes reachable WITHOUT a login: the shared reading page only. Merged
-/// outside `auth_layer` in `lib::router_with_state`.
+/// Routes reachable WITHOUT a login: the shared reading page + its media
+/// (`/share/{id}/media/{name}`). Merged outside `auth_layer` in
+/// `lib::router_with_state`.
 pub fn public_router() -> axum::Router<AppState> {
-    axum::Router::new().route("/share/{id}", axum::routing::get(handle_public_share))
+    axum::Router::new()
+        .route("/share/{id}", axum::routing::get(handle_public_share))
+        .route(
+            "/share/{id}/media/{name}",
+            axum::routing::get(handle_public_share_media),
+        )
 }
 
 fn html_security_headers() -> [(header::HeaderName, HeaderValue); 5] {
@@ -465,7 +473,7 @@ fn html_security_headers() -> [(header::HeaderName, HeaderValue); 5] {
         (
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
-                "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+                "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self'; base-uri 'none'; form-action 'none'",
             ),
         ),
         (
@@ -521,6 +529,53 @@ async fn handle_public_share(State(app): State<AppState>, AxPath(id): AxPath<Str
     html_response(StatusCode::OK, render_share_page(&record, &turns))
 }
 
+/// `GET /share/{id}/media/{name}` (no auth) — stream one attachment that
+/// belongs to the shared chat, with single HTTP `Range` support so video and
+/// audio players can seek. Reachable only while the share exists AND the
+/// attachment is referenced by one of the shared chat's turns (this is not a
+/// general window onto the project's uploads directory). Browser-safe media
+/// is served inline; anything else downloads.
+async fn handle_public_share_media(
+    State(app): State<AppState>,
+    AxPath((id, name)): AxPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let missing = || (StatusCode::NOT_FOUND, "not found").into_response();
+    let id = id.trim().to_ascii_lowercase();
+    if id.is_empty() || id.len() > CUSTOM_SHARE_ID_MAX || !id.chars().all(is_share_id_char) {
+        return missing();
+    }
+    let registry = load_registry(&registry_path(&app.paths));
+    let Some(record) = registry.shares.get(&id).cloned() else {
+        return missing();
+    };
+    let project_dir = PathBuf::from(&record.project_dir);
+    if !chat_dir(&project_dir, &record.sid).is_dir() {
+        return missing();
+    }
+    let turns = read_all_turns(&project_dir, &record.sid).unwrap_or_default();
+    let referenced = turns
+        .iter()
+        .flat_map(|turn| turn.attachments.iter())
+        .any(|attachment| attachment.id == name);
+    if !referenced {
+        return missing();
+    }
+    let candidate = patelebot_im::transport::project_uploads_dir(&project_dir).join(&name);
+    let path = match super::uploads::canonical_project_upload(&project_dir, &candidate) {
+        Ok(path) => path,
+        Err(_) => return missing(),
+    };
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    crate::routes::media::serve_file(
+        &path,
+        crate::routes::media::inline_media_content_type(&path),
+        range,
+        "public, max-age=300",
+    )
+    .await
+}
+
 /// Escape text for HTML element content / attributes.
 pub fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 16);
@@ -552,11 +607,97 @@ body{font:16px/1.7 -apple-system,BlinkMacSystemFont,\"Segoe UI\",\"PingFang SC\"
 .msg.user{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px 16px}\
 .msg.user .body{font-size:15.5px}\
 .foot{margin-top:44px;padding-top:16px;border-top:1px solid var(--border);color:var(--muted);font-size:12px}\
-.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:24px;text-align:center}";
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:24px;text-align:center}\
+.atts{display:flex;flex-direction:column;gap:12px;margin-top:12px}\
+.att{margin:0;display:flex;flex-direction:column;gap:6px}\
+.att figcaption{font-size:12px;color:var(--muted);word-break:break-all}\
+.att video{display:block;width:100%;max-height:520px;border-radius:10px;background:#000}\
+.att audio{width:100%}\
+.att-image{display:inline-block;max-width:100%}\
+.att-image img{display:block;max-width:100%;max-height:520px;border:1px solid var(--border);border-radius:10px;background:var(--card);object-fit:contain}\
+.att-file{display:inline-flex;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--card);color:var(--text);text-decoration:none;font-size:14px;word-break:break-all}\
+.att-file span{color:var(--muted);font-size:12px;white-space:nowrap}";
+
+/// Percent-encode one path segment for a same-origin media URL.
+fn percent_encode_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn human_size(size: u64) -> String {
+    if size < 1024 {
+        format!("{size} B")
+    } else if size < 1024 * 1024 {
+        format!("{:.1} KB", size as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Render one turn's attachments for the share page: images inline, audio and
+/// video as native players (same-origin `/share/{id}/media/...`), anything
+/// else as a download link. Only the attachment id is ever put into the URL —
+/// never a filesystem path or external host.
+fn render_share_attachments(share_id: &str, attachments: &[AttachmentRef]) -> String {
+    if attachments.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<div class=\"atts\">");
+    for attachment in attachments {
+        let url = format!(
+            "/share/{}/media/{}",
+            share_id,
+            percent_encode_segment(&attachment.id)
+        );
+        let name = escape_html(&attachment.name);
+        let size = human_size(attachment.size);
+        let is_image_ref = attachment.kind == AttachmentRefKind::Image;
+        let content_type = crate::routes::media::inline_media_content_type(Path::new(
+            &attachment.id,
+        ))
+        .or_else(|| crate::routes::media::inline_media_content_type(Path::new(&attachment.name)));
+        match content_type {
+            Some(ct) if ct.starts_with("image/") || is_image_ref => {
+                out.push_str(&format!(
+                    "<figure class=\"att\"><figcaption>{name} · {size}</figcaption>\
+                     <a class=\"att-image\" href=\"{url}\" target=\"_blank\" rel=\"noopener\">\
+                     <img loading=\"lazy\" src=\"{url}\" alt=\"{name}\"></a></figure>"
+                ));
+            }
+            Some(ct) if ct.starts_with("audio/") => {
+                out.push_str(&format!(
+                    "<figure class=\"att\"><figcaption>{name} · {size}</figcaption>\
+                     <audio controls preload=\"metadata\" src=\"{url}\"></audio></figure>"
+                ));
+            }
+            Some(ct) if ct.starts_with("video/") => {
+                out.push_str(&format!(
+                    "<figure class=\"att\"><figcaption>{name} · {size}</figcaption>\
+                     <video controls playsinline preload=\"metadata\" src=\"{url}\"></video></figure>"
+                ));
+            }
+            _ => {
+                out.push_str(&format!(
+                    "<a class=\"att-file\" href=\"{url}\" download=\"{name}\">📎 {name} <span>{size}</span></a>"
+                ));
+            }
+        }
+    }
+    out.push_str("</div>");
+    out
+}
 
 /// Render the shared page for one chat. Pure (registry record + turns in,
-/// HTML out) so it is unit-testable: only user/assistant text is emitted —
-/// tool calls, thinking/step records, status, usage and errors are dropped.
+/// HTML out) so it is unit-testable: only user/assistant text and attachment
+/// media/links are emitted — tool calls, thinking/step records, status, usage
+/// and errors are dropped.
 pub fn render_share_page(record: &ShareRecord, turns: &[TurnRecord]) -> String {
     let mut messages = String::new();
     let mut count = 0usize;
@@ -571,10 +712,15 @@ pub fn render_share_page(record: &ShareRecord, turns: &[TurnRecord]) -> String {
             count += 1;
         }
         let assistant = turn.assistant.trim();
-        if !assistant.is_empty() {
-            messages.push_str("<article class=\"msg assistant\"><div class=\"who\">助手</div><div class=\"body\">");
-            messages.push_str(&escape_html(assistant));
-            messages.push_str("</div></article>\n");
+        if !assistant.is_empty() || !turn.attachments.is_empty() {
+            messages.push_str("<article class=\"msg assistant\"><div class=\"who\">助手</div>");
+            if !assistant.is_empty() {
+                messages.push_str("<div class=\"body\">");
+                messages.push_str(&escape_html(assistant));
+                messages.push_str("</div>");
+            }
+            messages.push_str(&render_share_attachments(&record.id, &turn.attachments));
+            messages.push_str("</article>\n");
             count += 1;
         }
     }
@@ -596,7 +742,7 @@ pub fn render_share_page(record: &ShareRecord, turns: &[TurnRecord]) -> String {
 <title>{title} · patelebot 分享</title>\n<style>{BASE_CSS}</style>\n</head>\n<body>\n\
 <main class=\"page\">\n<header class=\"head\">\n<h1>{title}</h1>\n\
 <p class=\"meta\">{count} 条消息 · 分享于 {date}</p>\n</header>\n{body}\n\
-<footer class=\"foot\">由 patelebot 分享 · 只读页面，仅包含对话正文（不含思考过程与工具调用）</footer>\n\
+<footer class=\"foot\">由 patelebot 分享 · 只读页面，仅包含对话正文与媒体文件（不含思考过程与工具调用）</footer>\n\
 </main>\n</body>\n</html>\n",
         title = escape_html(title),
         count = count,
@@ -731,6 +877,76 @@ mod tests {
         assert!(!html.contains("<script"));
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
+    }
+
+    #[test]
+    fn shared_page_renders_images_players_and_file_links_from_attachments() {
+        let mut t = turn("看下这个", "好的");
+        t.attachments = vec![
+            AttachmentRef {
+                id: "1780-photo.png".into(),
+                name: "照片 <1>.png".into(),
+                kind: AttachmentRefKind::Image,
+                size: 2048,
+            },
+            AttachmentRef {
+                id: "1781-clip.mp4".into(),
+                name: "演示 clip.mp4".into(),
+                kind: AttachmentRefKind::File,
+                size: 3 * 1024 * 1024,
+            },
+            AttachmentRef {
+                id: "1782-voice.mp3".into(),
+                name: "语音.mp3".into(),
+                kind: AttachmentRefKind::File,
+                size: 512,
+            },
+            AttachmentRef {
+                id: "1783-notes.pdf".into(),
+                name: "notes.pdf".into(),
+                kind: AttachmentRefKind::File,
+                size: 100,
+            },
+        ];
+        let html = render_share_page(&record(), &[t]);
+        // Image inline, through the same-origin public media route, labelled
+        // like the other attachments.
+        assert!(html.contains(
+            "<figcaption>照片 &lt;1&gt;.png · 2.0 KB</figcaption><a class=\"att-image\" href=\"/share/ab23cd/media/1780-photo.png\""
+        ));
+        assert!(html.contains(
+            "<img loading=\"lazy\" src=\"/share/ab23cd/media/1780-photo.png\" alt=\"照片 &lt;1&gt;.png\">"
+        ));
+        // Video + audio are native players with controls.
+        assert!(html.contains(
+            "<video controls playsinline preload=\"metadata\" src=\"/share/ab23cd/media/1781-clip.mp4\"></video>"
+        ));
+        assert!(html.contains(
+            "<audio controls preload=\"metadata\" src=\"/share/ab23cd/media/1782-voice.mp3\"></audio>"
+        ));
+        // Anything else stays a download link, never an inline embed.
+        assert!(html.contains(
+            "class=\"att-file\" href=\"/share/ab23cd/media/1783-notes.pdf\" download=\"notes.pdf\""
+        ));
+        assert!(html.contains("3.0 MB"));
+        assert!(html.contains("512 B"));
+        // No filesystem paths leak into media URLs.
+        assert!(!html.contains("/tmp/project"));
+    }
+
+    #[test]
+    fn attachment_only_turn_still_renders_and_ids_are_url_encoded() {
+        let mut t = turn("", "");
+        t.attachments = vec![AttachmentRef {
+            id: "clip a&b.mp4".into(),
+            name: "clip a&b.mp4".into(),
+            kind: AttachmentRefKind::File,
+            size: 10,
+        }];
+        let html = render_share_page(&record(), &[t]);
+        assert!(html.contains("1 条消息"));
+        assert!(html.contains("src=\"/share/ab23cd/media/clip%20a%26b.mp4\""));
+        assert!(!html.contains("clip a&b.mp4\"></video>"));
     }
 
     #[test]

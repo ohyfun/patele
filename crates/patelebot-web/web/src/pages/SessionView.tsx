@@ -41,6 +41,7 @@ import { ChatSettingsDialog } from "../components/ChatSettingsDialog";
 import { copyText } from "../lib/clipboard";
 import { toastBus } from "../lib/toastBus";
 import type { TurnAttachment } from "../lib/attachmentsApi";
+import { mediaKindFor } from "../lib/media";
 import { Markdown } from "../components/Markdown";
 import { StepInspector } from "../components/StepInspector";
 import {
@@ -232,17 +233,60 @@ function OutboundAttachments({
     <div className="outbound-attachments" data-testid="outbound-attachments">
       {attachments.map((attachment) => {
         const url = projectUploadUrl(project, attachment.id);
-        return attachment.kind === "image" ? (
-          <a
-            key={attachment.id}
-            className="outbound-attachment image"
-            href={url}
-            aria-label={attachment.name}
-          >
-            <img loading="lazy" src={url} alt={attachment.name} />
-            <span>{attachment.name}</span>
-          </a>
-        ) : (
+        const media = mediaKindFor(attachment.name, attachment.kind);
+        if (media === "image") {
+          return (
+            <a
+              key={attachment.id}
+              className="outbound-attachment image"
+              href={url}
+              aria-label={attachment.name}
+            >
+              <img loading="lazy" src={url} alt={attachment.name} />
+              <span>{attachment.name}</span>
+            </a>
+          );
+        }
+        if (media === "video") {
+          return (
+            <div
+              key={attachment.id}
+              className="outbound-attachment video"
+              data-testid="outbound-video"
+            >
+              <video
+                controls
+                playsInline
+                preload="metadata"
+                src={url}
+                aria-label={attachment.name}
+              />
+              <span>
+                {attachment.name} · {formatAttachmentSize(attachment.size)}
+              </span>
+            </div>
+          );
+        }
+        if (media === "audio") {
+          return (
+            <div
+              key={attachment.id}
+              className="outbound-attachment audio"
+              data-testid="outbound-audio"
+            >
+              <audio
+                controls
+                preload="metadata"
+                src={url}
+                aria-label={attachment.name}
+              />
+              <span>
+                {attachment.name} · {formatAttachmentSize(attachment.size)}
+              </span>
+            </div>
+          );
+        }
+        return (
           <a
             key={attachment.id}
             className="outbound-attachment file"

@@ -48,7 +48,9 @@ pub mod hosts;
 pub mod im_config;
 // V0.6.1 F139 — `POST /internal/hook/:kind[/:action]` daemon-side hook
 // dispatcher (replaces per-hook `patelebot internal hook ...` cold spawn).
+// Inline media allowlist + Range file serving (uploads route + public share media).
 pub mod internal_hook;
+pub mod media;
 // v0.8.9 Phase 2 — patelebot-hub plugin marketplace REST surface (global +
 // per-project catalog, body preview, install). The network face of
 // `patelebot_im::hub`; merged into the `/api/v1` OpenApiRouter (auto auth-gated).

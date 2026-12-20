@@ -867,6 +867,15 @@ html.dark .dot.off { background: #4b4e57; }
 }
 .outbound-attachment.file small { color: var(--text-faint); font-family: var(--font-mono); }
 .outbound-attachment:hover { color: var(--text); }
+/* Inline audio / video players for media attachments (served by the daemon
+   with Range support so they play and seek). */
+.outbound-attachment.video video {
+  display: block; max-width: min(100%, 420px); max-height: 320px;
+  border: 1px solid var(--border); border-radius: 10px; background: #000;
+}
+.outbound-attachment.audio audio { display: block; width: min(100%, 340px); }
+.outbound-attachment.video span,
+.outbound-attachment.audio span { font-size: 12px; color: var(--text-muted); word-break: break-all; }
 .bubble .cursor { display: inline-block; width: 7px; height: 15px; background: var(--ink); vertical-align: -2px; animation: blink 1s steps(1) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 .conv-composer-wrap { padding: 0 28px 20px; }
