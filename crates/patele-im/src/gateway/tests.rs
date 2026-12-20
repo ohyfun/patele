@@ -21094,4 +21094,40 @@ async fn history_lists_workspace_and_adopts_pi_native_sessions_once() {
         "the second listing does not re-import: {second:?}"
     );
     assert_eq!(second[0].sid, meta.sid);
+
+    let turns =
+        patele_harness::execution::turns_mirror::read_all_turns(&workspace_dir, &meta.sid).unwrap();
+    assert_eq!(
+        turns.len(),
+        1,
+        "adopted Pi transcript is mirrored into turns.jsonl"
+    );
+    assert_eq!(turns[0].user, "existing pi work");
+    assert_eq!(turns[0].assistant, "done");
+
+    // Simulate an already-adopted older session (e.g. s20) whose turns.jsonl
+    // was never backfilled: the next listing must rebuild it from Pi's file
+    // instead of leaving the web transcript blank.
+    std::fs::remove_file(patele_harness::execution::turns_mirror::turns_jsonl_path(
+        &workspace_dir,
+        &meta.sid,
+    ))
+    .unwrap();
+    let previous = std::env::var("PI_CODING_AGENT_DIR").ok();
+    std::env::set_var("PI_CODING_AGENT_DIR", &pi_root);
+    let third = gateway.list_history_sessions("demo");
+    match previous {
+        Some(value) => std::env::set_var("PI_CODING_AGENT_DIR", value),
+        None => std::env::remove_var("PI_CODING_AGENT_DIR"),
+    }
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].sid, meta.sid);
+    let backfilled =
+        patele_harness::execution::turns_mirror::read_all_turns(&workspace_dir, &meta.sid).unwrap();
+    assert_eq!(
+        backfilled.len(),
+        1,
+        "empty adopted transcript is backfilled"
+    );
+    assert_eq!(backfilled[0].user, "existing pi work");
 }

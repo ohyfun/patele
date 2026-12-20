@@ -6,7 +6,7 @@
 //! sessions created directly by `pi`; patele lists and adopts them so the web
 //! rail mirrors `pi /resume` for that directory.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -145,6 +145,146 @@ pub fn list_pi_sessions_in(sessions_root: &Path, cwd: &Path) -> Vec<PiSessionFil
             .then_with(|| b.id.cmp(&a.id))
     });
     out
+}
+
+/// One imported conversation turn reconstructed from Pi's transcript tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiTranscriptTurn {
+    pub user: String,
+    pub assistant: String,
+    pub ts: DateTime<Utc>,
+}
+
+/// Reconstruct the active-branch conversation turns from a Pi JSONL file.
+///
+/// Pi stores entries as a tree (`id`/`parentId`); the active branch is the
+/// chain from the last entry back to its root. Tool-result/thinking entries are
+/// ignored — only user/assistant text is mirrored into patele's transcript.
+pub fn pi_session_turns(path: &Path) -> Vec<PiTranscriptTurn> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut entries: Vec<Value> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut last_id: Option<String> = None;
+    for line in reader.lines().map_while(Result::ok) {
+        let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) == Some("session") {
+            continue;
+        }
+        let idx = entries.len();
+        if let Some(id) = value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            by_id.insert(id.to_string(), idx);
+            last_id = Some(id.to_string());
+        }
+        entries.push(value);
+    }
+    // Active branch: last entry -> parentId -> ... -> root. Legacy linear
+    // files (or hand-written fixtures) may omit parentId entirely; in that
+    // case fall back to file order rather than keeping only the last entry.
+    let active: Vec<Value> = if let Some(mut cursor) = last_id {
+        let leaf_has_parent = by_id
+            .get(&cursor)
+            .and_then(|&idx| entries[idx].get("parentId"))
+            .and_then(Value::as_str)
+            .is_some_and(|parent| !parent.is_empty());
+        if !leaf_has_parent && entries.len() > 1 {
+            entries
+        } else {
+            let mut chain = Vec::new();
+            let mut guard = 0usize;
+            loop {
+                guard += 1;
+                if guard > entries.len() + 1 {
+                    break;
+                }
+                let Some(&idx) = by_id.get(&cursor) else {
+                    break;
+                };
+                let entry = &entries[idx];
+                chain.push(entry.clone());
+                match entry.get("parentId").and_then(Value::as_str) {
+                    Some(parent) if !parent.is_empty() => cursor = parent.to_string(),
+                    _ => break,
+                }
+            }
+            chain.reverse();
+            if chain.is_empty() || (chain.len() == 1 && entries.len() > 1) {
+                entries
+            } else {
+                chain
+            }
+        }
+    } else {
+        entries
+    };
+
+    let mut turns: Vec<PiTranscriptTurn> = Vec::new();
+    let mut current: Option<PiTranscriptTurn> = None;
+    for entry in active {
+        if entry.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let Some(message) = entry.get("message") else {
+            continue;
+        };
+        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let text = content_text(message.get("content"));
+        let ts = parse_timestamp(entry.get("timestamp"))
+            .or_else(|| {
+                message
+                    .get("timestamp")
+                    .and_then(Value::as_i64)
+                    .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
+            })
+            .unwrap_or_else(Utc::now);
+        if role == "user" {
+            if let Some(done) = current.take() {
+                if !done.user.trim().is_empty() || !done.assistant.trim().is_empty() {
+                    turns.push(done);
+                }
+            }
+            if !text.trim().is_empty() {
+                current = Some(PiTranscriptTurn {
+                    user: text,
+                    assistant: String::new(),
+                    ts,
+                });
+            }
+        } else if !text.trim().is_empty() {
+            match current.as_mut() {
+                Some(turn) => {
+                    if !turn.assistant.is_empty() {
+                        turn.assistant.push_str("\n\n");
+                    }
+                    turn.assistant.push_str(&text);
+                }
+                None => {
+                    current = Some(PiTranscriptTurn {
+                        user: String::new(),
+                        assistant: text,
+                        ts,
+                    });
+                }
+            }
+        }
+    }
+    if let Some(done) = current {
+        if !done.user.trim().is_empty() || !done.assistant.trim().is_empty() {
+            turns.push(done);
+        }
+    }
+    turns
 }
 
 /// Parse one Pi JSONL transcript into the listing metadata. Corrupt lines and
@@ -342,6 +482,35 @@ mod tests {
         );
         assert_eq!(parsed.created_at, "2026-01-01T10:00:00+00:00");
         assert_eq!(parsed.last_active, "2026-01-01T10:00:04+00:00");
+    }
+
+    #[test]
+    fn reconstructs_user_assistant_text_turns_from_active_branch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("t.jsonl");
+        let lines = [
+            serde_json::json!({"type":"session","version":3,"id":"sid","timestamp":"2026-01-01T10:00:00Z","cwd":"/work/demo"}),
+            serde_json::json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T10:00:01Z","message":{"role":"user","content":"first question"}}),
+            serde_json::json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T10:00:02Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"first answer"}]}}),
+            serde_json::json!({"type":"message","id":"t1","parentId":"a1","timestamp":"2026-01-01T10:00:03Z","message":{"role":"toolResult","content":[{"type":"text","text":"tool output"}]}}),
+            serde_json::json!({"type":"message","id":"u2","parentId":"t1","timestamp":"2026-01-01T10:00:04Z","message":{"role":"user","content":"second question"}}),
+            serde_json::json!({"type":"message","id":"a2","parentId":"u2","timestamp":"2026-01-01T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"second answer"}]}}),
+        ];
+        std::fs::write(
+            &path,
+            lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let turns = pi_session_turns(&path);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].user, "first question");
+        assert_eq!(turns[0].assistant, "first answer");
+        assert_eq!(turns[1].user, "second question");
+        assert_eq!(turns[1].assistant, "second answer");
     }
 
     #[test]

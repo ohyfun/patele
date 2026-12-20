@@ -3684,6 +3684,16 @@ fn append_next_hint(reply: &mut String, hint: &str) {
     reply.push_str(hint);
 }
 
+fn read_pi_sidecar(cwd: &Path, sid: &str) -> Option<serde_json::Value> {
+    let sidecar_path = cwd
+        .join(".patele")
+        .join("chat")
+        .join(sid)
+        .join("pi-state.json");
+    let raw = std::fs::read_to_string(sidecar_path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
 /// Pi session files / ids already represented by patele metadata or sidecars.
 fn known_pi_sessions(cwd: &Path, metas: &[SessionMeta]) -> (HashSet<PathBuf>, HashSet<String>) {
     let mut files = HashSet::new();
@@ -3722,6 +3732,64 @@ fn known_pi_sessions(cwd: &Path, metas: &[SessionMeta]) -> (HashSet<PathBuf>, Ha
         }
     }
     (files, ids)
+}
+
+/// Backfill `turns.jsonl` for an adopted Pi native session whose patele chat
+/// directory has no mirrored transcript yet (older adopted sessions such as
+/// s20 were listed/resumed with an empty turns.jsonl). Never overwrites an
+/// existing transcript.
+fn ensure_adopted_turns(cwd: &Path, sid: &str, meta: &SessionMeta) {
+    let turns_path = patele_harness::execution::turns_mirror::turns_jsonl_path(cwd, sid);
+    if turns_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        return;
+    }
+    let Some(value) = read_pi_sidecar(cwd, sid) else {
+        return;
+    };
+    let pi_id = value
+        .get("sessionId")
+        .or_else(|| value.get("session_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let external = meta.origin == SessionOrigin::Adopted || pi_id != format!("patele-{sid}");
+    if !external {
+        return;
+    }
+    let Some(session_file) = value
+        .get("sessionFile")
+        .or_else(|| value.get("session_file"))
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+    else {
+        return;
+    };
+    for (idx, turn) in patele_harness::execution::pi_sessions::pi_session_turns(&session_file)
+        .into_iter()
+        .enumerate()
+    {
+        let record = patele_harness::execution::turns_mirror::TurnRecord {
+            turn_id: format!("{sid}-pi-import-{idx}"),
+            exec_turn_id: None,
+            continues_exec_turn: None,
+            ts: turn.ts,
+            vendor: "pi".to_string(),
+            role: meta.role.clone(),
+            user: turn.user,
+            assistant: turn.assistant,
+            conclusion: None,
+            usage: serde_json::Value::Null,
+            status: None,
+            tool_calls: Vec::new(),
+            attachments: Vec::new(),
+            outcome: None,
+            error_kind: None,
+            error: None,
+        };
+        if let Err(err) = patele_harness::execution::turns_mirror::append_turn(cwd, sid, &record) {
+            tracing::warn!(%sid, %err, "could not import Pi transcript into turns.jsonl");
+            break;
+        }
+    }
 }
 
 fn deleted_pi_sessions_path(cwd: &Path) -> PathBuf {
@@ -14003,6 +14071,9 @@ impl Gateway {
         }
 
         for meta in &metas {
+            if !live_sids.contains(&meta.sid) {
+                ensure_adopted_turns(&cwd, &meta.sid, meta);
+            }
             self.session_catalog.insert(&cwd, meta);
         }
         metas.retain(|m| !live_sids.contains(&m.sid));
@@ -14125,6 +14196,7 @@ impl Gateway {
         }
         // Find which project this session belongs to.
         let (slug, cwd, meta) = self.find_meta_for_sid(sid)?;
+        ensure_adopted_turns(&cwd, sid, &meta);
         // ACL: the web caller is authorised for a SPECIFIC project (the URL
         // slug). `find_meta_for_sid` resolves the sid across ALL projects, so
         // without this guard a tenant authorised for project A could resume a
