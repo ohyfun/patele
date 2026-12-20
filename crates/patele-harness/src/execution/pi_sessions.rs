@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
 
@@ -147,19 +148,42 @@ pub fn list_pi_sessions_in(sessions_root: &Path, cwd: &Path) -> Vec<PiSessionFil
     out
 }
 
+/// Whether an imported Pi attachment is an inline image or a file-path call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PiAttachmentKind {
+    Image,
+    File,
+}
+
+/// One piece of media referenced by a reconstructed Pi transcript turn.
+///
+/// Inline Pi image blocks already carry decoded bytes; `chat_send_file` tool
+/// calls carry the agent-supplied source path and are matched to the copy the
+/// live turn staged into `.patele/uploads/` (or restaged on import).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiTranscriptAttachment {
+    pub name: String,
+    pub bytes: Option<Vec<u8>>,
+    pub source_path: Option<PathBuf>,
+    pub kind: PiAttachmentKind,
+    pub ts: DateTime<Utc>,
+}
+
 /// One imported conversation turn reconstructed from Pi's transcript tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PiTranscriptTurn {
     pub user: String,
     pub assistant: String,
     pub ts: DateTime<Utc>,
+    pub attachments: Vec<PiTranscriptAttachment>,
 }
 
 /// Reconstruct the active-branch conversation turns from a Pi JSONL file.
 ///
 /// Pi stores entries as a tree (`id`/`parentId`); the active branch is the
-/// chain from the last entry back to its root. Tool-result/thinking entries are
-/// ignored — only user/assistant text is mirrored into patele's transcript.
+/// chain from the last entry back to its root. User/assistant text, inline
+/// image blocks, and `chat_send_file` calls are mirrored into patele's
+/// transcript so re-imported sessions keep their text and media.
 pub fn pi_session_turns(path: &Path) -> Vec<PiTranscriptTurn> {
     let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
@@ -228,6 +252,7 @@ pub fn pi_session_turns(path: &Path) -> Vec<PiTranscriptTurn> {
 
     let mut turns: Vec<PiTranscriptTurn> = Vec::new();
     let mut current: Option<PiTranscriptTurn> = None;
+    let mut image_seq = 0usize;
     for entry in active {
         if entry.get("type").and_then(Value::as_str) != Some("message") {
             continue;
@@ -236,10 +261,9 @@ pub fn pi_session_turns(path: &Path) -> Vec<PiTranscriptTurn> {
             continue;
         };
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-        if role != "user" && role != "assistant" {
+        if role != "user" && role != "assistant" && role != "toolResult" && role != "tool" {
             continue;
         }
-        let text = content_text(message.get("content"));
         let ts = parse_timestamp(entry.get("timestamp"))
             .or_else(|| {
                 message
@@ -248,43 +272,63 @@ pub fn pi_session_turns(path: &Path) -> Vec<PiTranscriptTurn> {
                     .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
             })
             .unwrap_or_else(Utc::now);
+        let mut attachments = Vec::new();
+        let text =
+            content_text_and_media(message.get("content"), ts, &mut attachments, &mut image_seq);
         if role == "user" {
             if let Some(done) = current.take() {
-                if !done.user.trim().is_empty() || !done.assistant.trim().is_empty() {
+                if has_turn_content(&done) {
                     turns.push(done);
                 }
             }
-            if !text.trim().is_empty() {
+            if !text.trim().is_empty() || !attachments.is_empty() {
                 current = Some(PiTranscriptTurn {
                     user: text,
                     assistant: String::new(),
                     ts,
+                    attachments,
                 });
             }
-        } else if !text.trim().is_empty() {
-            match current.as_mut() {
-                Some(turn) => {
-                    if !turn.assistant.is_empty() {
-                        turn.assistant.push_str("\n\n");
+        } else if role == "assistant" {
+            if !text.trim().is_empty() || !attachments.is_empty() {
+                match current.as_mut() {
+                    Some(turn) => {
+                        if !text.trim().is_empty() {
+                            if !turn.assistant.is_empty() {
+                                turn.assistant.push_str("\n\n");
+                            }
+                            turn.assistant.push_str(&text);
+                        }
+                        turn.attachments.extend(attachments);
                     }
-                    turn.assistant.push_str(&text);
+                    None => {
+                        current = Some(PiTranscriptTurn {
+                            user: String::new(),
+                            assistant: text,
+                            ts,
+                            attachments,
+                        });
+                    }
                 }
-                None => {
-                    current = Some(PiTranscriptTurn {
-                        user: String::new(),
-                        assistant: text,
-                        ts,
-                    });
-                }
+            }
+        } else if !attachments.is_empty() {
+            if let Some(turn) = current.as_mut() {
+                turn.attachments.extend(attachments);
             }
         }
     }
     if let Some(done) = current {
-        if !done.user.trim().is_empty() || !done.assistant.trim().is_empty() {
+        if has_turn_content(&done) {
             turns.push(done);
         }
     }
     turns
+}
+
+fn has_turn_content(turn: &PiTranscriptTurn) -> bool {
+    !turn.user.trim().is_empty()
+        || !turn.assistant.trim().is_empty()
+        || !turn.attachments.is_empty()
 }
 
 /// Parse one Pi JSONL transcript into the listing metadata. Corrupt lines and
@@ -440,6 +484,186 @@ fn content_text(content: Option<&Value>) -> String {
     }
 }
 
+fn content_text_and_media(
+    content: Option<&Value>,
+    ts: DateTime<Utc>,
+    attachments: &mut Vec<PiTranscriptAttachment>,
+    image_seq: &mut usize,
+) -> String {
+    let Some(content) = content else {
+        return String::new();
+    };
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => {
+            let mut texts = Vec::new();
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(text) = block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            texts.push(text.to_string());
+                        }
+                    }
+                    Some("image") => {
+                        if let Some(attachment) = inline_image_attachment(block, ts, image_seq) {
+                            attachments.push(attachment);
+                        }
+                    }
+                    Some("toolCall") | Some("tool_use") | Some("toolUse") => {
+                        if let Some(attachment) = chat_send_file_attachment(block, ts) {
+                            attachments.push(attachment);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            texts.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+fn inline_image_attachment(
+    block: &Value,
+    ts: DateTime<Utc>,
+    image_seq: &mut usize,
+) -> Option<PiTranscriptAttachment> {
+    let (raw_data, mime) = inline_image_data(block)?;
+    let cleaned: String = raw_data
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .collect();
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    let bytes = STANDARD
+        .decode(&cleaned)
+        .or_else(|_| STANDARD_NO_PAD.decode(&cleaned))
+        .or_else(|_| URL_SAFE.decode(&cleaned))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(&cleaned))
+        .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let ext = image_extension(&mime)?;
+    *image_seq += 1;
+    Some(PiTranscriptAttachment {
+        name: format!("image-{}.{}", *image_seq, ext),
+        bytes: Some(bytes),
+        source_path: None,
+        kind: PiAttachmentKind::Image,
+        ts,
+    })
+}
+
+fn inline_image_data(block: &Value) -> Option<(String, String)> {
+    let (data, mime) = if let Some(data) = block.get("data").and_then(Value::as_str) {
+        let mime = block
+            .get("mimeType")
+            .or_else(|| block.get("mime_type"))
+            .or_else(|| block.get("mediaType"))
+            .or_else(|| block.get("media_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("image/png");
+        (data.to_string(), mime.to_string())
+    } else {
+        let source = block.get("source")?;
+        let data = source.get("data").and_then(Value::as_str)?;
+        let mime = source
+            .get("media_type")
+            .or_else(|| source.get("mediaType"))
+            .or_else(|| source.get("mime_type"))
+            .or_else(|| source.get("mimeType"))
+            .and_then(Value::as_str)
+            .unwrap_or("image/png");
+        (data.to_string(), mime.to_string())
+    };
+    if let Some(rest) = data.strip_prefix("data:") {
+        if let Some((meta, payload)) = rest.split_once(',') {
+            let declared = meta.split(';').next().unwrap_or("").trim();
+            let mime = if declared.contains('/') {
+                declared.to_string()
+            } else {
+                mime
+            };
+            return Some((payload.to_string(), mime));
+        }
+    }
+    Some((data, mime))
+}
+
+fn image_extension(mime: &str) -> Option<&'static str> {
+    let normalized = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    match normalized.as_str() {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "image/bmp" | "image/x-ms-bmp" => Some("bmp"),
+        _ => None,
+    }
+}
+
+fn chat_send_file_attachment(block: &Value, ts: DateTime<Utc>) -> Option<PiTranscriptAttachment> {
+    let tool_name = block
+        .get("name")
+        .or_else(|| block.get("toolName"))
+        .or_else(|| block.get("tool_name"))
+        .and_then(Value::as_str)?;
+    if !tool_name.ends_with("chat_send_file") {
+        return None;
+    }
+    let raw_args = block
+        .get("arguments")
+        .or_else(|| block.get("args"))
+        .or_else(|| block.get("input"))?;
+    let args = if let Some(raw) = raw_args.as_str() {
+        serde_json::from_str::<Value>(raw).ok()?
+    } else {
+        raw_args.clone()
+    };
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty())?;
+    let source_path = PathBuf::from(path);
+    let name = source_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("file")
+        .to_string();
+    let kind = match args.get("kind").and_then(Value::as_str) {
+        Some("photo") => PiAttachmentKind::Image,
+        Some("document") => PiAttachmentKind::File,
+        _ => {
+            let lower = path.to_ascii_lowercase();
+            if [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
+                .iter()
+                .any(|ext| lower.ends_with(ext))
+            {
+                PiAttachmentKind::Image
+            } else {
+                PiAttachmentKind::File
+            }
+        }
+    };
+    Some(PiTranscriptAttachment {
+        name,
+        bytes: None,
+        source_path: Some(source_path),
+        kind,
+        ts,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,6 +735,49 @@ mod tests {
         assert_eq!(turns[0].assistant, "first answer");
         assert_eq!(turns[1].user, "second question");
         assert_eq!(turns[1].assistant, "second answer");
+    }
+
+    #[test]
+    fn reconstructs_inline_images_and_chat_send_file_attachments() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("media.jsonl");
+        let png = base64::engine::general_purpose::STANDARD.encode(b"png-bytes");
+        let jpeg = base64::engine::general_purpose::STANDARD.encode(b"jpeg-bytes");
+        let lines = [
+            serde_json::json!({"type":"session","version":3,"id":"sid","timestamp":"2026-01-01T10:00:00Z","cwd":"/work/demo"}),
+            serde_json::json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T10:00:01.123Z","message":{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","data":png,"mimeType":"image/png"}]}}),
+            serde_json::json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T10:00:02Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"patele_chat_send_file","arguments":{"path":"/work/out/chart.png","caption":"chart"}},{"type":"text","text":"sent"}]}}),
+            serde_json::json!({"type":"message","id":"t1","parentId":"a1","timestamp":"2026-01-01T10:00:03Z","message":{"role":"toolResult","content":[{"type":"text","text":"delivered"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":jpeg}}]}}),
+        ];
+        std::fs::write(
+            &path,
+            lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let turns = pi_session_turns(&path);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].user, "look");
+        assert_eq!(turns[0].assistant, "sent");
+        assert_eq!(turns[0].attachments.len(), 3);
+        assert_eq!(turns[0].attachments[0].name, "image-1.png");
+        assert_eq!(
+            turns[0].attachments[0].bytes.as_deref(),
+            Some(&b"png-bytes"[..])
+        );
+        assert_eq!(turns[0].attachments[1].name, "chart.png");
+        assert_eq!(
+            turns[0].attachments[1].source_path.as_deref(),
+            Some(std::path::Path::new("/work/out/chart.png"))
+        );
+        assert_eq!(turns[0].attachments[2].name, "image-2.jpg");
+        assert_eq!(
+            turns[0].attachments[2].bytes.as_deref(),
+            Some(&b"jpeg-bytes"[..])
+        );
     }
 
     #[test]

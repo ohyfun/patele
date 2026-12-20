@@ -3684,6 +3684,125 @@ fn append_next_hint(reply: &mut String, hint: &str) {
     reply.push_str(hint);
 }
 
+fn find_pi_upload(project_dir: &Path, name: &str, ts_millis: i64) -> Option<(String, u64)> {
+    let dir = crate::transport::project_uploads_dir(project_dir);
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(u64, String, u64)> = None;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        let Some((prefix, rest)) = file_name.split_once('-') else {
+            continue;
+        };
+        if prefix.is_empty() || !prefix.chars().all(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(millis) = prefix.parse::<i64>() else {
+            continue;
+        };
+        let matches = rest == name
+            || rest.strip_suffix(name).is_some_and(|head| {
+                head.strip_suffix('-').is_some_and(|bump| {
+                    !bump.is_empty() && bump.chars().all(|ch| ch.is_ascii_digit())
+                })
+            });
+        if !matches {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let distance = millis.abs_diff(ts_millis);
+        if best
+            .as_ref()
+            .is_none_or(|(best_distance, _, _)| distance < *best_distance)
+        {
+            best = Some((distance, file_name.to_string(), meta.len()));
+        }
+    }
+    best.map(|(_, id, size)| (id, size))
+}
+
+fn materialize_pi_attachment(
+    project_dir: &Path,
+    attachment: &patele_harness::execution::pi_sessions::PiTranscriptAttachment,
+) -> Option<patele_harness::execution::turns_mirror::AttachmentRef> {
+    use patele_harness::execution::pi_sessions::PiAttachmentKind;
+    use patele_harness::execution::turns_mirror::{AttachmentRef, AttachmentRefKind};
+
+    let kind = match attachment.kind {
+        PiAttachmentKind::Image => AttachmentRefKind::Image,
+        PiAttachmentKind::File => AttachmentRefKind::File,
+    };
+    let name = crate::transport::sanitize_attachment_name(&attachment.name);
+    let millis = attachment.ts.timestamp_millis();
+    let upload_dir = crate::transport::project_uploads_dir(project_dir);
+
+    if let Some(bytes) = attachment.bytes.as_deref() {
+        std::fs::create_dir_all(&upload_dir).ok()?;
+        let (staged, _) = crate::transport::next_project_upload_path(project_dir, &name, millis);
+        let staged_id = staged.file_name()?.to_str()?.to_string();
+        let tmp = staged.with_file_name(format!(".{staged_id}.{}.part", std::process::id()));
+        if std::fs::write(&tmp, bytes).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        if std::fs::rename(&tmp, &staged).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        return Some(AttachmentRef {
+            id: staged_id,
+            name,
+            kind,
+            size: bytes.len() as u64,
+        });
+    }
+
+    let source = attachment.source_path.as_deref()?;
+    if let Some((id, size)) = find_pi_upload(project_dir, &name, millis) {
+        return Some(AttachmentRef {
+            id,
+            name,
+            kind,
+            size,
+        });
+    }
+    let meta = std::fs::metadata(source).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    std::fs::create_dir_all(&upload_dir).ok()?;
+    let (staged, _) = crate::transport::next_project_upload_path(project_dir, &name, millis);
+    let staged_id = staged.file_name()?.to_str()?.to_string();
+    let tmp = staged.with_file_name(format!(".{staged_id}.{}.part", std::process::id()));
+    if std::fs::copy(source, &tmp).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    if std::fs::rename(&tmp, &staged).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    Some(AttachmentRef {
+        id: staged_id,
+        name,
+        kind,
+        size: meta.len(),
+    })
+}
+
+fn write_pi_import_marker(cwd: &Path, sid: &str) -> std::io::Result<()> {
+    let dir = patele_harness::execution::turns_mirror::chat_dir(cwd, sid);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("pi-import-v2"), b"v2\n")
+}
+
 fn read_pi_sidecar(cwd: &Path, sid: &str) -> Option<serde_json::Value> {
     let sidecar_path = cwd
         .join(".patele")
@@ -3736,12 +3855,28 @@ fn known_pi_sessions(cwd: &Path, metas: &[SessionMeta]) -> (HashSet<PathBuf>, Ha
 
 /// Backfill `turns.jsonl` for an adopted Pi native session whose patele chat
 /// directory has no mirrored transcript yet (older adopted sessions such as
-/// s20 were listed/resumed with an empty turns.jsonl). Never overwrites an
-/// existing transcript.
-fn ensure_adopted_turns(cwd: &Path, sid: &str, meta: &SessionMeta) {
+/// s20 were listed/resumed with an empty turns.jsonl), or upgrade a legacy
+/// text-only import created before media import existed. Never overwrites a
+/// transcript that contains live patele turns.
+pub fn ensure_adopted_turns(cwd: &Path, sid: &str, meta: &SessionMeta) {
     let turns_path = patele_harness::execution::turns_mirror::turns_jsonl_path(cwd, sid);
-    if turns_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-        return;
+    let marker_path =
+        patele_harness::execution::turns_mirror::chat_dir(cwd, sid).join("pi-import-v2");
+    let has_existing = turns_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
+    if has_existing {
+        if marker_path.exists() {
+            return;
+        }
+        let Ok(existing) = patele_harness::execution::turns_mirror::read_all_turns(cwd, sid) else {
+            return;
+        };
+        let import_only = !existing.is_empty()
+            && existing.iter().enumerate().all(|(idx, record)| {
+                record.vendor == "pi" && record.turn_id == format!("{sid}-pi-import-{idx}")
+            });
+        if !import_only {
+            return;
+        }
     }
     let Some(value) = read_pi_sidecar(cwd, sid) else {
         return;
@@ -3763,11 +3898,29 @@ fn ensure_adopted_turns(cwd: &Path, sid: &str, meta: &SessionMeta) {
     else {
         return;
     };
-    for (idx, turn) in patele_harness::execution::pi_sessions::pi_session_turns(&session_file)
-        .into_iter()
-        .enumerate()
-    {
-        let record = patele_harness::execution::turns_mirror::TurnRecord {
+    let imported = patele_harness::execution::pi_sessions::pi_session_turns(&session_file);
+    if has_existing && imported.is_empty() {
+        let _ = write_pi_import_marker(cwd, sid);
+        return;
+    }
+    let mut records = Vec::with_capacity(imported.len());
+    for (idx, turn) in imported.into_iter().enumerate() {
+        let attachments = turn
+            .attachments
+            .iter()
+            .filter_map(|attachment| {
+                let materialized = materialize_pi_attachment(cwd, attachment);
+                if materialized.is_none() {
+                    tracing::warn!(
+                        %sid,
+                        name = %attachment.name,
+                        "could not materialize imported Pi attachment"
+                    );
+                }
+                materialized
+            })
+            .collect::<Vec<_>>();
+        records.push(patele_harness::execution::turns_mirror::TurnRecord {
             turn_id: format!("{sid}-pi-import-{idx}"),
             exec_turn_id: None,
             continues_exec_turn: None,
@@ -3780,15 +3933,29 @@ fn ensure_adopted_turns(cwd: &Path, sid: &str, meta: &SessionMeta) {
             usage: serde_json::Value::Null,
             status: None,
             tool_calls: Vec::new(),
-            attachments: Vec::new(),
+            attachments,
             outcome: None,
             error_kind: None,
             error: None,
-        };
-        if let Err(err) = patele_harness::execution::turns_mirror::append_turn(cwd, sid, &record) {
-            tracing::warn!(%sid, %err, "could not import Pi transcript into turns.jsonl");
-            break;
+        });
+    }
+    if has_existing {
+        if let Err(err) = patele_harness::execution::turns_mirror::replace_turns(cwd, sid, &records)
+        {
+            tracing::warn!(%sid, %err, "could not upgrade imported Pi transcript");
+            return;
         }
+    } else {
+        for record in &records {
+            if let Err(err) = patele_harness::execution::turns_mirror::append_turn(cwd, sid, record)
+            {
+                tracing::warn!(%sid, %err, "could not import Pi transcript into turns.jsonl");
+                return;
+            }
+        }
+    }
+    if let Err(err) = write_pi_import_marker(cwd, sid) {
+        tracing::warn!(%sid, %err, "could not write Pi import marker");
     }
 }
 

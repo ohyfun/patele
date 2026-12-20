@@ -525,6 +525,9 @@ async fn handle_public_share(State(app): State<AppState>, AxPath(id): AxPath<Str
     if !chat_dir(&project_dir, &record.sid).is_dir() {
         return not_found_page();
     }
+    if let Ok(meta) = read_session_meta(&project_dir, &record.sid) {
+        patele_im::gateway::ensure_adopted_turns(&project_dir, &record.sid, &meta);
+    }
     let turns = read_all_turns(&project_dir, &record.sid).unwrap_or_default();
     html_response(StatusCode::OK, render_share_page(&record, &turns))
 }

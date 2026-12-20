@@ -529,6 +529,12 @@ pub(crate) async fn handle_session_history(
     let Some(resolved) = resolved else {
         return unknown_session(&sid);
     };
+    if let Ok(meta) = patele_harness::execution::session_meta::read_session_meta(
+        &resolved.project_dir,
+        &resolved.sid,
+    ) {
+        patele_im::gateway::ensure_adopted_turns(&resolved.project_dir, &resolved.sid, &meta);
+    }
     let limit = query
         .limit
         .unwrap_or(DEFAULT_HISTORY_LIMIT)

@@ -21131,3 +21131,152 @@ async fn history_lists_workspace_and_adopts_pi_native_sessions_once() {
     );
     assert_eq!(backfilled[0].user, "existing pi work");
 }
+
+#[tokio::test]
+async fn adopted_pi_session_restores_media_attachments_and_upgrades_legacy_import() {
+    use patele_harness::execution::turns_mirror::{read_all_turns, turns_jsonl_path};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let paths = PatelePaths {
+        root: tmp.path().join("home"),
+        projects_root: tmp.path().join("projects"),
+    };
+    let other_dir = tmp.path().join("other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let workspace_dir = tmp.path().join("workspace").join("alice").join("demo");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    patele_core::create_project(
+        &paths,
+        &patele_core::NewProject {
+            slug: "demo",
+            dir: &workspace_dir,
+            team: Some("dev"),
+            owner: Some("user:u1"),
+        },
+    )
+    .unwrap();
+
+    let uploads = crate::transport::project_uploads_dir(&workspace_dir);
+    std::fs::create_dir_all(&uploads).unwrap();
+    std::fs::write(uploads.join("1700000000123-chart.png"), b"staged-chart").unwrap();
+    let source_chart = workspace_dir.join("artifacts").join("chart.png");
+    std::fs::create_dir_all(source_chart.parent().unwrap()).unwrap();
+    std::fs::write(&source_chart, b"fresh-source-chart").unwrap();
+
+    let pi_root = tmp.path().join("pi-agent");
+    let canonical = workspace_dir.canonicalize().unwrap();
+    let bucket = pi_root
+        .join("sessions")
+        .join(patele_harness::execution::pi_sessions::encode_cwd(
+            &canonical,
+        ));
+    std::fs::create_dir_all(&bucket).unwrap();
+    let body = [
+        serde_json::json!({"type":"session","version":3,"id":"pi-media-1","timestamp":"2023-11-14T22:13:20Z","cwd":workspace_dir}),
+        serde_json::json!({"type":"message","id":"u1","timestamp":"2023-11-14T22:13:20.123Z","message":{"role":"user","content":[{"type":"text","text":"show me"},{"type":"image","data":"cG5nLWJ5dGVz","mimeType":"image/png"}]}}),
+        serde_json::json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2023-11-14T22:13:21.123Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"patele_chat_send_file","arguments":{"path":source_chart.to_string_lossy()}},{"type":"text","text":"here"}]}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let pi_file = bucket.join("2023-11-14T22-13-20_pi-media-1.jsonl");
+    std::fs::write(&pi_file, body).unwrap();
+
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let mut gateway = Gateway::new(fake, "other", &other_dir);
+    gateway.enable_project_creation(paths.clone());
+
+    let previous = std::env::var("PI_CODING_AGENT_DIR").ok();
+    std::env::set_var("PI_CODING_AGENT_DIR", &pi_root);
+    let first = gateway.list_history_sessions("demo");
+    match previous {
+        Some(value) => std::env::set_var("PI_CODING_AGENT_DIR", value),
+        None => std::env::remove_var("PI_CODING_AGENT_DIR"),
+    }
+    assert_eq!(first.len(), 1);
+    let sid = first[0].sid.clone();
+    let turns = read_all_turns(&workspace_dir, &sid).unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].attachments.len(), 2, "{:?}", turns[0].attachments);
+    let inline = &turns[0].attachments[0];
+    assert_eq!(
+        inline.kind,
+        patele_harness::execution::turns_mirror::AttachmentRefKind::Image
+    );
+    assert_eq!(inline.name, "image-1.png");
+    assert_eq!(
+        std::fs::read(uploads.join(&inline.id)).unwrap(),
+        b"png-bytes"
+    );
+    let chart = &turns[0].attachments[1];
+    assert_eq!(
+        chart.kind,
+        patele_harness::execution::turns_mirror::AttachmentRefKind::Image
+    );
+    assert_eq!(chart.name, "chart.png");
+    assert_eq!(chart.id, "1700000000123-chart.png");
+    assert_eq!(
+        std::fs::read(uploads.join(&chart.id)).unwrap(),
+        b"staged-chart",
+        "existing staged upload is reused instead of duplicating the source"
+    );
+    assert_eq!(
+        std::fs::read_dir(&uploads)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with("-chart.png"))
+            .count(),
+        1
+    );
+
+    // Simulate a legacy text-only import from the previous release: once the
+    // version marker is absent, the next listing upgrades the turns in place.
+    let legacy = patele_harness::execution::turns_mirror::TurnRecord {
+        turn_id: format!("{sid}-pi-import-0"),
+        exec_turn_id: None,
+        continues_exec_turn: None,
+        ts: chrono::Utc::now(),
+        vendor: "pi".into(),
+        role: String::new(),
+        user: "show me".into(),
+        assistant: "here".into(),
+        conclusion: None,
+        usage: serde_json::Value::Null,
+        status: None,
+        tool_calls: Vec::new(),
+        attachments: Vec::new(),
+        outcome: None,
+        error_kind: None,
+        error: None,
+    };
+    let _ = std::fs::remove_file(
+        workspace_dir
+            .join(".patele")
+            .join("chat")
+            .join(&sid)
+            .join("pi-import-v2"),
+    );
+    std::fs::write(
+        turns_jsonl_path(&workspace_dir, &sid),
+        serde_json::to_string(&legacy).unwrap() + "\n",
+    )
+    .unwrap();
+    let previous = std::env::var("PI_CODING_AGENT_DIR").ok();
+    std::env::set_var("PI_CODING_AGENT_DIR", &pi_root);
+    let second = gateway.list_history_sessions("demo");
+    match previous {
+        Some(value) => std::env::set_var("PI_CODING_AGENT_DIR", value),
+        None => std::env::remove_var("PI_CODING_AGENT_DIR"),
+    }
+    assert_eq!(second.len(), 1);
+    let upgraded = read_all_turns(&workspace_dir, &sid).unwrap();
+    assert_eq!(upgraded.len(), 1);
+    assert_eq!(upgraded[0].attachments.len(), 2);
+    assert!(workspace_dir
+        .join(".patele")
+        .join("chat")
+        .join(&sid)
+        .join("pi-import-v2")
+        .is_file());
+}

@@ -203,6 +203,21 @@ pub fn read_all_turns(project_dir: &Path, sid: &str) -> Result<Vec<TurnRecord>> 
     super::fs_atomic::read_jsonl(&path)
 }
 
+/// Atomically replace a session's turns with `turns`. Used only by the Pi
+/// transcript importer when upgrading legacy import-only rows; never call it
+/// on a transcript that also contains live patele turns.
+pub fn replace_turns(project_dir: &Path, sid: &str, turns: &[TurnRecord]) -> Result<PathBuf> {
+    ensure_dir(project_dir, sid)?;
+    let path = turns_jsonl_path(project_dir, sid);
+    let mut body = String::new();
+    for turn in turns {
+        body.push_str(&serde_json::to_string(turn)?);
+        body.push('\n');
+    }
+    crate::execution::fs_atomic::atomic_write_durable(&path, body.as_bytes())?;
+    Ok(path)
+}
+
 /// Counts the gateway asks of a session's turns.jsonl at every turn boundary
 /// (pump start, meta refresh, final answer, `agent` wait settle). Kept as an
 /// incremental fold ([`journal::FoldCache`]) so each ask reads only the rows

@@ -17,6 +17,7 @@ patele-cost.workspace = true
 
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+base64 = "0.22"
 chrono = { workspace = true }
 dirs = { workspace = true }
 futures = { workspace = true }

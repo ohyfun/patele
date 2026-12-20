@@ -644,3 +644,129 @@ async fn unknown_share_and_unknown_session_behave() {
         .unwrap();
     assert_eq!(resp.status(), 404);
 }
+
+#[tokio::test]
+async fn shared_adopted_pi_session_upgrades_legacy_import_to_show_images() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    patele_core::create_project(
+        &paths,
+        &patele_core::NewProject {
+            slug: "demo",
+            dir: &project_dir,
+            team: Some("dev"),
+            owner: Some("user:web-api"),
+        },
+    )
+    .unwrap();
+
+    let pi_root = tmp.path().join("pi-agent");
+    let bucket = pi_root
+        .join("sessions")
+        .join(patele_harness::execution::pi_sessions::encode_cwd(
+            &project_dir.canonicalize().unwrap(),
+        ));
+    std::fs::create_dir_all(&bucket).unwrap();
+    let pi_body = [
+        serde_json::json!({"type":"session","version":3,"id":"pi-share-media","timestamp":"2026-01-01T10:00:00Z","cwd":project_dir}),
+        serde_json::json!({"type":"message","id":"u1","timestamp":"2026-01-01T10:00:01Z","message":{"role":"user","content":[{"type":"text","text":"show image"},{"type":"image","data":"cG5nLWJ5dGVz","mimeType":"image/png"}]}}),
+        serde_json::json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T10:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"here"}]}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(
+        bucket.join("2026-01-01T10-00-00_pi-share-media.jsonl"),
+        pi_body,
+    )
+    .unwrap();
+
+    let factory = Arc::new(|vendor, _protocol| {
+        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
+    });
+    let mut gateway =
+        patele_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
+    let previous = std::env::var("PI_CODING_AGENT_DIR").ok();
+    std::env::set_var("PI_CODING_AGENT_DIR", &pi_root);
+    let listed = gateway.list_history_sessions("demo");
+    match previous {
+        Some(value) => std::env::set_var("PI_CODING_AGENT_DIR", value),
+        None => std::env::remove_var("PI_CODING_AGENT_DIR"),
+    }
+    assert_eq!(listed.len(), 1);
+    let sid = listed[0].sid.clone();
+    let first_turns =
+        patele_harness::execution::turns_mirror::read_all_turns(&project_dir, &sid).unwrap();
+    assert_eq!(first_turns[0].attachments.len(), 1);
+
+    // Rewind to the previous release's text-only import (no marker) before
+    // opening the public share link.
+    let legacy = patele_harness::execution::turns_mirror::TurnRecord {
+        turn_id: format!("{sid}-pi-import-0"),
+        exec_turn_id: None,
+        continues_exec_turn: None,
+        ts: chrono::Utc::now(),
+        vendor: "pi".into(),
+        role: String::new(),
+        user: "show image".into(),
+        assistant: "here".into(),
+        conclusion: None,
+        usage: serde_json::Value::Null,
+        status: None,
+        tool_calls: Vec::new(),
+        attachments: Vec::new(),
+        outcome: None,
+        error_kind: None,
+        error: None,
+    };
+    let chat_dir = project_dir.join(".patele").join("chat").join(&sid);
+    let _ = std::fs::remove_file(chat_dir.join("pi-import-v2"));
+    std::fs::write(
+        patele_harness::execution::turns_mirror::turns_jsonl_path(&project_dir, &sid),
+        serde_json::to_string(&legacy).unwrap() + "\n",
+    )
+    .unwrap();
+
+    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
+    let client = reqwest::Client::new();
+    let shared: Value = client
+        .post(format!("http://{addr}/api/v1/sessions/{sid}/share"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let share_id = shared["share_id"].as_str().unwrap().to_string();
+    let page = client
+        .get(format!("http://{addr}/share/{share_id}"))
+        .send()
+        .await
+        .unwrap();
+    let html = page.text().await.unwrap();
+    assert!(html.contains("show image"), "{html}");
+    let upgraded =
+        patele_harness::execution::turns_mirror::read_all_turns(&project_dir, &sid).unwrap();
+    assert_eq!(upgraded[0].attachments.len(), 1);
+    let attachment_id = upgraded[0].attachments[0].id.clone();
+    assert!(
+        html.contains(&format!(
+            "<img loading=\"lazy\" src=\"/share/{share_id}/media/{attachment_id}\""
+        )),
+        "{html}"
+    );
+    let media = client
+        .get(format!(
+            "http://{addr}/share/{share_id}/media/{attachment_id}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(media.status(), 200);
+    assert_eq!(media.headers().get("content-type").unwrap(), "image/png");
+    assert_eq!(media.bytes().await.unwrap().as_ref(), b"png-bytes");
+}
