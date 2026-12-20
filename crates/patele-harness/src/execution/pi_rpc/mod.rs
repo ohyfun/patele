@@ -178,10 +178,19 @@ impl Drop for CompletionPermit {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PiStateSidecar {
+    // Accept the snake_case spelling written by an earlier adopted-sidecar
+    // version; new writes always serialize camelCase.
+    #[serde(alias = "session_id")]
     session_id: String,
+    #[serde(alias = "session_file")]
     session_file: PathBuf,
+    #[serde(alias = "pi_version")]
     pi_version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "role_prompt_sha",
+        skip_serializing_if = "Option::is_none"
+    )]
     role_prompt_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
@@ -1526,6 +1535,37 @@ async fn probe_version(bin: &str) -> Result<String, HarnessError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidecar_reads_legacy_snake_case_and_writes_camel_case() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("pi-state.json");
+        std::fs::write(
+            &path,
+            r#"{"session_id":"pi-uuid","session_file":"/tmp/s.jsonl","pi_version":"","role":""}"#,
+        )
+        .unwrap();
+        let legacy = read_sidecar(&path).unwrap().expect("legacy sidecar parses");
+        assert_eq!(legacy.session_id, "pi-uuid");
+        assert_eq!(legacy.session_file, PathBuf::from("/tmp/s.jsonl"));
+
+        // Round-trip write emits the camelCase shape Pi sidecars use.
+        let config = LiveConfig {
+            role: String::new(),
+            role_prompt_path: None,
+            role_prompt_sha: None,
+            model: None,
+            effort: None,
+            session_file: PathBuf::from("/tmp/s.jsonl"),
+            pi_version: String::new(),
+            ctx: SpawnCtx::default(),
+        };
+        write_sidecar(&path, "pi-uuid", &config).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"sessionId\": \"pi-uuid\""), "{raw}");
+        assert!(raw.contains("\"sessionFile\": \"/tmp/s.jsonl\""), "{raw}");
+        assert!(read_sidecar(&path).unwrap().is_some());
+    }
 
     #[test]
     fn null_context_tokens_stay_unknown_and_probed() {

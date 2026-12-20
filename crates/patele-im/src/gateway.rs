@@ -3704,10 +3704,18 @@ fn known_pi_sessions(cwd: &Path, metas: &[SessionMeta]) -> (HashSet<PathBuf>, Ha
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
                 continue;
             };
-            if let Some(id) = value.get("session_id").and_then(|v| v.as_str()) {
+            if let Some(id) = value
+                .get("sessionId")
+                .or_else(|| value.get("session_id"))
+                .and_then(|v| v.as_str())
+            {
                 ids.insert(id.to_string());
             }
-            if let Some(file) = value.get("session_file").and_then(|v| v.as_str()) {
+            if let Some(file) = value
+                .get("sessionFile")
+                .or_else(|| value.get("session_file"))
+                .and_then(|v| v.as_str())
+            {
                 let path = PathBuf::from(file);
                 files.insert(path.canonicalize().unwrap_or(path));
             }
@@ -14069,10 +14077,10 @@ impl Gateway {
         write_session_meta(cwd, &meta)?;
         let sidecar_path = chat_base.join(&sid).join("pi-state.json");
         let sidecar = serde_json::json!({
-            "session_id": pi.id,
-            "session_file": pi.path,
-            "pi_version": "",
-            "role_prompt_sha": null,
+            "sessionId": pi.id,
+            "sessionFile": pi.path,
+            "piVersion": "",
+            "rolePromptSha": null,
             "model": null,
             "effort": null,
             "role": "",
@@ -18175,7 +18183,8 @@ impl Gateway {
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
             .and_then(|value| {
                 value
-                    .get("session_id")
+                    .get("sessionId")
+                    .or_else(|| value.get("session_id"))
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
             })

@@ -21083,9 +21083,9 @@ async fn history_lists_workspace_and_adopts_pi_native_sessions_once() {
         .join("pi-state.json");
     let sidecar: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
-    assert_eq!(sidecar["session_id"], "pi-uuid-1");
+    assert_eq!(sidecar["sessionId"], "pi-uuid-1");
     assert_eq!(
-        sidecar["session_file"].as_str().unwrap(),
+        sidecar["sessionFile"].as_str().unwrap(),
         pi_file.canonicalize().unwrap().to_string_lossy()
     );
     assert_eq!(
