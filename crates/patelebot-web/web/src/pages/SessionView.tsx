@@ -11,8 +11,7 @@
 //
 // Data spine unchanged (红线 §1.6-7): localStorage seed → getHistory mirror →
 // live SSE fold; drafts persist per-sid; IME composition guard; Stop
-// interrupts the running turn (session kept); HITL approvals resolve through
-// the gateway pending machinery (never a fake turn).
+// interrupts the running turn (session kept).
 
 import {
   lazy,
@@ -69,7 +68,6 @@ import {
   setSessionModel as apiSetSessionModel,
   interruptSession as apiInterruptSession,
   projectUploadUrl,
-  resolveApproval as apiResolveApproval,
   submitTurn,
   type OutboundAttachmentRef,
   type SessionView as SessionSummary,
@@ -507,7 +505,7 @@ export default function SessionView({
   // the server's turns.jsonl read and our render is re-applied instead of
   // being wiped by a plain `setRows(history)` — the GitHub #186
   // "TG has the answer, web shows a bare completed turn" race — and an
-  // outstanding approval prompt survives a reseed. A failed fetch is SHOWN
+  // A failed fetch is SHOWN
   // (`history-error` banner + retry), never silently left as stale rows.
   const seedHistory = useCallback(
     (replaceEmpty: boolean) => {
@@ -519,9 +517,7 @@ export default function SessionView({
           const seeded = historyToRows(h.events);
           const events = eventsRef.current;
           if (seeded.length > 0 || replaceEmpty) {
-            setRows((current) =>
-              mergeHistory(current, seeded, events, barrier),
-            );
+            setRows(mergeHistory(seeded, events, barrier));
             foldedRef.current = events.length;
           }
           // Newest turn status in the page — a status-only closing row counts
@@ -615,7 +611,7 @@ export default function SessionView({
   // Ends on the first answer that ends the exchange (`isTurnBoundary`): any
   // answer the server does not mark interim, with or without a status. An
   // interim line (the session talking mid-turn; Stop + the cursor must stay),
-  // an approval prompt, or a sealed progress card (`done` closes one card,
+  // a sealed progress card (`done` closes one card,
   // not the turn) does not end it.
   const localBusy = turnInFlight(events, turnMark);
   if (turnMark !== null && !localBusy) {
@@ -823,35 +819,6 @@ export default function SessionView({
     [sid, pushRow, events],
   );
 
-  // ---- resolve a HITL approval prompt (gateway pending machinery) ----------
-  const resolveApproval = useCallback(
-    (row: TranscriptRow, optionIndex: number) => {
-      const option = row.options?.[optionIndex];
-      if (!row.token || !option?.id) {
-        pushRow({
-          kind: "system",
-          content:
-            "无法批准: 该提示缺少 token/选项 id(请在 IM 批准,或重开会话)",
-        });
-        return;
-      }
-      setRows((current) =>
-        current.map((r) => (r.id === row.id ? { ...r, resolved: true } : r)),
-      );
-      pushRow({ kind: "user", content: `→ ${option.label}` });
-      apiResolveApproval(sid, row.token, option.id).catch((e) => {
-        setRows((current) =>
-          current.map((r) => (r.id === row.id ? { ...r, resolved: false } : r)),
-        );
-        pushRow({
-          kind: "system",
-          content: `批准提交失败: ${e instanceof Error ? e.message : "unknown"}`,
-        });
-      });
-    },
-    [sid, pushRow],
-  );
-
   // ---- interrupt the running turn (session kept) ----------------------------
   const interruptActive = useCallback(() => {
     apiInterruptSession(sid)
@@ -932,10 +899,9 @@ export default function SessionView({
         ...defaultDraft(),
         vendor: vendorSpec(vendor).id,
         model: displayStatusModel ?? "",
-        hitl: session?.permission_mode === "hitl",
         effort: displayStatusEffort ?? "",
       }),
-    [vendor, displayStatusModel, displayStatusEffort, session?.permission_mode],
+    [vendor, displayStatusModel, displayStatusEffort],
   );
 
   return (
@@ -1068,53 +1034,6 @@ export default function SessionView({
                       </button>
                     ) : null}
                     {rows.map((row) => {
-                      if (row.kind === "approval") {
-                        return (
-                          <div key={row.id} className="msg approval fade-in">
-                            <span className="who">{t("approve")}</span>
-                            <div className="bubble">
-                              {row.content}
-                              <div
-                                style={{
-                                  display: "flex",
-                                  gap: 8,
-                                  flexWrap: "wrap",
-                                  marginTop: 10,
-                                }}
-                              >
-                                {(row.options ?? []).map((opt, i) => (
-                                  <button
-                                    key={`${row.id}-${i}`}
-                                    type="button"
-                                    className="btn primary mini"
-                                    disabled={row.resolved}
-                                    style={
-                                      row.resolved
-                                        ? { opacity: 0.45 }
-                                        : undefined
-                                    }
-                                    onClick={() => resolveApproval(row, i)}
-                                  >
-                                    {opt.label}
-                                  </button>
-                                ))}
-                              </div>
-                              {row.resolved ? (
-                                <div
-                                  style={{
-                                    marginTop: 6,
-                                    fontSize: 11,
-                                    color: "var(--text-faint)",
-                                  }}
-                                >
-                                  已回应
-                                </div>
-                              ) : null}
-                            </div>
-                            <RowTime ts={row.ts} lang={lang} />
-                          </div>
-                        );
-                      }
                       if (row.kind === "system") {
                         return (
                           <div key={row.id} className="msg system fade-in">

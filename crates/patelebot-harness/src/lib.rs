@@ -52,15 +52,15 @@ pub const CHAT_SESSION_PREFIX: &str = "patelebot-chat-";
 pub use adapter::{
     bounded_tail, format_tokens, parse_pid_from_state, patelebot_root_from_env, pluck, pluck_f64,
     pluck_pct, pluck_str, sigkill_pid, sigterm_pid, tool_result_text, AgentSpecBrief, AgentVendor,
-    ApprovalIR, ApprovalKind, ApprovalRisk, ApprovalScope, CanonicalEvent, ChoiceOption,
-    ChoicePrompt, ChoiceSelection, ContextSource, ContextUsage, DetachOutcome, DetachedActivity,
-    Directive, DirectiveOutcome, EventAttachment, ExecutionMode, GoalStatus, HarnessAdapter,
-    HarnessError, HarnessSnapshot, HostExecutionScope, NarrationAccumulator, PartialNarration,
-    PermissionMode, RecoveredTurn, RunningTask, SessionHandle, SessionProtocol, SessionTitleTarget,
-    SpawnCtx, SpawnOpts, SubagentState, ThreadErrorEvent, ThreadEvent, ThreadHandle, ThreadItem,
-    ThreadItemDetails, ThreadStatus, TitleSync, ToolSurfaceRebuild, TurnContinuation,
-    TurnDisposition, TurnId, TurnInput, TurnOpening, TurnRouting, TurnSubmission,
-    UnifiedTokenUsage, UnobservedTurnCtx, IN_FLIGHT_NARRATION_MAX_CHARS, PATELEBOT_HOME_ENV,
+    CanonicalEvent, ChoiceOption, ChoicePrompt, ChoiceSelection, ContextSource, ContextUsage,
+    DetachOutcome, DetachedActivity, Directive, DirectiveOutcome, EventAttachment, ExecutionMode,
+    GoalStatus, HarnessAdapter, HarnessError, HarnessSnapshot, HostExecutionScope,
+    NarrationAccumulator, PartialNarration, PermissionMode, RecoveredTurn, RunningTask,
+    SessionHandle, SessionProtocol, SessionTitleTarget, SpawnCtx, SpawnOpts, SubagentState,
+    ThreadErrorEvent, ThreadEvent, ThreadHandle, ThreadItem, ThreadItemDetails, ThreadStatus,
+    TitleSync, ToolSurfaceRebuild, TurnContinuation, TurnDisposition, TurnId, TurnInput,
+    TurnOpening, TurnRouting, TurnSubmission, UnifiedTokenUsage, UnobservedTurnCtx,
+    IN_FLIGHT_NARRATION_MAX_CHARS, PATELEBOT_HOME_ENV,
 };
 pub use execution::delegation::{
     delete_delegation_requests, mint_request_id, persist_delegation_requests,
@@ -75,8 +75,7 @@ pub use execution::host_channel::{
     PROJECT_INIT_TIMEOUT, REPORT_PERIOD,
 };
 pub use execution::pi_rpc::{
-    bridge_source as pi_bridge_source, persisted_session_model, pi_bin, PiApprovalDecision,
-    PiDialogKind, PiDialogRequest, PiDialogResponse, PiInteractionResolver, PiRoleDocument,
+    bridge_source as pi_bridge_source, persisted_session_model, pi_bin, PiRoleDocument,
     PiRoleReader, PiRpcAdapter, KNOWN_MCP_TOOL_NAMES as PI_KNOWN_MCP_TOOL_NAMES, PI_BIN_ENV,
     PI_RPC_ADAPTER_NAME,
 };

@@ -19,8 +19,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import { createAuthedEventSource } from "../lib/authedEventSource";
-import { parseEventOptions, shouldAcceptEventSeq } from "./useSessionEvents";
-import type { SessionActivity, SessionEventOption } from "./useSessionEvents";
+import { shouldAcceptEventSeq } from "./useSessionEvents";
+import type { SessionActivity } from "./useSessionEvents";
 
 /** One frame off the global SSE stream: every ordinary per-session event
  *  (`answer`/`progress`/`activity`, now carrying `slug`) PLUS a delegation
@@ -46,8 +46,6 @@ export interface AgentsEvent {
   /** Answer-only (#209): said mid-turn, the turn is still running
    *  (`isTurnBoundary`). */
   interim?: boolean;
-  /** Answer-only: an approval prompt's options — the turn waits on a human. */
-  options?: SessionEventOption[];
   /** Delegation-only: one of spawned|dispatched|completed|notified|
    *  collected|stopped|denied. */
   relation?: string;
@@ -109,8 +107,6 @@ export function parseAgentsEvent(raw: string): AgentsEvent | null {
   if (typeof obj.slug === "string") event.slug = obj.slug;
   if (obj.done === true) event.done = true;
   if (obj.interim === true) event.interim = true;
-  const options = parseEventOptions(obj.options);
-  if (options) event.options = options;
   if (typeof obj.activity === "object" && obj.activity !== null) {
     const a = obj.activity as Record<string, unknown>;
     event.activity = {

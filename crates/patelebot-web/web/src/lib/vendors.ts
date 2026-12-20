@@ -134,7 +134,6 @@ export interface ComposerDraft {
   effort: string;
   /** Protocol option id (menu row), NOT the wire value. */
   protocol: string;
-  hitl: boolean;
 }
 
 /** What a fresh pick starts on: the vendor default (wire nothing).
@@ -150,7 +149,6 @@ export function defaultDraft(): ComposerDraft {
     vendor: "pi",
     ...vendorStartingTuning(),
     protocol: VENDORS[0]!.protocols[0]!.id,
-    hitl: false,
   };
 }
 
@@ -208,7 +206,6 @@ export function switchDraftVendor(draft: ComposerDraft, vendor: string): Compose
     vendor: spec.id,
     ...vendorStartingTuning(),
     protocol: spec.protocols[0]!.id,
-    hitl: !!draft.hitl,
   };
 }
 
@@ -253,7 +250,6 @@ export function normalizeDraft(draft: ComposerDraft, catalog?: VendorCatalog | n
     protocol: spec.protocols.some((p) => p.id === draft.protocol)
       ? draft.protocol
       : spec.protocols[0]!.id,
-    hitl: !!draft.hitl,
   };
 }
 

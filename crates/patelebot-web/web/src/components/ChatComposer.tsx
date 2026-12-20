@@ -24,7 +24,6 @@ import {
   ChevronRight,
   Clock,
   FileText,
-  Hand,
   Image as ImageIcon,
   Loader2,
   Plus,
@@ -407,7 +406,7 @@ export function ChatComposer({
   onSend: (text: string, attachments: TurnAttachment[]) => SendOutcome;
   /** Interrupt the running turn (session kept). */
   onStop?: () => void;
-  /** The model/effort/protocol/HITL draft the menu edits. */
+  /** The model/effort/protocol draft the menu edits. */
   draft: ComposerDraft;
   onDraftChange: (next: ComposerDraft) => void;
   /** Conversation override for the button's model segment (live session
@@ -771,20 +770,6 @@ export function ChatComposer({
     [send],
   );
 
-  const toggleHitl = () => {
-    if (locked) {
-      toastBus.handler?.info(
-        lang === "en"
-          ? "Permission mode is fixed at spawn — start a new session to change it."
-          : "批准模式在 spawn 时固定 —— 新建会话可更换。",
-      );
-      return;
-    }
-    const next = { ...draft, hitl: !draft.hitl };
-    onDraftChange(next);
-    toastBus.handler?.info(next.hitl ? t("hitlOn") : t("hitlOff"));
-  };
-
   const pickModel = (vendor: string, model: string) => {
     const intent = livePickIntent(!!locked, !!onSwitchModel);
     setMenuOpen(false);
@@ -1129,16 +1114,6 @@ export function ChatComposer({
             ) : null}
           </div>
         </div> : null}
-        <button
-          type="button"
-          data-testid="hitl-toggle"
-          className={`hitl-btn ${draft.hitl ? "on" : ""}`}
-          onClick={toggleHitl}
-          title={draft.hitl ? t("hitlOn") : t("hitlOff")}
-        >
-          <Hand />
-          <span>{t("approve")}</span>
-        </button>
         <div className="right">
           <div className={`sel vendor-sel ${vendorOpen ? "open" : ""}`} ref={vendorRef}>
             <button
@@ -1272,11 +1247,6 @@ export function ChatComposer({
           )}
         </div>
       </div>
-      {draft.vendor === "pi" && draft.hitl ? (
-        <p className="pi-hitl-note" data-testid="pi-hitl-tradeoff">
-          {t("piHitlTradeoff")}
-        </p>
-      ) : null}
     </div>
   );
 }

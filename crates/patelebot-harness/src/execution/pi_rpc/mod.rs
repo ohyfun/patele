@@ -7,7 +7,7 @@ pub mod spawn_spec;
 pub mod translate;
 pub mod transport;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -20,14 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex, Notify, RwLock};
 
-use bridge::{
-    auto_allows_tool, materialize_bridge, parse_ready_status, MAX_PERMISSION_ENVELOPE_BYTES,
-    PERMISSION_DIALOG_TITLE,
-};
-pub use bridge::{
-    bridge_source, PiApprovalDecision, PiDialogKind, PiDialogRequest, PiDialogResponse,
-    PiInteractionResolver, KNOWN_MCP_TOOL_NAMES,
-};
+pub use bridge::{bridge_source, KNOWN_MCP_TOOL_NAMES};
+use bridge::{materialize_bridge, parse_ready_status};
 use protocol::{
     response_data, PiAvailableModels, PiContextUsage, PiEvent, PiExtensionUiRequest, PiModel,
     PiSessionState, PiSessionStats, PiThinkingLevels,
@@ -46,11 +40,10 @@ use crate::execution::fs_atomic::atomic_write_durable;
 use crate::execution::mcp_config::SessionMcpEndpoint;
 use crate::execution::session_status::{read_status_file, write_status_file};
 use crate::{
-    AgentSpecBrief, AgentVendor, ApprovalIR, ApprovalKind, ApprovalScope, ChoiceOption,
-    ChoicePrompt, ContextSource, ContextUsage, DetachOutcome, Directive, DirectiveOutcome,
-    ExecutionMode, HarnessAdapter, HarnessError, SessionTitleTarget, SpawnCtx, ThreadErrorEvent,
-    ThreadEvent, ThreadHandle, ThreadStatus, TitleSync, TurnDisposition, TurnId, TurnInput,
-    TurnRouting, TurnSubmission,
+    AgentSpecBrief, AgentVendor, ChoiceOption, ChoicePrompt, ContextSource, ContextUsage,
+    DetachOutcome, Directive, DirectiveOutcome, ExecutionMode, HarnessAdapter, HarnessError,
+    SessionTitleTarget, SpawnCtx, ThreadErrorEvent, ThreadEvent, ThreadHandle, ThreadStatus,
+    TitleSync, TurnDisposition, TurnId, TurnInput, TurnRouting, TurnSubmission,
 };
 
 pub const PI_RPC_ADAPTER_NAME: &str = "pi-rpc";
@@ -68,7 +61,6 @@ pub struct PiRpcAdapter {
     live: Arc<StdMutex<HashMap<String, Arc<LiveSession>>>>,
     known: Arc<StdMutex<HashMap<String, StartRecipe>>>,
     role_reader: PiRoleReader,
-    interaction_resolver: Arc<StdMutex<Option<Arc<dyn PiInteractionResolver>>>>,
 }
 
 impl std::fmt::Debug for PiRpcAdapter {
@@ -96,7 +88,6 @@ struct LiveSession {
     settling: AtomicBool,
     settled: Notify,
     cached_status: StdMutex<ThreadStatus>,
-    outstanding_ui: StdMutex<HashSet<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -214,12 +205,7 @@ impl PiRpcAdapter {
             live: Arc::new(StdMutex::new(HashMap::new())),
             known: Arc::new(StdMutex::new(HashMap::new())),
             role_reader,
-            interaction_resolver: Arc::new(StdMutex::new(None)),
         }
-    }
-
-    pub fn set_interaction_resolver(&self, resolver: Arc<dyn PiInteractionResolver>) {
-        *self.interaction_resolver.lock().unwrap() = Some(resolver);
     }
 
     fn lookup(&self, identity: &str) -> Option<Arc<LiveSession>> {
@@ -257,7 +243,6 @@ impl PiRpcAdapter {
         }
         transport.set_body_record(project_dir, sid);
         let mut events = transport.take_startup_events();
-        let resolver = self.interaction_resolver.lock().unwrap().clone();
         let handshake = async {
             let state_fut =
                 transport.request_with_timeout(json!({"type":"get_state"}), HANDSHAKE_TIMEOUT);
@@ -283,7 +268,7 @@ impl PiRpcAdapter {
             }
             Ok::<_, String>((state, models))
         };
-        let ready_gate = wait_for_bridge_ready(sid, Arc::clone(&transport), &mut events, resolver);
+        let ready_gate = wait_for_bridge_ready(Arc::clone(&transport), &mut events);
         let (state, models) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let (handshake, _) = tokio::try_join!(handshake, ready_gate)?;
             Ok::<_, String>(handshake)
@@ -365,25 +350,15 @@ impl PiRpcAdapter {
         })
     }
 
-    fn spawn_event_pump(
-        live: Arc<LiveSession>,
-        mut input: broadcast::Receiver<PiTransportEvent>,
-        resolver: Option<Arc<dyn PiInteractionResolver>>,
-    ) {
+    fn spawn_event_pump(live: Arc<LiveSession>, mut input: broadcast::Receiver<PiTransportEvent>) {
         let live_for_task = Arc::clone(&live);
         let task = tokio::spawn(async move {
             let transport = live_for_task.transport.read().await.clone();
             loop {
                 let output = match input.recv().await {
                     Ok(PiTransportEvent::Event(PiEvent::ExtensionUiRequest(request))) => {
-                        if let Err(error) = resolve_ui_request(
-                            &live_for_task.sid,
-                            Arc::clone(&transport),
-                            request,
-                            resolver.clone(),
-                            Some(&live_for_task.outstanding_ui),
-                        )
-                        .await
+                        if let Err(error) =
+                            resolve_ui_request(Arc::clone(&transport), request).await
                         {
                             tracing::warn!(sid = %live_for_task.sid, %error, "Pi extension UI resolution failed");
                         }
@@ -405,10 +380,6 @@ impl PiRpcAdapter {
                         .translator
                         .ingest(event),
                     Ok(PiTransportEvent::Error(message)) => {
-                        if let Some(resolver) = resolver.as_ref() {
-                            resolver.cancel_sid(&live_for_task.sid).await;
-                        }
-                        live_for_task.outstanding_ui.lock().unwrap().clear();
                         let mut state = live_for_task.translate.lock().unwrap();
                         let output = state.translator.transport_failed(message.clone());
                         if output.events.is_empty() {
@@ -648,13 +619,8 @@ impl PiRpcAdapter {
             settling: AtomicBool::new(false),
             settled: Notify::new(),
             cached_status: StdMutex::new(status),
-            outstanding_ui: StdMutex::new(HashSet::new()),
         });
-        Self::spawn_event_pump(
-            Arc::clone(&live),
-            ready.events,
-            self.interaction_resolver.lock().unwrap().clone(),
-        );
+        Self::spawn_event_pump(Arc::clone(&live), ready.events);
         self.live
             .lock()
             .unwrap()
@@ -701,11 +667,6 @@ impl PiRpcAdapter {
             task.abort();
         }
         let old_transport = live.transport.read().await.clone();
-        cancel_outstanding_ui(&live, &old_transport).await;
-        let resolver = { self.interaction_resolver.lock().unwrap().clone() };
-        if let Some(resolver) = resolver {
-            resolver.cancel_sid(&live.sid).await;
-        }
         old_transport
             .close()
             .await
@@ -749,11 +710,7 @@ impl PiRpcAdapter {
                     &config,
                 )?;
                 drop(config);
-                Self::spawn_event_pump(
-                    Arc::clone(&live),
-                    ready_events,
-                    self.interaction_resolver.lock().unwrap().clone(),
-                );
+                Self::spawn_event_pump(Arc::clone(&live), ready_events);
                 Ok(())
             }
             Err(candidate_error) => {
@@ -787,11 +744,7 @@ impl PiRpcAdapter {
                         *live.transport.write().await = rollback.transport;
                         *config = old;
                         drop(config);
-                        Self::spawn_event_pump(
-                            Arc::clone(&live),
-                            rollback_events,
-                            self.interaction_resolver.lock().unwrap().clone(),
-                        );
+                        Self::spawn_event_pump(Arc::clone(&live), rollback_events);
                         Err(HarnessError::SpawnFailed(format!(
                             "Pi role restart failed and previous role was restored: {candidate_error}"
                         )))
@@ -896,10 +849,8 @@ impl PiRpcAdapter {
 }
 
 async fn wait_for_bridge_ready(
-    sid: &str,
     transport: Arc<PiTransport>,
     events: &mut broadcast::Receiver<PiTransportEvent>,
-    resolver: Option<Arc<dyn PiInteractionResolver>>,
 ) -> Result<Vec<String>, String> {
     loop {
         match events.recv().await {
@@ -915,8 +866,7 @@ async fn wait_for_bridge_ready(
                         return Ok(names);
                     }
                 }
-                resolve_ui_request(sid, Arc::clone(&transport), request, resolver.clone(), None)
-                    .await?;
+                resolve_ui_request(Arc::clone(&transport), request).await?;
             }
             Ok(PiTransportEvent::Event(PiEvent::ExtensionError { event, error })) => {
                 return Err(format!("Pi bridge extension `{event}` failed: {error}"));
@@ -935,245 +885,28 @@ async fn wait_for_bridge_ready(
     }
 }
 
+/// Answer a Pi extension UI request. Status/notify methods are
+/// fire-and-forget; interactive dialogs are not part of the product and are
+/// cancelled so Pi never blocks on a prompt nobody can see.
 async fn resolve_ui_request(
-    sid: &str,
     transport: Arc<PiTransport>,
     request: PiExtensionUiRequest,
-    resolver: Option<Arc<dyn PiInteractionResolver>>,
-    outstanding: Option<&StdMutex<HashSet<String>>>,
 ) -> Result<(), String> {
-    let is_dialog = matches!(
-        request.method.as_str(),
-        "select" | "confirm" | "input" | "editor"
-    );
-    if is_dialog {
-        if let Some(outstanding) = outstanding {
-            outstanding.lock().unwrap().insert(request.id.clone());
-        }
-    }
-    let result = resolve_ui_request_inner(sid, &transport, &request, resolver).await;
-    if is_dialog {
-        if let Some(outstanding) = outstanding {
-            outstanding.lock().unwrap().remove(&request.id);
-        }
-    }
-    result
-}
-
-async fn resolve_ui_request_inner(
-    sid: &str,
-    transport: &Arc<PiTransport>,
-    request: &PiExtensionUiRequest,
-    resolver: Option<Arc<dyn PiInteractionResolver>>,
-) -> Result<(), String> {
-    if request.method == "confirm"
-        && request.payload.get("title").and_then(Value::as_str) == Some(PERMISSION_DIALOG_TITLE)
-    {
-        return resolve_permission_request(sid, transport, request, resolver).await;
-    }
-
-    let title = request
-        .payload
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or("Pi extension request")
-        .to_string();
-    let kind = match request.method.as_str() {
-        "select" => PiDialogKind::Select {
-            options: request
-                .payload
-                .get("options")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect(),
-        },
-        "confirm" => PiDialogKind::Confirm {
-            message: request
-                .payload
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-        },
-        "input" => PiDialogKind::Input {
-            placeholder: request
-                .payload
-                .get("placeholder")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        },
-        "editor" => PiDialogKind::Editor {
-            prefill: request
-                .payload
-                .get("prefill")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        },
-        // These Pi RPC UI methods are fire-and-forget. The adapter does not
-        // reinterpret their content as chat or prompt material.
-        "notify" | "setStatus" | "setWidget" | "setTitle" | "set_editor_text" => return Ok(()),
+    match request.method.as_str() {
+        "notify" | "setStatus" | "setWidget" | "setTitle" | "set_editor_text" => Ok(()),
         _ => {
-            return transport
-                .send(json!({"type":"extension_ui_response", "id":request.id, "cancelled":true}))
-                .await;
-        }
-    };
-    let dialog = PiDialogRequest {
-        request_id: request.id.clone(),
-        title,
-        kind,
-    };
-    let timeout = ui_timeout(request);
-    let response = match resolver.as_ref() {
-        Some(resolver) => {
-            tokio::select! {
-                result = tokio::time::timeout(timeout, resolver.resolve_dialog(sid, &dialog)) => {
-                    match result {
-                        Ok(response) => response,
-                        Err(_) => PiDialogResponse::Cancelled,
-                    }
-                }
-                _ = transport.wait_closed() => {
-                    resolver.cancel_sid(sid).await;
-                    PiDialogResponse::Cancelled
-                }
+            if transport.is_alive() {
+                transport
+                    .send(json!({
+                        "type": "extension_ui_response",
+                        "id": request.id,
+                        "cancelled": true,
+                    }))
+                    .await
+            } else {
+                Ok(())
             }
         }
-        None => PiDialogResponse::Cancelled,
-    };
-    let response = match response {
-        PiDialogResponse::Value(value) => {
-            json!({"type":"extension_ui_response", "id":request.id, "value":value})
-        }
-        PiDialogResponse::Confirmed(confirmed) => {
-            json!({"type":"extension_ui_response", "id":request.id, "confirmed":confirmed})
-        }
-        PiDialogResponse::Cancelled => {
-            json!({"type":"extension_ui_response", "id":request.id, "cancelled":true})
-        }
-    };
-    if transport.is_alive() {
-        transport.send(response).await
-    } else {
-        Ok(())
-    }
-}
-
-async fn resolve_permission_request(
-    sid: &str,
-    transport: &Arc<PiTransport>,
-    request: &PiExtensionUiRequest,
-    resolver: Option<Arc<dyn PiInteractionResolver>>,
-) -> Result<(), String> {
-    let message = request
-        .payload
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let mut deny_reason = None;
-    let confirmed = if message.len() > MAX_PERMISSION_ENVELOPE_BYTES {
-        deny_reason = Some("payload too large".to_string());
-        false
-    } else {
-        let envelope: Value = match serde_json::from_str(message) {
-            Ok(value) => value,
-            Err(error) => {
-                deny_reason = Some(format!("invalid permission envelope: {error}"));
-                Value::Null
-            }
-        };
-        let tool_call_id = envelope
-            .get("toolCallId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let tool_name = envelope
-            .get("toolName")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let input = envelope.get("input").cloned().unwrap_or(Value::Null);
-        if tool_call_id.is_empty() || tool_name.is_empty() {
-            deny_reason = Some("permission envelope missing tool identity".to_string());
-            false
-        } else if auto_allows_tool(tool_name) {
-            true
-        } else if let Some(resolver) = resolver.as_ref() {
-            let approval = ApprovalIR {
-                req_id: format!("{sid}/{tool_call_id}"),
-                vendor: AgentVendor::Pi,
-                kind: ApprovalKind::ToolUse,
-                risk: resolver.classify_tool_risk(tool_name, &input),
-                scope: ApprovalScope::Once,
-                summary: Some(tool_name.to_string()),
-                raw: json!({
-                    "toolCallId": tool_call_id,
-                    "toolName": tool_name,
-                    "input": input,
-                }),
-            };
-            let decision = tokio::select! {
-                result = tokio::time::timeout(ui_timeout(request), resolver.resolve_approval(sid, &approval)) => {
-                    match result {
-                        Ok(decision) => decision,
-                        Err(_) => PiApprovalDecision::Deny("approval timed out".to_string()),
-                    }
-                }
-                _ = transport.wait_closed() => {
-                    resolver.cancel_sid(sid).await;
-                    PiApprovalDecision::Deny("session closed".to_string())
-                }
-            };
-            match decision {
-                PiApprovalDecision::Allow => true,
-                PiApprovalDecision::Deny(reason) => {
-                    deny_reason = Some(reason);
-                    false
-                }
-            }
-        } else {
-            deny_reason = Some("HITL approval resolver unavailable".to_string());
-            false
-        }
-    };
-    if let Some(reason) = deny_reason {
-        tracing::info!(%sid, %reason, "Pi tool call denied");
-    }
-    if transport.is_alive() {
-        transport
-            .send(json!({
-                "type":"extension_ui_response",
-                "id":request.id,
-                "confirmed":confirmed,
-            }))
-            .await
-    } else {
-        Ok(())
-    }
-}
-
-fn ui_timeout(request: &PiExtensionUiRequest) -> Duration {
-    request
-        .payload
-        .get("timeout")
-        .and_then(Value::as_u64)
-        .map(Duration::from_millis)
-        .filter(|duration| !duration.is_zero())
-        .unwrap_or_else(|| Duration::from_secs(120))
-}
-
-async fn cancel_outstanding_ui(live: &LiveSession, transport: &PiTransport) {
-    let ids = live
-        .outstanding_ui
-        .lock()
-        .unwrap()
-        .drain()
-        .collect::<Vec<_>>();
-    for id in ids {
-        let _ = transport
-            .send(json!({"type":"extension_ui_response", "id":id, "cancelled":true}))
-            .await;
     }
 }
 
@@ -1385,11 +1118,6 @@ impl HarnessAdapter for PiRpcAdapter {
             return Ok(());
         };
         let transport = live.transport.read().await.clone();
-        cancel_outstanding_ui(&live, &transport).await;
-        let resolver = { self.interaction_resolver.lock().unwrap().clone() };
-        if let Some(resolver) = resolver {
-            resolver.cancel_sid(&live.sid).await;
-        }
         if let Some(task) = live.event_task.lock().unwrap().take() {
             task.abort();
         }

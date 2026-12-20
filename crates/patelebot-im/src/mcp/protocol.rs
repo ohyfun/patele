@@ -322,11 +322,6 @@ pub fn session_tool_definitions() -> Vec<Value> {
                     "description": "New session's patelebot tool face (default full)."
                 },
                 "mode": { "type": "string", "description": "Vendor session mode; omit for the vendor default." },
-                "permission_mode": {
-                    "type": "string",
-                    "enum": ["skip", "hitl"],
-                    "description": "hitl asks your chat to approve tool calls (default skip)."
-                },
                 "idempotency_key": { "type": "string", "description": "Retry key: replays the original call (~1h)." },
                 "parent_sid": { "type": "string", "description": "Your own sid when patelebot does not manage you." }
             }), &[]),
@@ -947,7 +942,6 @@ mod tests {
             "notify",
             "tools",
             "mode",
-            "permission_mode",
             "idempotency_key",
             "parent_sid",
         ] {

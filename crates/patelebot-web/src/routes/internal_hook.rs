@@ -6,7 +6,7 @@
 //! sluggishness). The wire shape is intentionally narrow: the script in
 //! `~/.patelebot/hooks/hook.sh` packages the the agent runtime hook stdin as the
 //! POST body and forwards the subcommand `<kind>` (`progress-append` /
-//! `load-context` / `intercept-ask` / `permission-request` /
+//! `load-context` / `intercept-ask` /
 //! `chat-progress`) + the optional `<action>` (the event-type arg for
 //! `progress-append` / `chat-progress`) through the path. The handler
 //! calls `patelebot_hooks::dispatch` — the same library entry the CLI uses —
@@ -53,7 +53,7 @@ pub const HEADER_CHAT_SLUG: &str = "x-patelebot-slug";
 /// v0.8.8 F1 — companion header for `PATELEBOT_CHAT_SID` (the patelebot session
 /// `s<N>`). Same mechanism: `hook.sh` sets it from the firing pane's env;
 /// folded into stdin `patelebot_sid` so the sid-keyed hook readers
-/// (`chat_progress::derive_sid_from_payload`, `permission_request`,
+/// (`chat_progress::derive_sid_from_payload`,
 /// `intercept_ask`) pick it up on the HTTP fast-path (the daemon process does
 /// not inherit the pane env). NOT the Anthropic native session UUID.
 pub const HEADER_CHAT_SID: &str = "x-patelebot-sid";

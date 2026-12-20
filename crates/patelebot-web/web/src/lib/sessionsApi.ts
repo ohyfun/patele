@@ -21,13 +21,12 @@ import { backgroundHeaders } from "./backgroundRequest";
 
 /** One live gateway session (the `SessionView` the backend serializes —
  *  `crates/patelebot-im/src/gateway.rs::SessionView`). `sid` is the gateway
- *  `s{n}` id; `permission_mode` is `"skip"` | `"hitl"` (W2). */
+ *  `s{n}` id. */
 export interface SessionView {
   sid: string;
   project: string;
   role: string;
   vendor: string;
-  permission_mode: string;
   current: boolean;
   /** What the session is DOING: `working` | `idle` | `stale` | `stuck`, or
    *  `detached`. NOT a liveness flag — see `residency`. */
@@ -63,11 +62,7 @@ export interface SessionView {
   model?: string | null;
   parent_sid?: string | null;
   delegation_depth?: number;
-  /** v0.8.23 review §1.3-D item 9 — true when a HITL approval is currently
-   *  outstanding for this session (`PendingInteractions::pending_for_sid`).
-   *  Drives the "等待批准" attention badge + the rail/history sort. Optional
-   *  for backward-compat — absent/omitted reads as `false`. */
-  waiting_approval?: boolean;
+
 }
 
 /** One history event from `GET /api/v1/sessions/{sid}` — a mirrored turn
@@ -446,23 +441,6 @@ export function interruptSession(sid: string): Promise<{ interrupted: boolean }>
   return postJson<{ interrupted: boolean }>(`${sessionUrl(sid)}/interrupt`, {});
 }
 
-/** `POST /api/v1/sessions/{sid}/resolve` — resolve a pending HITL choice by
- *  `token` + the chosen option `id` (`selection`). v0.8.7 review-fix (R-H1):
- *  this routes through the SAME gateway pending machinery an IM click uses
- *  (NOT a turn), so `[Approve]` makes the blocked tool actually run and
- *  `[Deny]` denies immediately. 200 `{resolved:true}`; 404 (mapped to
- *  NOT_FOUND) for an unknown/expired token or an invalid selection. */
-export function resolveApproval(
-  sid: string,
-  token: string,
-  selection: string,
-): Promise<{ resolved: boolean }> {
-  return postJson<{ resolved: boolean }>(`${sessionUrl(sid)}/resolve`, {
-    token,
-    selection,
-  });
-}
-
 /** `POST /api/v1/sessions/{sid}/model` — switch the session's model IN PLACE.
  *  The daemon routes it as the vendor's `/model <id>` directive (the adapter
  *  verifies the effective model afterwards, so a rejected id fails here) and
@@ -547,13 +525,10 @@ export async function deleteSessionShare(
   return (await res.json()) as { sid: string; shared: false; removed: boolean };
 }
 
-/** Options for {@link createSession}. `permission_mode` defaults to skip
- *  server-side when omitted; pass `"hitl"` to opt the new session into W2
- *  IM-approval prompts for non-allowlist tool calls. */
+/** Options for {@link createSession}. */
 export interface CreateSessionOpts {
   role: string;
   vendor?: string;
-  permission_mode?: "skip" | "hitl";
   /** Wire protocol for the new session. Omitted → server defaults to
    *  `"stream-json"` (the薄/default path); pass `"terminal"` for the advanced
    *  pane-backed session (terminal mirror / attach). */
@@ -578,7 +553,6 @@ export function createSession(
 ): Promise<CreateSessionResult> {
   const body: Record<string, unknown> = { role: opts.role };
   if (opts.vendor) body.vendor = opts.vendor;
-  if (opts.permission_mode) body.permission_mode = opts.permission_mode;
   if (opts.protocol) body.protocol = opts.protocol;
   if (opts.model) body.model = opts.model;
   if (opts.effort) body.effort = opts.effort;
@@ -594,7 +568,6 @@ export interface HistorySessionView {
   vendor: string;
   protocol: string;
   role: string;
-  permission_mode: string;
   owner: string;
   vendor_uuid: string;
   created_at: string;

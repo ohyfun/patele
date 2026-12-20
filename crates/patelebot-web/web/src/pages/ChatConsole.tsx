@@ -73,7 +73,6 @@ function historyToSummary(h: HistorySessionView): SessionSummary {
     project: h.slug,
     role: h.role,
     vendor: h.vendor,
-    permission_mode: h.permission_mode,
     protocol: h.protocol,
     host: "local",
     current: false,
@@ -83,7 +82,6 @@ function historyToSummary(h: HistorySessionView): SessionSummary {
     title: h.title ?? null,
     turn_count: h.turn_count,
     cost_usd: h.cost_usd ?? null,
-    waiting_approval: false,
   };
 }
 

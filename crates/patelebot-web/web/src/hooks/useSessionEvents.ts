@@ -3,11 +3,8 @@
 // Generalizes `useProgressStream`'s EventSource dance to the W2 endpoint
 //   GET /api/v1/sessions/{sid}/events
 // which streams `event: progress` frames whose payload is the W2 shape
-//   { id, sid, kind: "answer" | "progress", content, ts, done?, status?, interim?, options? }
+//   { id, sid, kind: "answer" | "progress", content, ts, done?, status?, interim? }
 // (see `crates/patelebot-web/src/routes/sessions_api.rs::session_event_payload`).
-// `options` is the non-empty label list of an approval ChoicePrompt — the
-// hook surfaces it so ChatConsole can render "session sX wants to run …
-// [Approve][Deny]" per-session.
 //
 // Mechanics reused verbatim from useProgressStream (the server forced them
 // on us): named `progress` events (`onmessage` never fires), controlled
@@ -24,15 +21,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createAuthedEventSource } from "../lib/authedEventSource";
 import type { OutboundAttachmentRef, TurnStatus } from "../lib/sessionsApi";
-
-/** One selectable option on an approval ChoicePrompt (the SSE frame's
- *  `options[]`). `label` is the button text; `id` is the stable decision
- *  value (e.g. `"allow"` / `"deny"`) the web resolve path sends back as
- *  `selection`. v0.8.7 review-fix (R-H1). */
-export interface SessionEventOption {
-  label: string;
-  id: string;
-}
 
 /** One structured per-step activity (v0.8.19) — a tool call, reasoning,
  *  command, file change, or web search the session is doing. `kind` is the
@@ -57,12 +45,9 @@ export interface SessionActivity {
 }
 
 /** One event line off the per-session SSE stream (the W2 payload shape).
- *  `kind` is "answer" (assistant reply / approval prompt), "progress"
- *  (status edit; `done` once that progress CARD is sealed — not the turn,
- *  see {@link isTurnBoundary}), or "activity" (a structured per-step
- *  `activity` payload, v0.8.19). `options` present + non-empty marks an
- *  approval prompt; `token` is then the pending-resolution token the web
- *  resolve path POSTs back (R-H1). */
+ *  `kind` is "answer" (assistant reply), "progress" (status edit; `done` once
+ *  that progress CARD is sealed — not the turn, see {@link isTurnBoundary}),
+ *  or "activity" (a structured per-step `activity` payload, v0.8.19). */
 export interface SessionEvent {
   id?: string;
   sid?: string;
@@ -73,11 +58,9 @@ export interface SessionEvent {
    *  simply have none. */
   ts?: string;
   done?: boolean;
-  options?: SessionEventOption[];
   /** Reference-only outbound files; the parser copies only these four scalar
    * fields, so future/raw byte or path properties cannot enter transcript state. */
   attachments?: OutboundAttachmentRef[];
-  token?: string;
   /** Present on an "activity" frame: the structured per-step payload. */
   activity?: SessionActivity;
   /** Lifecycle-only (`kind === "session_lifecycle"`): the transition state —
@@ -107,16 +90,14 @@ export interface SessionEvent {
  *  Every other answer ends the exchange, with or without a `status`: many
  *  replies carry none and are still final (the terminal protocol's replies,
  *  slash-command replies, recovered answers), so "no status" must never be
- *  read as "still running". Two frames are not an end either: an approval
- *  prompt (`options`) is a question the turn is blocked on, and
+ *  read as "still running". A sealed progress card (`done`) is not an end
  *  `progress{done:true}` only seals one progress card. Every "is the turn
  *  over?" question in the SPA asks this predicate. */
 export function isTurnBoundary(ev: {
   kind: string;
   interim?: boolean;
-  options?: readonly unknown[];
 }): boolean {
-  return ev.kind === "answer" && ev.interim !== true && !(ev.options && ev.options.length > 0);
+  return ev.kind === "answer" && ev.interim !== true;
 }
 
 /** The send-time watermark of a turn submitted from this page: the newest
@@ -254,28 +235,6 @@ export function shouldAcceptEventSeq(
   return { accept: true, nextHighest: seq };
 }
 
-/** An approval prompt's options off a raw frame, or `undefined` for none.
- *  v0.8.7 review-fix (R-H1) — options are `{label, id}` objects; the id is
- *  the decision value the resolve path sends back as `selection`. A malformed
- *  entry (no string label) is dropped so a half-formed frame can't render a
- *  broken chip. Shared with the team view's parser. */
-export function parseEventOptions(raw: unknown): SessionEventOption[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const opts: SessionEventOption[] = [];
-  for (const o of raw) {
-    if (typeof o === "object" && o !== null) {
-      const rec = o as Record<string, unknown>;
-      if (typeof rec.label === "string") {
-        opts.push({
-          label: rec.label,
-          id: typeof rec.id === "string" ? rec.id : "",
-        });
-      }
-    }
-  }
-  return opts.length > 0 ? opts : undefined;
-}
-
 /** Parse one raw SSE `progress` payload into a {@link SessionEvent}, or
  *  `null` for garbage / a non-object (dropped silently — the next frame
  *  lands clean). Pure + DOM-free so it is unit-testable in node env. */
@@ -326,8 +285,6 @@ export function parseSessionEvent(raw: string): SessionEvent | null {
       step_id: typeof a.step_id === "string" ? a.step_id : "",
     };
   }
-  const options = parseEventOptions(obj.options);
-  if (options) event.options = options;
   if (Array.isArray(obj.attachments)) {
     const attachments: OutboundAttachmentRef[] = [];
     for (const attachment of obj.attachments) {
@@ -346,7 +303,6 @@ export function parseSessionEvent(raw: string): SessionEvent | null {
     }
     if (attachments.length > 0) event.attachments = attachments;
   }
-  if (typeof obj.token === "string") event.token = obj.token;
   // session_lifecycle frames carry the transition state + machine-readable
   // cause; consumers (the SessionView head dot, WEB-STATUS-1) fold them into
   // session liveness — they never become transcript rows.

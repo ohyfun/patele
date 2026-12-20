@@ -270,7 +270,6 @@ describe("draft transitions (catalog is advisory, vendor changes are explicit)",
         model: "anthropic/claude-opus-4-6",
         effort: "xhigh",
         protocol: "stream-json",
-        hitl: false,
       },
       "pi",
       "openai/gpt-5.6",
@@ -293,13 +292,12 @@ describe("draft transitions (catalog is advisory, vendor changes are explicit)",
       model: "opus",
       effortKey: "effMax",
       protocol: "stream-json",
-      hitl: false,
     };
     const next = normalizeDraft(stale as unknown as ReturnType<typeof defaultDraft>);
     expect(next.effort).toBe("");
     expect(next.model).toBe("opus");
     // The retired key is not round-tripped back into localStorage.
-    expect(Object.keys(next).sort()).toEqual(["effort", "hitl", "model", "protocol", "vendor"]);
+    expect(Object.keys(next).sort()).toEqual(["effort", "model", "protocol", "vendor"]);
   });
 
   it("a fresh draft opens on pi · 默认 and wires nothing", () => {

@@ -137,10 +137,6 @@ describe("chatTranscript eventToRow", () => {
     const ts = "2026-08-17T01:02:03Z";
     const assistant = eventToRow(ev({ kind: "answer", content: "hi", id: "e1", ts }));
     expect(assistant!.ts).toBe(ts);
-    const approval = eventToRow(
-      ev({ content: "needs ok", options: [{ label: "OK", id: "allow" }], ts }),
-    );
-    expect(approval!.ts).toBe(ts);
     const system = eventToRow(ev({ kind: "progress", content: "turn done", done: true, ts }));
     expect(system!.ts).toBe(ts);
     // No ts on the frame ⇒ no ts on the row (old daemons stay timeless).
@@ -161,29 +157,6 @@ describe("chatTranscript eventToRow", () => {
       },
     });
     expect(rows[0]!.ts).toBe("2026-08-17T01:02:03Z");
-  });
-
-  it("maps an event with options to an approval row carrying token + ids (R-H1)", () => {
-    const r = eventToRow(
-      ev({
-        kind: "answer",
-        content: "session s2 wants to run rm -rf",
-        options: [
-          { label: "✅ Approve", id: "allow" },
-          { label: "⛔ Deny", id: "deny" },
-        ],
-        token: "pcafef00d",
-      }),
-    );
-    expect(r).not.toBeNull();
-    expect(r!.kind).toBe("approval");
-    expect(r!.options).toEqual([
-      { label: "✅ Approve", id: "allow" },
-      { label: "⛔ Deny", id: "deny" },
-    ]);
-    // The token rides onto the row so the resolve POST can carry it (R-H1).
-    expect(r!.token).toBe("pcafef00d");
-    expect(r!.content).toContain("wants to run");
   });
 
   it("maps an activity event to a compact activity row carrying the payload (v0.8.19)", () => {
@@ -568,23 +541,15 @@ describe("chatTranscript mergeHistory (GitHub #186 A)", () => {
     { turn_id: "t1", ts: "2026-08-19T10:00:00Z", role: "cto", user: "q", assistant },
   ];
   const answer = (id: string, content: string): SessionEvent => ({ id, kind: "answer", content });
-  const approval = (id: string): SessionEvent => ({
-    id,
-    kind: "answer",
-    content: "run it?",
-    options: [{ label: "Allow", id: "allow" }],
-    token: "tok",
-  });
-
   it("re-applies a reply that raced the history fetch, exactly once", () => {
     const seeded = historyToRows(page(""));
-    const rows = mergeHistory([], seeded, [answer("e1", "late")], 0);
+    const rows = mergeHistory(seeded, [answer("e1", "late")], 0);
     expect(rows.map((r) => r.content)).toEqual(["q", "late"]);
   });
 
   it("skips a late reply the page already mirrors (no double bubble)", () => {
     const seeded = historyToRows(page("late"));
-    const rows = mergeHistory([], seeded, [answer("e1", "late")], 0);
+    const rows = mergeHistory(seeded, [answer("e1", "late")], 0);
     expect(rows.filter((r) => r.content === "late")).toHaveLength(1);
   });
 
@@ -596,7 +561,7 @@ describe("chatTranscript mergeHistory (GitHub #186 A)", () => {
       { turn_id: "t2", ts: "x", role: "", user: "", assistant: "checking…" },
       { turn_id: "t3", ts: "x", role: "", user: "", assistant: "done" },
     ]);
-    const rows = mergeHistory([], seeded, [answer("e9", "checking…")], 0);
+    const rows = mergeHistory(seeded, [answer("e9", "checking…")], 0);
     expect(rows.map((r) => r.content)).toEqual(["q", "checking…", "done", "checking…"]);
   });
 
@@ -607,7 +572,7 @@ describe("chatTranscript mergeHistory (GitHub #186 A)", () => {
       { turn_id: "t3", ts: "x", role: "", user: "", assistant: "a2" },
     ]);
     // a2 was mirrored before the server read the page; a3 after it.
-    const rows = mergeHistory([], seeded, [answer("e2", "a2"), answer("e3", "a3")], 0);
+    const rows = mergeHistory(seeded, [answer("e2", "a2"), answer("e3", "a3")], 0);
     expect(rows.map((r) => r.content)).toEqual(["q", "a1", "a2", "a3"]);
   });
 
@@ -619,7 +584,7 @@ describe("chatTranscript mergeHistory (GitHub #186 A)", () => {
       { turn_id: "t3", ts: "x", role: "", user: "", assistant: "B" },
     ]);
     const late = [answer("e1", "A"), answer("w", "⏱️ turn went silent"), answer("e2", "B")];
-    const rows = mergeHistory([], seeded, late, 0);
+    const rows = mergeHistory(seeded, late, 0);
     expect(rows.map((r) => r.content)).toEqual(["go", "A", "B", "⏱️ turn went silent"]);
   });
 
@@ -630,7 +595,7 @@ describe("chatTranscript mergeHistory (GitHub #186 A)", () => {
       { turn_id: "t2", ts: "x", role: "", user: "", assistant: "B" },
     ]);
     const events = [answer("e0", "Z"), answer("e1", "A"), answer("w", "⏱️"), answer("e2", "B")];
-    const rows = mergeHistory([], seeded, events, 1);
+    const rows = mergeHistory(seeded, events, 1);
     expect(rows.map((r) => r.content)).toEqual(["Z", "A", "B", "⏱️"]);
   });
 
@@ -643,7 +608,7 @@ describe("chatTranscript mergeHistory (GitHub #186 A)", () => {
     // "checking…" #1 was delivered BEFORE the request left (the page holds
     // it); #2 arrived after — a new line, said again.
     const events = [answer("e1", "W"), answer("e2", "checking…"), answer("e3", "checking…")];
-    const rows = mergeHistory([], seeded, events, 2);
+    const rows = mergeHistory(seeded, events, 2);
     expect(rows.map((r) => r.content)).toEqual(["q", "W", "checking…", "checking…"]);
   });
 
@@ -657,7 +622,7 @@ describe("chatTranscript mergeHistory (GitHub #186 A)", () => {
       answer("e1", "[s9 demo claude ] A"),
       answer("e2", "all green\n\n✅ demo/s9 · claude · turn 3"),
     ];
-    const rows = mergeHistory([], seeded, late, 0);
+    const rows = mergeHistory(seeded, late, 0);
     expect(rows.map((r) => r.content)).toEqual(["go", "A", "all green"]);
   });
 
@@ -665,7 +630,7 @@ describe("chatTranscript mergeHistory (GitHub #186 A)", () => {
     const status = { model: "m", context: null, turn: 5, cost_usd: null, tokens_total: null };
     const seeded = historyToRows(page("working on it"));
     const boundary: SessionEvent = { id: "st", kind: "answer", content: "", status };
-    const rows = mergeHistory([], seeded, [boundary], 0);
+    const rows = mergeHistory(seeded, [boundary], 0);
     expect(rows.map((r) => r.content)).toEqual(["q", "working on it"]);
     expect(rows[1]!.status).toEqual(status);
   });
@@ -674,35 +639,8 @@ describe("chatTranscript mergeHistory (GitHub #186 A)", () => {
     const seeded = historyToRows(page(""));
     // barrier=1: the reply was buffered BEFORE the request left → the page
     // is authoritative for it (here: intentionally absent = not re-added).
-    const rows = mergeHistory([], seeded, [answer("e1", "old")], 1);
+    const rows = mergeHistory(seeded, [answer("e1", "old")], 1);
     expect(rows.map((r) => r.content)).toEqual(["q"]);
-  });
-
-  it("carries an unresolved approval delivered on this stream across a reseed", () => {
-    const current = appendEvent([], approval("ap1"));
-    const seeded = historyToRows(page("earlier"));
-    const rows = mergeHistory(current, seeded, [approval("ap1")], 1);
-    expect(rows.map((r) => r.kind)).toEqual(["user", "assistant", "approval"]);
-    expect(rows[2]!.id).toBe("ap1");
-  });
-
-  it("drops a resolved approval and a stale one the stream never delivered", () => {
-    const resolved: TranscriptRow = { ...appendEvent([], approval("ap1"))[0]!, resolved: true };
-    const stale = appendEvent([], approval("ap-old"))[0]!;
-    const seeded = historyToRows(page("earlier"));
-    const rows = mergeHistory([resolved, stale], seeded, [approval("ap1")], 1);
-    expect(rows.some((r) => r.kind === "approval")).toBe(false);
-  });
-
-  it("applies a late approval / finalizing progress after the page", () => {
-    const seeded = historyToRows(page("earlier"));
-    const rows = mergeHistory(
-      [],
-      seeded,
-      [approval("ap2"), { kind: "progress", content: "✅ done", done: true }],
-      0,
-    );
-    expect(rows.map((r) => r.kind)).toEqual(["user", "assistant", "approval", "system"]);
   });
 });
 

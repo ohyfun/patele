@@ -1,7 +1,7 @@
 //! Daemon-side MCP dispatch: stateful intercepts + protocol-core fallback.
 //!
 //! Owns the live gateway / pending registry / event sink needed for
-//! `interaction/ask`, `permission/ask`, `chat_send_file`, `session_*`, and
+//! `interaction/ask`, `chat_send_file`, `session_*`, and
 //! `patelebot/reload`. Both transports on top stay thin: the local `mcp.sock` loop
 //! does read-line → [`McpDispatch::dispatch`] → write-line, and patelebot-web's
 //! `POST /mcp` resolves the caller's credential, then calls
@@ -50,7 +50,7 @@ pub struct McpDispatch {
 pub enum McpCaller {
     /// A caller that speaks for ONE session: `session_*` authenticates by the
     /// `(sid, secret)` principal carried in the `_caller_*` args, and the
-    /// internal-bus methods (`interaction/ask`, `permission/ask`) are served.
+    /// internal-bus methods (`interaction/ask`) are served.
     ///
     /// Every `POST /mcp` caller lands here — a managed session under its own
     /// principal, or a hand-started client under the ledger node the daemon
@@ -151,7 +151,7 @@ impl McpDispatch {
     /// Is this Ambient caller an EXTERNAL ledger node rather than a session
     /// patelebot spawned?
     ///
-    /// The internal bus (`interaction/ask` / `permission/ask`) is refused for
+    /// The internal bus (`interaction/ask`) is refused for
     /// the front-door tiers, which used to be the same thing as "not one of
     /// patelebot's own sessions". Enrollment broke that equivalence: a
     /// hand-started agent now arrives Ambient too, holding a principal patelebot
@@ -179,7 +179,7 @@ impl McpDispatch {
 
     /// Dispatch one JSON-RPC request as `caller`. Order matches the historical
     /// `handle_mcp_socket_connection` intercept chain exactly:
-    /// `interaction/ask` → `permission/ask` → `chat_send_file` →
+    /// `interaction/ask` → `chat_send_file` →
     /// `session_*` → `patelebot/reload` → protocol core.
     pub async fn dispatch_as(&self, mut req: Value, caller: McpCaller) -> Option<Value> {
         // A tenant web bearer is the sole identity source. Strip every private
@@ -194,19 +194,6 @@ impl McpDispatch {
             }
             Some(
                 execute_interaction_ask(
-                    &req,
-                    self.sink.as_ref(),
-                    self.pending.as_ref(),
-                    self.gateway.as_ref(),
-                )
-                .await,
-            )
-        } else if is_permission_ask_call(&req) {
-            if caller.is_front_door() || self.caller_is_external_node(&req).await {
-                return Some(internal_bus_not_exposed(&req));
-            }
-            Some(
-                execute_permission_ask(
                     &req,
                     self.sink.as_ref(),
                     self.pending.as_ref(),
@@ -481,22 +468,8 @@ fn addresses_a_session(args: &serde_json::Value) -> bool {
 /// degrades to deny-with-reason). Matches the gateway pending TTL default.
 const INTERACTION_ASK_TIMEOUT_SECS: u64 = 600;
 
-/// v0.8.7 review-fix (R-L1) — a HITL `permission/ask` prompt gets a SHORTER
-/// deadline than the 600s `interaction/ask`: a tool-approval blocks the
-/// agent's whole turn, so a long park is worse than a fast fail-safe deny.
-/// On lapse the hook still denies (fail-safe = deny). Env-overridable
-/// (`PATELEBOT_PERMISSION_PROMPT_TTL_SECS`) for ops + tests.
-///
-/// v0.8.22 P0-2 — delegates to [`crate::hitl::permission_prompt_timeout_secs`]
-/// (the SAME knob the stream-json protocol's in-process HITL resolver reads),
-/// so the terminal protocol's `permission/ask` hook and the stream-json
-/// protocol's `can_use_tool` resolver can never drift on the TTL.
-fn permission_prompt_timeout_secs() -> u64 {
-    crate::hitl::permission_prompt_timeout_secs()
-}
-
-/// JSON-RPC `-32601` for the internal-bus methods (`interaction/ask`,
-/// `permission/ask`) on the Admin / User tiers: those are in-band /
+/// JSON-RPC `-32601` for the internal-bus method (`interaction/ask`)
+/// on the Admin / User tiers: those are in-band /
 /// daemon-internal responsibilities, deliberately not an operator API
 /// (tech-design v0.9 §1.1 — HITL stays on vendor-native channels).
 ///
@@ -1177,285 +1150,12 @@ async fn execute_interaction_ask(
     }
 }
 
-/// v0.8.7 W2 (DB.3) — true when this line is the HITL `PermissionRequest`
-/// hook's `permission/ask` RPC (raw JSON-RPC `method`, not a `tools/call`).
-fn is_permission_ask_call(req: &serde_json::Value) -> bool {
-    req.get("method").and_then(|m| m.as_str()) == Some("permission/ask")
-}
-
 /// In-place IM hot-reload — `patelebot config` sends `{"method":"patelebot/reload"}`
 /// over the daemon's mcp.sock after persisting `credentials.json`. The handler
 /// signals the gateway's daemon reload task to rebuild the credential-driven
 /// IM channel listeners without restarting any agent session or the daemon.
 fn is_reload_call(req: &serde_json::Value) -> bool {
     req.get("method").and_then(|m| m.as_str()) == Some("patelebot/reload")
-}
-
-/// v0.8.7 W2 (DB.3/DB.4) — handle one `permission/ask` request from a HITL
-/// session's `PermissionRequest` hook. Builds a 2-option (Approve / Deny)
-/// [`ChoicePrompt`], renders it to the bound IM chat as clickable buttons,
-/// and BLOCKS (with a TTL, holding NO lock) on the user's click — the exact
-/// blocking-External-pending mechanism as [`execute_interaction_ask`].
-///
-/// Request:  `{"jsonrpc":"2.0","id":N,"method":"permission/ask",
-///             "params":{"slug","role","tool_name","tool_input",
-///                       "session_id","cwd"}}`
-/// Response: `{"result":{"behavior":"allow"|"deny"}}` on a click,
-///           `{"result":{"timeout":true}}` on TTL lapse (hook → deny), or a
-///           JSON-RPC `error` when addressing / wiring is unavailable (the
-///           hook then fail-safe denies).
-async fn execute_permission_ask(
-    req: &serde_json::Value,
-    sink: Option<&GatewayEventSink>,
-    pending: Option<&PendingRegistry>,
-    gateway: Option<&GatewayHandle>,
-) -> serde_json::Value {
-    use crate::gateway::{GatewayEvent, GatewayEventKind};
-    use crate::pending::InteractionOrigin;
-    use crate::transport::MessageOption;
-    use patelebot_harness::{ChoiceOption, ChoicePrompt, ChoiceSelection};
-
-    let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
-    let err_resp = |msg: String| {
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id.clone(),
-            "error": { "code": -32000, "message": msg },
-        })
-    };
-
-    let (Some(sink), Some(pending)) = (sink, pending) else {
-        return err_resp("permission/ask: IM gateway not running".to_string());
-    };
-    let params = req
-        .pointer("/params")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    let slug = params.get("slug").and_then(|v| v.as_str()).unwrap_or("");
-    let role = params.get("role").and_then(|v| v.as_str()).unwrap_or("");
-    let tool_name = params
-        .get("tool_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if tool_name.is_empty() {
-        return err_resp("permission/ask: missing tool_name".to_string());
-    }
-    let tool_input = params
-        .get("tool_input")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-
-    // v0.8.8 F1 — the firing session's own patelebot sid (`s<N>`), reported by the
-    // hook via `session_sid` (sourced from `PATELEBOT_CHAT_SID` / `X-Patelebot-Sid`).
-    // 红线:patelebot 的 `s<N>` sid,不是 Anthropic 的 `session_id` UUID。
-    let session_sid = params
-        .get("session_sid")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("");
-    // Single source of truth for the approval-prompt destination: the firing
-    // session's live reply target (its `owner` ChatKey, set at spawn, keyed by
-    // sid via `reply_target_for`). Resolve it AND the canonical sid label in one
-    // read-only gateway lock dropped before the long await (lock discipline
-    // §7-1). NO registry fallback — the two-store addressing is gone; a missing
-    // binding is a spawn/bind-flow defect, surfaced precisely.
-    let (dest, sid_label) = match (gateway, session_sid.is_empty()) {
-        (Some(gw), false) => {
-            let guard = gw.lock().await;
-            (
-                guard.reply_target_for(session_sid),
-                guard.session_sid_for(session_sid),
-            )
-        }
-        _ => (None, None),
-    };
-    let Some(crate::gateway::ReplyTarget {
-        channel,
-        chat_id,
-        thread_ts,
-    }) = dest
-    else {
-        return err_resp(format!(
-            "permission/ask: no IM chat bound to firing session sid={session_sid:?} ({slug}/{role}); owner unset at spawn/bind — not falling back to the registry"
-        ));
-    };
-    let session_desc = match (&sid_label, role.is_empty()) {
-        (Some(sid), false) => format!("session {sid} ({role})"),
-        (Some(sid), true) => format!("session {sid}"),
-        (None, false) => format!("session ({role})"),
-        (None, true) => "session".to_string(),
-    };
-
-    let summary = summarize_tool_input(&tool_name, &tool_input);
-    let risk = crate::hitl::classify_tool_risk(&tool_name, &tool_input);
-    let title = format!(
-        "{badge} {session_desc} wants to run: {summary}",
-        badge = crate::hitl::risk_badge(risk),
-    );
-
-    // Mint a short token (≤16B ASCII, no `:` — the ChoicePrompt contract).
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let token = format!("p{:x}", (nanos as u64) & 0xff_ffff_ffff);
-
-    // The option `id`s are the decision wire values the hook maps to a
-    // PermissionRequest behavior; the labels are the human-clickable text.
-    let prompt = ChoicePrompt {
-        token: token.clone(),
-        title: title.clone(),
-        options: vec![
-            ChoiceOption {
-                id: "allow".to_string(),
-                label: "✅ Approve".to_string(),
-            },
-            ChoiceOption {
-                id: "deny".to_string(),
-                label: "⛔ Deny".to_string(),
-            },
-        ],
-        multi: false,
-    };
-    let message_options: Vec<MessageOption> = prompt
-        .options
-        .iter()
-        .enumerate()
-        .map(|(i, opt)| MessageOption {
-            weight: Default::default(),
-            data: format!("{token}:{i}"),
-            label: opt.label.clone(),
-            // v0.8.7 review-fix (R-H1) — carry the stable option id (e.g.
-            // "allow"/"deny") so the web SSE consumer can resolve by
-            // {token, selection=id} through the same pending machinery.
-            id: opt.id.clone(),
-        })
-        .collect();
-
-    // Register the External-origin pending (token-keyed); release the guard
-    // BEFORE the long await (lock discipline §7-1).
-    // v0.8.7 review-fix (R-L1) — a permission prompt blocks the whole turn, so
-    // it uses a SHORTER TTL than the 600s interaction/ask; fail-safe stays deny.
-    let (tx, rx) = tokio::sync::oneshot::channel::<ChoiceSelection>();
-    let ttl_secs = permission_prompt_timeout_secs();
-    let ttl = std::time::Duration::from_secs(ttl_secs);
-    {
-        let mut guard = pending.lock().await;
-        guard.register(
-            token.clone(),
-            prompt.clone(),
-            InteractionOrigin::External { reply: tx },
-            std::time::Instant::now() + ttl,
-        );
-        // v0.8.22 P1 (review §3.1-3) — tag this pending with its sid so a web
-        // SSE reconnect (or a brand-new tab) can re-seed it, same as the
-        // stream-json protocol's `ask_permission` does.
-        if let Some(sid) = sid_label.as_deref() {
-            guard.tag_sid(&token, sid.to_string());
-        }
-    }
-
-    // Render the approve/deny buttons in IM.
-    if sink
-        .send(GatewayEvent {
-            interim: false,
-            id: format!("permission-{token}"),
-            channel,
-            chat_id,
-            thread_ts,
-            content: title,
-            kind: GatewayEventKind::Answer,
-            attachments: Vec::new(),
-            options: message_options,
-            status: None,
-            // sid set so a per-session web UI stream can show the approval
-            // (None would route to IM fine but be filtered out of SSE).
-            sid: sid_label.clone(),
-            slug: if slug.is_empty() {
-                None
-            } else {
-                Some(slug.to_string())
-            },
-        })
-        .is_err()
-    {
-        pending.lock().await.take_by_token(&token);
-        return err_resp("permission/ask: gateway sink closed".to_string());
-    }
-
-    // v0.8.7 review-fix (R-L1) — emit a progress.jsonl line so an operator
-    // (`patelebot status` / dashboard / `progress`) sees the session is PARKED
-    // awaiting approval, not silently stuck. Best-effort: a write failure must
-    // never block the approval flow. progress.jsonl stays the state SoT (we
-    // only append; nothing here mutates session state).
-    emit_permission_prompt_outstanding(slug, role, &tool_name, &summary, ttl_secs);
-
-    // Block on the click, holding NO lock. The daemon enforces the TTL; on
-    // lapse the hook degrades to deny.
-    match tokio::time::timeout(ttl, rx).await {
-        Ok(Ok(selection)) => {
-            // The resolved id IS the decision ("allow" / "deny").
-            let behavior = match selection.ids.first().map(String::as_str) {
-                Some("allow") => "allow",
-                _ => "deny",
-            };
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "behavior": behavior },
-            })
-        }
-        _ => {
-            pending.lock().await.take_by_token(&token);
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "timeout": true },
-            })
-        }
-    }
-}
-
-/// v0.8.7 review-fix (R-L1) — append a `chat_permission_prompt_outstanding`
-/// line to the project's `progress.jsonl` so an operator sees the session is
-/// parked awaiting approval. Best-effort: resolve the path from env (the
-/// daemon process has `PATELEBOT_HOME`); any failure (no env, write error) is
-/// logged and swallowed — the approval flow must never depend on this signal.
-/// progress.jsonl stays the state SoT (append-only; nothing here mutates
-/// session state). A blank `slug` (the hook didn't pass one) is skipped.
-fn emit_permission_prompt_outstanding(
-    slug: &str,
-    role: &str,
-    tool_name: &str,
-    summary: &str,
-    ttl_secs: u64,
-) {
-    if slug.is_empty() {
-        return;
-    }
-    let Ok(paths) = patelebot_core::PatelebotPaths::from_env() else {
-        return;
-    };
-    let event = patelebot_core::progress::build_chat_permission_prompt_outstanding_event(
-        role, tool_name, summary, ttl_secs,
-    );
-    if let Err(e) = patelebot_core::progress::append_event(&paths.progress_jsonl(slug), &event) {
-        tracing::warn!(%slug, %role, %e, "failed to append permission-prompt-outstanding progress line");
-    }
-}
-
-/// v0.8.7 W2 (DB.4) — render a short, human-readable one-liner of a tool
-/// call for the approval prompt. Picks the most useful field per common tool
-/// (`Bash` → command, file tools → path) and truncates so the IM message
-/// stays compact. Falls back to the tool name when no obvious field exists.
-///
-/// v0.8.22 P0-2 — delegates to [`crate::hitl::summarize_tool_input`] (the
-/// SAME renderer the stream-json protocol's in-process HITL resolver uses),
-/// so an approval prompt reads identically regardless of which protocol
-/// produced it.
-fn summarize_tool_input(tool_name: &str, tool_input: &serde_json::Value) -> String {
-    crate::hitl::summarize_tool_input(tool_name, tool_input)
 }
 
 // =====================================================================
@@ -2624,11 +2324,8 @@ async fn run_agent_spawn_at(
         .trim()
         .to_string();
     let vendor = parse_session_vendor(args)?;
-    // Optional `permission_mode` (`skip` default / `hitl`).
-    let permission_mode = patelebot_harness::PermissionMode::parse_opt(
-        args.get("permission_mode").and_then(|v| v.as_str()),
-    )
-    .map_err(|e| format!("agent: {e}"))?;
+    // Approval prompting was removed; sessions always use `skip`.
+    let permission_mode = patelebot_harness::PermissionMode::Skip;
     // The child's own MCP tool face, persisted in its meta so every later
     // resume serves the same one. `full` is the default and is NOT stored.
     let tool_face = match args
@@ -5381,9 +5078,6 @@ async fn run_agent_read_roster_at(
             // reading one as the other is the failure this ends.
             if caller_sid == Some(v.sid.as_str()) {
                 row.insert("is_self".into(), serde_json::json!(true));
-            }
-            if v.waiting_approval {
-                row.insert("waiting_approval".into(), serde_json::json!(true));
             }
             // v0.9.0 W2 (F2) — delegation topology + attribution.
             if let Some(p) = &v.parent_sid {
@@ -8814,7 +8508,7 @@ mod session_tool_tests {
             pending: None,
             gateway: None,
         };
-        for method in ["permission/ask", "interaction/ask"] {
+        for method in ["interaction/ask"] {
             let req = json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": {}});
             let resp = dispatch
                 .dispatch_as(req, McpCaller::Admin)
@@ -8862,110 +8556,6 @@ mod session_tool_tests {
         assert_eq!(ok["result"]["content"][0]["text"], "done");
         let err = session_tool_response(json!(2), "boom".into(), true);
         assert_eq!(err["result"]["isError"], true);
-    }
-
-    // ── v0.8.7 W2 (DB.3/DB.4) — HITL permission/ask wiring ────────────────
-
-    #[test]
-    fn is_permission_ask_call_matches_only_the_raw_method() {
-        assert!(is_permission_ask_call(
-            &json!({ "method": "permission/ask" })
-        ));
-        // Not a tools/call, and not interaction/ask.
-        assert!(!is_permission_ask_call(
-            &json!({ "method": "interaction/ask" })
-        ));
-        assert!(!is_permission_ask_call(&call("agent", json!({}))));
-    }
-
-    #[test]
-    fn summarize_tool_input_picks_the_useful_field() {
-        // Bash → command.
-        assert_eq!(
-            summarize_tool_input("Bash", &json!({ "command": "rm -rf /tmp/x" })),
-            "Bash rm -rf /tmp/x"
-        );
-        // Write with no content → just the path (no dangling preview).
-        assert_eq!(
-            summarize_tool_input("Write", &json!({ "file_path": "/a/b.rs" })),
-            "Write /a/b.rs"
-        );
-        // No dedicated renderer + empty params → just the tool name.
-        assert_eq!(summarize_tool_input("Glob", &json!({})), "Glob");
-    }
-
-    /// v0.8.22 P1 (review §3.1-2) — delegates to `crate::hitl`'s
-    /// tool-aware summarizer: a `Write`/`Edit` approval now shows the
-    /// content/diff, not just the path (see `hitl.rs`'s own unit tests for
-    /// full per-tool coverage; this just locks in the CLI's delegation).
-    #[test]
-    fn summarize_tool_input_write_shows_content_preview() {
-        assert_eq!(
-            summarize_tool_input(
-                "Write",
-                &json!({ "file_path": "/a/b.rs", "content": "fn f(){}" })
-            ),
-            "Write /a/b.rs\n  + fn f(){}"
-        );
-    }
-
-    #[test]
-    fn summarize_tool_input_truncates_long_detail() {
-        let long = "x".repeat(500);
-        let out = summarize_tool_input("Bash", &json!({ "command": long }));
-        // Truncated with an ellipsis; comfortably bounded (~200-char cap).
-        assert!(out.ends_with('…'));
-        assert!(
-            out.chars().count() <= 207,
-            "got {} chars",
-            out.chars().count()
-        );
-    }
-
-    /// permission/ask with no gateway/sink/pending wired returns a JSON-RPC
-    /// error (the hook then fail-safe denies) — never panics. Deterministic:
-    /// passes `None` for sink/pending/gateway, so no socket / IM is touched.
-    #[tokio::test]
-    async fn permission_ask_without_gateway_returns_error() {
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "permission/ask",
-            "params": { "slug": "s", "role": "r", "tool_name": "Bash" }
-        });
-        let resp = execute_permission_ask(&req, None, None, None).await;
-        assert!(
-            resp.get("error").is_some(),
-            "no gateway ⇒ JSON-RPC error so the hook denies: {resp}"
-        );
-        assert_eq!(resp["id"], json!(7));
-    }
-
-    /// v0.8.7 review-fix (R-L1) — the resolved HITL permission-prompt TTL is
-    /// SHORTER than the 600s interaction/ask TTL (a tool-approval parks the
-    /// whole turn, so a fast fail-safe deny beats a long park). Exercises the
-    /// runtime resolver (default path, env unset) so the relation is a real
-    /// value comparison, not a const fold. The env override is exercised by an
-    /// integration test (separate process — env mutation discipline).
-    #[test]
-    fn permission_prompt_ttl_is_shorter_than_interaction_ttl() {
-        let ttl = permission_prompt_timeout_secs();
-        let interaction = INTERACTION_ASK_TIMEOUT_SECS;
-        assert!(
-            ttl < interaction,
-            "permission TTL ({ttl}s) must be shorter than interaction TTL ({interaction}s)"
-        );
-        assert!(ttl >= 1, "TTL must be clamped to >= 1s, got {ttl}");
-    }
-
-    /// v0.8.7 review-fix (R-L1) — `emit_permission_prompt_outstanding` with a
-    /// blank slug is a no-op (nothing to address) and never panics. The
-    /// env-resolved write path is covered by an integration test (separate
-    /// process); here we pin the cheap guard.
-    #[test]
-    fn emit_permission_prompt_outstanding_blank_slug_is_noop() {
-        // Must not panic / must not touch the filesystem for a blank slug.
-        emit_permission_prompt_outstanding("", "cto", "Bash", "rm -rf /", 120);
     }
 
     // ---------- v0.8.7 review-fix (R-L3) agent_read paging ----------
@@ -12189,7 +11779,7 @@ mod session_tool_tests {
             gateway: Some(std::sync::Arc::clone(&gw)),
         };
 
-        for method in ["interaction/ask", "permission/ask"] {
+        for method in ["interaction/ask"] {
             let from_node = dispatch
                 .dispatch_as(
                     json!({"jsonrpc":"2.0","id":1,"method":method,

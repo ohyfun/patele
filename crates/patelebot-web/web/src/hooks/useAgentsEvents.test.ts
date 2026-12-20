@@ -94,22 +94,13 @@ describe("parseAgentsEvent", () => {
     expect(ev).toMatchObject({ kind: "session_lifecycle", sid: "s4", slug: "demo" });
   });
 
-  it("keeps the interim marker and approval options, so the team view can tell a running turn (#209)", () => {
+  it("keeps the interim marker, so the team view can tell a running turn (#209)", () => {
     const interim = parseAgentsEvent(
       JSON.stringify({ kind: "answer", sid: "s1", content: "checking…", interim: true }),
     );
     expect(interim!.interim).toBe(true);
     const final = parseAgentsEvent(JSON.stringify({ kind: "answer", sid: "s1", content: "done" }));
     expect(final!.interim).toBeUndefined();
-    const approval = parseAgentsEvent(
-      JSON.stringify({
-        kind: "answer",
-        sid: "s1",
-        content: "run it?",
-        options: [{ label: "Approve", id: "allow" }, { bogus: true }],
-      }),
-    );
-    expect(approval!.options).toEqual([{ label: "Approve", id: "allow" }]);
   });
 
   it("parses a scheduled_changed frame as itself, never as an answer (#209)", () => {

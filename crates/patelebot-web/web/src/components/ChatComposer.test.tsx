@@ -396,20 +396,6 @@ describe("model menu (rows come from the vendor, never from a patelebot ladder)"
     expect(nonReasoning).not.toContain('data-testid="effort-group"');
   });
 
-  it("makes Pi strict-HITL's exact extension trade-off persistently visible", () => {
-    const html = renderMenu({
-      lang: "en",
-      draft: {
-        ...defaultDraft(),
-        vendor: "pi",
-        protocol: "stream-json",
-        hitl: true,
-      },
-    });
-    expect(html).toContain('data-testid="pi-hitl-tradeoff"');
-    expect(html).toContain("disables user extensions");
-    expect(html).toContain("Skills, context files, and prompt templates are unaffected");
-  });
 });
 
 // ── prefill (Home 快速开始 templates) ──────────────────────────────────────────

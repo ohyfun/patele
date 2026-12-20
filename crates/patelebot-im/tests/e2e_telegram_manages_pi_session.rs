@@ -220,36 +220,6 @@ async fn e2e_telegram_manages_pi_session() {
     .await;
     assert!(answer.content.starts_with("answer:hello"));
 
-    // 3) HITL approval → allow
-    gateway
-        .lock()
-        .await
-        .handle_text("telegram", "chat-1", "alice", "hitl:bash:manual")
-        .await
-        .expect("submit hitl turn");
-    let prompt = wait_for_outbox(&mock, Duration::from_secs(10), "approval prompt", |m| {
-        m.options.len() == 2 && m.options.iter().any(|o| o.id == "allow")
-    })
-    .await;
-    assert!(prompt.content.contains("bash"));
-    let token = prompt.options[0]
-        .data
-        .split(':')
-        .next()
-        .expect("token prefix")
-        .to_string();
-    gateway
-        .lock()
-        .await
-        .resolve_web_selection(&token, "allow")
-        .await
-        .expect("resolve approval");
-    let approved = wait_for_outbox(&mock, Duration::from_secs(10), "approved turn", |m| {
-        m.content.starts_with("approved:bash")
-    })
-    .await;
-    assert!(approved.content.starts_with("approved:bash"));
-
     // 4) /stop <sid> destroys the session through the shared entry point.
     let stopped = Gateway::handle_message_shared(
         gateway.clone(),

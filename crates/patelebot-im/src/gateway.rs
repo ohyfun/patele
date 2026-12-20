@@ -748,21 +748,20 @@ struct LiveCapacityCandidate {
     sid: String,
     idle: bool,
     last_active: String,
-    waiting_approval: bool,
 }
 
 /// Select the least-recently-active eligible live session. Idle sessions are
 /// always preferred; busy sessions are considered only when no idle candidate
 /// remains. Among ties, an older (lexically smaller) `last_active` wins; a sid
-/// compare is the final deterministic tiebreak. Sids and HITL waiters are
-/// excluded before ordering.
+/// compare is the final deterministic tiebreak. Sids in `excluded` are
+/// filtered before ordering.
 fn select_live_capacity_eviction(
     candidates: &[LiveCapacityCandidate],
     excluded: &HashSet<String>,
 ) -> Option<String> {
     candidates
         .iter()
-        .filter(|candidate| !excluded.contains(&candidate.sid) && !candidate.waiting_approval)
+        .filter(|candidate| !excluded.contains(&candidate.sid))
         .min_by(|a, b| {
             b.idle
                 .cmp(&a.idle)
@@ -808,7 +807,6 @@ struct ResidencySnapshot {
     adapter: Arc<dyn HarnessAdapter + Send + Sync>,
     thread: ThreadHandle,
     turn_in_flight: bool,
-    waiting_approval: bool,
     /// Persisted `meta.json::last_active` (see [`LiveCapacityCandidate`]).
     last_active: String,
     /// Time since the later of "installed in the live map" and "last event".
@@ -849,7 +847,6 @@ fn live_capacity_candidates(
             sid: row.sid.clone(),
             idle: !row.turn_in_flight && !outliving.contains(&row.sid),
             last_active: row.last_active.clone(),
-            waiting_approval: row.waiting_approval,
         })
         .collect()
 }
@@ -2440,36 +2437,6 @@ impl GatewayEventSink {
     }
 }
 
-/// Everything a HITL approval prompt needs to render + route for one
-/// session, resolved in one shot by [`Gateway::hitl_prompt_context_for`]
-/// (v0.8.22 P0-2). Shared by BOTH Pi HITL surfaces — the terminal
-/// protocol's `permission/ask` (over mcp.sock) and the stream-json
-/// protocol's in-process `can_use_tool` resolver — so they render the exact
-/// same prompt shape from the exact same session state.
-#[derive(Debug, Clone)]
-pub struct HitlPromptContext {
-    /// IM/web channel to render the approve/deny prompt on.
-    pub channel: String,
-    /// Platform chat/recipient id within `channel`.
-    pub chat_id: String,
-    /// The session's own platform thread (chat `thread_ts`), so the prompt
-    /// lands in the thread the session lives in. `None` on a single-stream
-    /// channel.
-    pub thread_ts: Option<String>,
-    /// The session's role (persona), for the "session sX (role) wants to
-    /// run …" label.
-    pub role: String,
-    /// The owning project's `progress.jsonl` path, for the best-effort
-    /// `chat_permission_prompt_outstanding` operator-visibility line.
-    /// `None` when the gateway was never given project paths (unit tests).
-    pub progress_path: Option<PathBuf>,
-    /// The owning project's slug. Stamped on the prompt event so the
-    /// project-filtered fleet stream (`/api/v1/agents/events`) shows it to
-    /// everyone who can see the project — an unattributed frame reaches the
-    /// operator only, so a tenant never saw its own approval prompts there.
-    pub slug: String,
-}
-
 /// A live session's delivery route ([`Gateway::reply_target_for`]): the
 /// frontend chat its output goes to, plus — on a channel that gives every
 /// session its own thread — that session's thread, so a file, a question or an
@@ -2621,15 +2588,6 @@ pub struct SessionView {
     /// requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// v0.8.23 review §1.3-D item 9 — true when a HITL approval is currently
-    /// outstanding for this sid ([`crate::pending::PendingInteractions::pending_for_sid`]).
-    /// Drives the "等待批准" attention badge (web rail/history rows) and the
-    /// IM `/sessions` top-pin. Cheap best-effort: [`Gateway::session_views`]
-    /// reads this via `try_lock` (never blocks on the async pending registry
-    /// — a momentary contention just omits the flag for that one call, never
-    /// panics/blocks). `#[serde(default)]` keeps older clients tolerant.
-    #[serde(default)]
-    pub waiting_approval: bool,
     /// v0.9.0 W2 (F2) — delegation parent sid (the spawner's principal), or
     /// `None` for a human/root session. Drives the `/sessions` + team-view
     /// tree. `#[serde(default)]` keeps older clients tolerant.
@@ -3471,8 +3429,8 @@ pub const GATEWAY_COMMANDS: &[GatewayCommandSpec] = &[
     },
     GatewayCommandSpec {
         name: "/new",
-        arg_hint: Some("[pi] [role] [hitl] [model=<id>] [effort=<level>] [mode=<mode>]"),
-        help: "start a new session (`hitl` = approve tools in IM; model=/effort= go to the vendor as typed)",
+        arg_hint: Some("[pi] [role] [model=<id>] [effort=<level>] [mode=<mode>]"),
+        help: "start a new session (model=/effort= go to the vendor as typed)",
         in_menu: true,
     },
     GatewayCommandSpec {
@@ -3940,16 +3898,6 @@ impl Gateway {
         pending: Arc<tokio::sync::Mutex<crate::pending::PendingInteractions>>,
     ) {
         self.pending = pending;
-    }
-
-    /// v0.8.22 P0-2 — the live pending-interaction registry `Arc`, whichever
-    /// one is currently wired (an externally-injected one via
-    /// [`Self::set_pending`], or the fresh default `Gateway::new_with_factory`
-    /// created). Lets a caller wire a HITL resolver onto the SAME registry the
-    /// gateway itself resolves IM/web clicks through, without having to know
-    /// which of the two it is.
-    pub fn pending_handle(&self) -> Arc<tokio::sync::Mutex<crate::pending::PendingInteractions>> {
-        Arc::clone(&self.pending)
     }
 
     /// Override the paneless first-event wait (default:
@@ -5971,12 +5919,6 @@ impl Gateway {
             }
             return self.resolve_selection(&chat, &reply.data).await;
         }
-        // Pi extension input/editor dialogs are represented by an External
-        // pending with no buttons. While one is tagged to this patelebot sid,
-        // the next text reply resolves it instead of becoming an agent turn.
-        if let Some(replies) = self.resolve_free_text(&chat, text).await? {
-            return Ok(replies);
-        }
         // (v0.8.5 D3) A bare number is a short-reply to a pending choice, but
         // only when one is outstanding for the current session; otherwise
         // it's ordinary text for the agent.
@@ -7185,7 +7127,6 @@ impl Gateway {
                     parsed.tuning.model.as_deref(),
                     parsed.tuning.effort.as_deref(),
                     parsed.tuning.mode.as_deref(),
-                    (parsed.permission_mode == PermissionMode::Hitl).then_some("hitl"),
                 ]
                 .into_iter()
                 .flatten()
@@ -7622,30 +7563,10 @@ impl Gateway {
     }
 
     /// Build the `/new` receipt. v0.8.8 F1 — every `/new` mints a fresh sid
-    /// (no more `(project, role)` reuse), so the posture is always exactly the
-    /// requested one; the receipt just names the new session + flags hitl.
-    ///
-    /// v0.8.22 P0-2 (review §3.1-1) — this claim is Pi-only-honest as of
-    /// this fix: BOTH Pi protocols now route non-allowlist tool calls to
-    /// an IM/web approval prompt (terminal via the `PermissionRequest` hook's
-    /// `permission/ask`; stream-json — the default — via the in-process
-    /// `can_use_tool` resolver `daemon::default_adapter_factory_with_stream_json_handle`
-    /// wires). Before this fix a `hitl` stream-json session silently denied
-    /// every non-allowlist tool with NO prompt ever rendered, making this
-    /// exact wording false for the default protocol. the legacy harness `hitl` sessions
-    /// are NOT covered (`codex_app_server.rs` documents: no legacy harness→IM
-    /// approval routing exists yet, so they stay locked-down rather than
-    /// prompting) — this receipt is still emitted for a legacy harness hitl spawn and
-    /// is honest ONLY in the "you get less access, not a bypass" sense, not
-    /// the "you'll be asked" sense a Pi user would read into it.
+    /// Format the `/new` confirmation. Every new session runs with the
+    /// single `skip` permission mode (approval prompting was removed).
     fn new_session_receipt(outcome: &StartOutcome) -> String {
-        let id = &outcome.id;
-        let suffix = if outcome.permission_mode.is_hitl() {
-            " (hitl: non-allowlist tools need IM approval)"
-        } else {
-            ""
-        };
-        format!("created session {id}{suffix}")
+        format!("created session {}", outcome.id)
     }
 
     async fn start_template_session(
@@ -12363,26 +12284,6 @@ impl Gateway {
         self.apply_pending(chat, p, selection).await
     }
 
-    async fn resolve_free_text(&self, chat: &ChatKey, text: &str) -> Result<Option<Vec<String>>> {
-        let Some(session_id) = self.current_session.get(chat) else {
-            return Ok(None);
-        };
-        let pending = {
-            let mut registry = self.pending.lock().await;
-            registry.drain_expired(Instant::now());
-            registry.take_free_text_for_sid(&session_id)
-        };
-        let Some(pending) = pending else {
-            return Ok(None);
-        };
-        let selection = ChoiceSelection {
-            token: pending.prompt.token.clone(),
-            ids: Vec::new(),
-            free_text: Some(text.to_string()),
-        };
-        self.apply_pending(chat, pending, selection).await.map(Some)
-    }
-
     /// Dispatch a resolved selection per the pending interaction's origin
     /// (v0.8.5). Directive origin re-enters `handle_directive` with the
     /// choice; External origin (D6, W2) delivers over the oneshot.
@@ -13022,26 +12923,6 @@ impl Gateway {
             lb.cmp(&la)
                 .then_with(|| session_index(&b.id).cmp(&session_index(&a.id)))
         });
-        // v0.8.23 review §1.3-D item 9 — the IM `/sessions` view (NOT the web
-        // bare-row feed `parse_sessions_reply` depends on) pins a session
-        // waiting on a HITL approval to the top: a stable sort on top of the
-        // recency order above, so ties within each group (waiting / not)
-        // keep their recency order. Cheap — reuses the existing pending
-        // registry (already shared with the daemon's `permission/ask`
-        // handler), no new progress.jsonl read.
-        let waiting_sids: HashSet<String> = if is_web {
-            HashSet::new()
-        } else {
-            let pend = self.pending.lock().await;
-            visible
-                .iter()
-                .filter(|s| pend.pending_for_sid(&s.id).is_some())
-                .map(|s| s.id.clone())
-                .collect()
-        };
-        if !waiting_sids.is_empty() {
-            visible.sort_by_key(|s| !waiting_sids.contains(&s.id));
-        }
         // Released sessions of the same scope, ACL-filtered on the persisted
         // owner (the stopped-session gate `chat_can_access_sid` walks), sharing
         // this render's project-principal memo so one `state.json` read covers
@@ -13180,12 +13061,6 @@ impl Gateway {
             // 💤 = released: real, resumable, just not holding a process.
             if source.is_released() {
                 row.push_str(" 💤");
-            }
-            // v0.8.23 review item 9 — ⏳ marks a session pinned to the top for
-            // an outstanding HITL approval. Prefixed last so it stays the
-            // leftmost glance cue.
-            if waiting_sids.contains(&sid) {
-                row = format!("⏳ {row}");
             }
             rendered.insert(sid, row);
         }
@@ -13772,15 +13647,6 @@ impl Gateway {
                 let model = meta
                     .as_ref()
                     .and_then(|m| m.model.clone().or_else(|| m.observed_model.clone()));
-                // v0.8.23 review item 9 — best-effort (never blocks): a
-                // `try_lock` failure (rare, momentary registry contention)
-                // just reports "not waiting" for this one snapshot rather
-                // than making the whole sync `session_views()` async.
-                let waiting_approval = self
-                    .pending
-                    .try_lock()
-                    .map(|guard| guard.pending_for_sid(&s.id).is_some())
-                    .unwrap_or(false);
                 SessionView {
                     sid: s.id.clone(),
                     project: s.project.clone(),
@@ -13804,7 +13670,6 @@ impl Gateway {
                     cost_usd,
                     tokens_total,
                     model,
-                    waiting_approval,
                     parent_sid: s.parent_sid.clone(),
                     delegation_depth: s.delegation_depth,
                     // Every row of the live map is by definition a session
@@ -14401,34 +14266,6 @@ impl Gateway {
         Some(ReplyTarget::from_key(&pump_target(session)))
     }
 
-    /// v0.8.22 P0-2 — everything a HITL approval prompt needs for `sid`, in
-    /// one lock acquisition: the live reply target ([`Self::reply_target_for`]),
-    /// the role (for the "session sX (role) wants to run …" label), and the
-    /// project's `progress.jsonl` path (best-effort operator visibility —
-    /// `None` when `project_paths` was never wired, e.g. unit tests). `None`
-    /// when `sid` is not tracked, so a firing resolver fails safe to deny
-    /// (no chat to ask) instead of panicking. Read-only, holds no `.await`.
-    pub fn hitl_prompt_context_for(&self, sid: &str) -> Option<HitlPromptContext> {
-        let session = self.sessions.get(sid)?;
-        let ReplyTarget {
-            channel,
-            chat_id,
-            thread_ts,
-        } = ReplyTarget::from_key(&pump_target(session));
-        let progress_path = self
-            .project_paths
-            .as_ref()
-            .map(|paths| paths.progress_jsonl(&session.project));
-        Some(HitlPromptContext {
-            channel,
-            chat_id,
-            thread_ts,
-            role: session.role.clone(),
-            progress_path,
-            slug: session.project.clone(),
-        })
-    }
-
     /// Create a session from the network API (W5b). Thin wrapper over
     /// `start_session`: the caller supplies the
     /// project + role + vendor + permission mode; the handle defaults to the
@@ -14727,7 +14564,6 @@ impl Gateway {
     /// is the catalog's copy of `meta.json` (already in memory).
     async fn residency_snapshot(&self) -> Vec<ResidencySnapshot> {
         let now = Instant::now();
-        let pending = self.pending.lock().await;
         self.sessions
             .values()
             .map(|session| {
@@ -14750,7 +14586,6 @@ impl Gateway {
                     adapter: Arc::clone(&session.adapter),
                     thread: session.thread.clone(),
                     turn_in_flight,
-                    waiting_approval: pending.pending_for_sid(&session.id).is_some(),
                     last_active: self.session_last_active(session),
                     idle_for: now.saturating_duration_since(floor),
                 }
@@ -14988,7 +14823,7 @@ impl Gateway {
         // is paid only for sessions that are otherwise ready to be released.
         let ripe: Vec<&ResidencySnapshot> = snapshot
             .iter()
-            .filter(|row| !row.turn_in_flight && !row.waiting_approval)
+            .filter(|row| !row.turn_in_flight)
             .filter(|row| idle_ripe(row))
             .collect();
         if ripe.is_empty() {
@@ -17926,55 +17761,6 @@ impl Gateway {
         });
     }
 
-    /// v0.8.7 review-fix (R-H1) — resolve a token-keyed pending choice from the
-    /// network API (the web HITL approve/deny path), by TOKEN + the chosen
-    /// option `id`. This is the web peer of an IM option click: it routes
-    /// through the EXACT same machinery (`take_by_token` → `apply_pending`),
-    /// resolving the SAME External-origin pending the blocked
-    /// `permission/ask` / `interaction/ask` hook is waiting on — it is NOT a
-    /// turn. A web `[Approve]` therefore makes the hook return `allow` (the
-    /// tool runs); `[Deny]` returns `deny` immediately (no 600s timeout).
-    ///
-    /// Returns `Ok(())` once the pending is consumed and its waiter delivered.
-    /// An unknown / expired token, or an `id` not in the prompt's option set,
-    /// is an `Err` the HTTP layer maps to a clean 4xx (never a turn, never a
-    /// 5xx). Drains lapsed prompts first so a late click on an expired choice
-    /// reads as absent. The `chat` passed to `apply_pending` is the synthetic
-    /// web key — only consulted for a Directive-origin re-entry; an External
-    /// (hook) origin delivers over its oneshot and ignores the chat.
-    pub async fn resolve_web_selection(&self, token: &str, option_id: &str) -> Result<()> {
-        let taken = {
-            let mut pend = self.pending.lock().await;
-            pend.drain_expired(Instant::now());
-            pend.take_by_token(token)
-        };
-        let Some(p) = taken else {
-            return Err(anyhow!("unknown or expired token"));
-        };
-        // Validate the chosen id against the prompt's real option set, so a
-        // bogus selection is rejected rather than silently denied. (If the id
-        // is absent we've already taken the pending; re-register would race, so
-        // we instead resolve it as the rejection — but the cleaner contract is
-        // a 4xx, and the pending is single-flight + about to time out anyway.)
-        if !p.prompt.options.is_empty() && !p.prompt.options.iter().any(|o| o.id == option_id) {
-            // Put the waiter out of its misery deterministically: an unknown id
-            // is treated as no valid choice → drop, which makes an External
-            // hook observe RecvError → its own fail-safe deny. We surface a
-            // 4xx to the web caller.
-            return Err(anyhow!("invalid option id for this prompt"));
-        }
-        let selection = ChoiceSelection {
-            token: token.to_string(),
-            ids: (!p.prompt.options.is_empty())
-                .then(|| option_id.to_string())
-                .into_iter()
-                .collect(),
-            free_text: p.prompt.options.is_empty().then(|| option_id.to_string()),
-        };
-        self.apply_pending(&web_api_chat(), p, selection).await?;
-        Ok(())
-    }
-
     /// Stop the session addressed by `sid` (W5b). Mirrors the
     /// `switch_current_role` teardown: abort
     /// the event pump, `close_thread` on the owning adapter, drop the
@@ -18966,8 +18752,7 @@ fn vendor_str(v: AgentVendor) -> &'static str {
 ///
 /// Everything comes from its `meta.json` (the one ledger shape), and whatever
 /// patelebot cannot observe is left absent rather than invented: no cost/token
-/// fabrication, no `waiting_approval` (patelebot relays no permission request for
-/// a thread it does not hold), no role (nothing was projected onto this
+/// fabrication, no role (nothing was projected onto this
 /// process), and `status` is never `working` — the only liveness patelebot has is
 /// when the client last spoke to `/mcp`, mirrored into `last_active`, so the row
 /// says `idle` and puts the honest silence in `last_activity_seconds`.
@@ -19012,7 +18797,6 @@ fn detached_body_view(
         cost_usd: meta.and_then(|m| m.cost_usd),
         tokens_total: meta.and_then(|m| m.tokens_total),
         model: meta.and_then(|m| m.model.clone().or_else(|| m.observed_model.clone())),
-        waiting_approval: false,
         parent_sid: meta.and_then(|m| m.parent_sid.clone()),
         delegation_depth: meta.map(|m| m.delegation_depth).unwrap_or(0),
         driveable: false,
@@ -19180,8 +18964,6 @@ fn released_session_view(
         cost_usd: meta.cost_usd,
         tokens_total: meta.tokens_total,
         model: meta.model.clone().or_else(|| meta.observed_model.clone()),
-        // patelebot relays no permission request for a thread it does not hold.
-        waiting_approval: false,
         parent_sid: meta.parent_sid.clone(),
         delegation_depth: meta.delegation_depth,
         // Sending it work resumes it by sid — that IS the contract.
@@ -19225,7 +19007,6 @@ fn external_node_view(meta: &SessionMeta) -> SessionView {
         cost_usd: meta.cost_usd,
         tokens_total: meta.tokens_total,
         model: meta.model.clone(),
-        waiting_approval: false,
         parent_sid: meta.parent_sid.clone(),
         delegation_depth: meta.delegation_depth,
         driveable: false,
@@ -21372,7 +21153,7 @@ struct NewSessionArgs {
 /// The one-line `/new` syntax, echoed by every parse error so a chat user
 /// never has to leave the conversation to find the shape.
 const NEW_COMMAND_SYNTAX: &str =
-    "/new [pi] [role] [hitl|skip] [terminal|acp] [model=<id>] [effort=<level>] [mode=<mode>]";
+    "/new [pi] [role] [terminal|acp] [model=<id>] [effort=<level>] [mode=<mode>]";
 
 /// Parse the tokens after `/new`.
 ///
@@ -21383,23 +21164,21 @@ const NEW_COMMAND_SYNTAX: &str =
 ///   (`m=` / `e=` short forms). Matched BEFORE the bare-token arms so a
 ///   mistyped key (`modle=opus`) surfaces as an error instead of quietly
 ///   becoming the session's role name.
-/// - **flags** — `hitl`/`skip`, `terminal`/`acp`/`stream-json`.
+/// - **flags** — `terminal`/`acp`/`stream-json` (validated, fixed channel).
 /// - **the first remaining bare token** — the role. v0.8.18 (owner): NO role
-///   token ⇒ **roleless**; no explicit `-` needed. So `/new pi` and
-///   `/new pi hitl` are both roleless, while `/new pi reviewer hitl` is role
-///   `reviewer` + hitl.
+///   token ⇒ **roleless**; no explicit `-` needed. So `/new pi` is roleless,
+///   while `/new pi reviewer` is role `reviewer`.
 ///
 /// `model` / `effort` are carried into [`SpawnTuning`] untouched: the vendor
 /// owns the verdict on its own value set, and a bad token must come back as
 /// the vendor's own spawn error rather than as a session that silently ran at
-/// the default. Defaults = skip + stream-json; the protocol axis is fixed —
+/// the default. Role defaults to empty; the protocol axis is fixed —
 /// a `terminal`/`acp` flag is validated but never changes the channel.
 fn parse_new_command_args(args: &[&str]) -> Result<NewSessionArgs> {
     let mut rest = args.iter().copied();
     let vendor = parse_vendor(rest.next().unwrap_or("pi"))?;
     let mut role = String::new();
     let mut role_set = false;
-    let mut permission_mode = PermissionMode::Skip;
     // The channel is fixed to stream-json: Pi RPC is canonical stream-json at
     // the gateway boundary even though its child wire is Pi's own JSONL
     // protocol. A protocol token in `/new` is validated but never changes it.
@@ -21426,9 +21205,6 @@ fn parse_new_command_args(args: &[&str]) -> Result<NewSessionArgs> {
             continue;
         }
         match tok {
-            "hitl" | "skip" => {
-                permission_mode = PermissionMode::parse_opt(Some(tok)).map_err(|e| anyhow!(e))?;
-            }
             "terminal" | "tmux" | "stream-json" | "streamjson" | "stream_json" | "acp" => {
                 // Validated for an actionable error, then ignored: the channel
                 // is fixed (see `protocol` above).
@@ -21448,7 +21224,7 @@ fn parse_new_command_args(args: &[&str]) -> Result<NewSessionArgs> {
     Ok(NewSessionArgs {
         vendor,
         role,
-        permission_mode,
+        permission_mode: PermissionMode::Skip,
         protocol,
         tuning,
     })

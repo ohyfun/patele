@@ -136,57 +136,34 @@ pub enum ExecutionMode {
     Chat,
 }
 
-/// v0.8.7 W2 (DB.1) — per-session permission posture for a chat session.
-///
-/// - `Skip` (default) — spawn `pi --dangerously-skip-permissions`
-///   (today's behavior): every tool runs without prompting. Unchanged for
-///   every existing session.
-/// - `Hitl` (human-in-the-loop) — spawn with `--permission-mode default`
-///   and DROP the skip flag so Pi's native permission ask-path stays
-///   alive. A non-allowlist tool call then fires the `PermissionRequest`
-///   hook, which patelebot turns into an IM approve/deny prompt. Allowlist /
-///   auto-allowed tools never prompt (we leverage Pi's own allow-list).
-///
-/// Carried on [`SpawnCtx`] so it threads through every spawn path; stored
-/// on the gateway session record so a resume re-applies it. Lives in
-/// `patelebot-harness` (not `patelebot-core`) because the dependency direction is
-/// `core → harness`; `patelebot-core` re-exports it next to [`AgentVendor`].
+/// Per-session permission posture (kept as an always-skip marker for
+/// persisted session metadata / wire compatibility). The interactive
+/// approval (HITL) mode was removed: every managed session runs without
+/// per-tool approval prompts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PermissionMode {
-    /// `--dangerously-skip-permissions` (default; no prompts).
+    /// No permission prompts.
     #[default]
+    #[serde(alias = "hitl")]
     Skip,
-    /// `--permission-mode default`; non-allowlist tools prompt via hook.
-    Hitl,
 }
 
 impl PermissionMode {
-    /// Parse an optional wire token (`"skip"` / `"hitl"`, case-insensitive).
-    /// `None` / empty ⇒ [`PermissionMode::Skip`] (the default everywhere).
-    /// An unrecognized non-empty token is an `Err` so a typo surfaces
-    /// instead of silently downgrading to skip.
+    /// Parse an optional wire token. `None` / empty / `"skip"` → `Skip`;
+    /// any other value (including the retired `"hitl"`) is rejected.
     pub fn parse_opt(raw: Option<&str>) -> Result<Self, String> {
         match raw.map(str::trim).unwrap_or("") {
             "" | "skip" => Ok(PermissionMode::Skip),
-            "hitl" => Ok(PermissionMode::Hitl),
             other => Err(format!(
-                "invalid permission mode `{other}`: expected `skip` or `hitl`"
+                "unsupported permission mode `{other}`: only `skip` is supported"
             )),
         }
     }
 
-    /// Lowercase wire string (`"skip"` / `"hitl"`) for API / view shapes.
+    /// Lowercase wire string (`"skip"`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            PermissionMode::Skip => "skip",
-            PermissionMode::Hitl => "hitl",
-        }
-    }
-
-    /// True for [`PermissionMode::Hitl`] — the spawn drops the skip flag.
-    pub fn is_hitl(self) -> bool {
-        matches!(self, PermissionMode::Hitl)
+        "skip"
     }
 }
 
@@ -976,50 +953,6 @@ pub enum ThreadEvent {
 /// named around `ThreadEvent`.
 pub type CanonicalEvent = ThreadEvent;
 
-/// Vendor-neutral approval request passed from a harness into the shared
-/// IM/web pending-interaction layer. Pi's RPC bridge populates this for strict
-/// HITL tool calls; other vendor-native approval surfaces can use the same
-/// semantic/risk shape without exposing their wire protocol to the gateway.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApprovalIR {
-    pub req_id: String,
-    pub vendor: AgentVendor,
-    pub kind: ApprovalKind,
-    pub risk: ApprovalRisk,
-    pub scope: ApprovalScope,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    #[serde(default)]
-    pub raw: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalKind {
-    Command,
-    FileChange,
-    Permission,
-    Question,
-    ToolUse,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalRisk {
-    Low,
-    Medium,
-    High,
-    Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalScope {
-    Once,
-    Session,
-    Always,
-}
-
 // =====================================================================
 // v0.8.5 — Session command/interaction/status vocabulary (D1/D3/P3)
 //
@@ -1622,11 +1555,8 @@ pub struct SpawnCtx {
     /// preset), and Pi as its ACP session mode (`session/set_mode`:
     /// `default` | `accept-edits` | `auto` | `plan`, validated by agy).
     pub mode: Option<String>,
-    /// v0.8.7 W2 (DB.1) — per-session permission posture. `Skip` (default)
-    /// keeps today's `--dangerously-skip-permissions` spawn; `Hitl` drops
-    /// that flag, spawns `--permission-mode default`, and installs the
-    /// `PermissionRequest` hook so non-allowlist tools prompt the IM user.
-    /// Pi-only lever today (legacy harness uses its own sandbox model).
+    /// Legacy permission-posture marker. Always [`PermissionMode::Skip`];
+    /// kept so existing spawn paths / persisted metadata deserialize.
     pub permission_mode: PermissionMode,
     /// v0.8.7 review-fix (R-M1) — per-session secret for the cto scheduling
     /// gate, injected into the pane env as `PATELEBOT_CHAT_SECRET` at spawn so
@@ -2292,55 +2222,26 @@ mod tests {
     }
 
     #[test]
-    fn permission_mode_default_is_skip() {
-        // The default everywhere is skip (preserves today's behavior).
+    fn permission_mode_only_accepts_skip() {
         assert_eq!(PermissionMode::default(), PermissionMode::Skip);
-        assert!(!PermissionMode::default().is_hitl());
-    }
-
-    #[test]
-    fn permission_mode_parse_opt_covers_all_cases() {
-        // None / empty / "skip" → Skip.
         assert_eq!(PermissionMode::parse_opt(None), Ok(PermissionMode::Skip));
         assert_eq!(
             PermissionMode::parse_opt(Some("")),
             Ok(PermissionMode::Skip)
         );
         assert_eq!(
-            PermissionMode::parse_opt(Some("  ")),
-            Ok(PermissionMode::Skip)
-        );
-        assert_eq!(
             PermissionMode::parse_opt(Some("skip")),
             Ok(PermissionMode::Skip)
         );
-        // "hitl" (with whitespace) → Hitl.
-        assert_eq!(
-            PermissionMode::parse_opt(Some("hitl")),
-            Ok(PermissionMode::Hitl)
-        );
-        assert_eq!(
-            PermissionMode::parse_opt(Some(" hitl ")),
-            Ok(PermissionMode::Hitl)
-        );
-        // A bad token is an Err (a typo surfaces, not a silent downgrade).
+        assert!(PermissionMode::parse_opt(Some("hitl")).is_err());
         assert!(PermissionMode::parse_opt(Some("bogus")).is_err());
-        assert!(PermissionMode::parse_opt(Some("auto")).is_err());
-    }
-
-    #[test]
-    fn permission_mode_serde_is_lowercase() {
         assert_eq!(
             serde_json::to_string(&PermissionMode::Skip).unwrap(),
             "\"skip\""
         );
-        assert_eq!(
-            serde_json::to_string(&PermissionMode::Hitl).unwrap(),
-            "\"hitl\""
-        );
-        assert_eq!(PermissionMode::Hitl.as_str(), "hitl");
+        // Legacy persisted metadata with the retired `hitl` value still loads.
         let back: PermissionMode = serde_json::from_str("\"hitl\"").unwrap();
-        assert_eq!(back, PermissionMode::Hitl);
+        assert_eq!(back, PermissionMode::Skip);
     }
 
     #[test]

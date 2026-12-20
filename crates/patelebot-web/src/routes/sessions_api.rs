@@ -67,9 +67,8 @@ use axum::{
 };
 use futures::stream::StreamExt;
 use patelebot_harness::execution::turns_mirror::{turns_jsonl_path, TurnRecord};
-use patelebot_harness::{AgentVendor, ChoicePrompt, PermissionMode, SessionProtocol};
+use patelebot_harness::{AgentVendor, PermissionMode, SessionProtocol};
 use patelebot_im::gateway::{GatewayEvent, SessionView};
-use patelebot_im::transport::MessageOption;
 use serde::Deserialize;
 use serde_json::json;
 use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
@@ -315,17 +314,12 @@ fn apply_progress_activity_status(
 }
 
 /// POST body for session creation — `role` (required), `vendor` (optional,
-/// defaults `pi`), `permission_mode` (optional, `skip` default / `hitl`).
-/// Accepts form or JSON via [`FormOrJson`].
+/// defaults `pi`). Accepts form or JSON via [`FormOrJson`].
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateSessionForm {
     pub role: String,
     #[serde(default)]
     pub vendor: Option<String>,
-    /// v0.8.7 W2 (DB.1) — `"skip"` (default) or `"hitl"`. Hitl drops the
-    /// skip flag at spawn so non-allowlist tool calls prompt the IM user.
-    #[serde(default)]
-    pub permission_mode: Option<String>,
     /// Accepted for backward compatibility; a pi session always runs the
     /// stream-json RPC protocol, so the value is validated but ignored.
     #[serde(default)]
@@ -378,8 +372,8 @@ fn spawn_tuning_from_form(
 /// Creates a new session via the spine. v0.8.8 F1 — ALWAYS mints a fresh sid
 /// (no `(project, role)` dedup), so a project can run multiple same-role
 /// sessions side by side. v0.8.8 F2-web — an empty `role` is a valid roleless
-/// session (roleless). 201 `{sid}` on success. 400 on a bad vendor token or
-/// bad permission_mode. 422 when a NAMED role has no `.claude/agents/<role>.md`
+/// session (roleless). 201 `{sid}` on success. 400 on a bad vendor token.
+/// 422 when a NAMED role has no `.claude/agents/<role>.md`
 /// (a caller mistake, R-M6; an empty role is NOT this case). 503 with no
 /// gateway. 500 if the gateway create fails for a genuine internal reason
 /// (project not registered / adapter spawn error).
@@ -391,7 +385,7 @@ fn spawn_tuning_from_form(
     request_body(content = CreateSessionForm, description = "Session to create (JSON or x-www-form-urlencoded)"),
     responses(
         (status = 201, description = "Created; `{sid}`", body = serde_json::Value),
-        (status = 400, description = "Bad vendor / bad permission_mode"),
+        (status = 400, description = "Bad vendor or protocol token"),
         (status = 422, description = "Unknown NAMED role (no `.claude/agents/<role>.md`); empty role is allowed (roleless)"),
         (status = 503, description = "No live gateway (standalone web)"),
         (status = 500, description = "Gateway create failed (internal)"),
@@ -429,11 +423,8 @@ pub(crate) async fn handle_create_session(
         Ok(v) => v,
         Err(msg) => return create_error(StatusCode::BAD_REQUEST, msg, mode),
     };
-    // v0.8.7 W2 (DB.1) — optional `permission_mode` body field; default skip.
-    let permission_mode = match PermissionMode::parse_opt(form.permission_mode.as_deref()) {
-        Ok(m) => m,
-        Err(msg) => return create_error(StatusCode::BAD_REQUEST, msg, mode),
-    };
+    // Approval prompting was removed; new sessions always use `skip`.
+    let permission_mode = PermissionMode::Skip;
     // The optional `protocol` body field is still validated so a malformed
     // value gets an honest 400, but a pi session always runs stream-json.
     if let Err(msg) = SessionProtocol::parse_opt(form.protocol.as_deref()) {
@@ -1339,89 +1330,6 @@ pub(crate) async fn handle_cancel_scheduled(
     }
 }
 
-/// POST body for resolving a pending choice (the HITL approve/deny path) —
-/// `token` (the pending-resolution token carried on the SSE choice frame) +
-/// `selection` (the chosen option `id`, e.g. `"allow"` / `"deny"`). Form or
-/// JSON. v0.8.7 review-fix (R-H1).
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct ResolveForm {
-    /// Pending-resolution token (from the SSE choice frame's `token`).
-    pub token: String,
-    /// Chosen option id (the SSE choice frame's `options[].id`).
-    pub selection: String,
-}
-
-/// `POST /api/v1/sessions/{sid}/resolve`
-///
-/// v0.8.7 review-fix (R-H1) — resolve a token-keyed pending choice (the web
-/// HITL approve/deny click) through the SAME gateway machinery an IM option
-/// click uses ([`Gateway::resolve_web_selection`] → `take_by_token` →
-/// `apply_pending`). This is **not** a turn: it delivers the decision to the
-/// blocked `permission/ask` hook so `[Approve]` makes the tool actually run
-/// and `[Deny]` denies immediately (no 600s timeout). 200 `{resolved:true}`
-/// on success. 400 on empty token/selection. 404 (clean 4xx, never a turn)
-/// when the token is unknown/expired or the selection is not a valid option
-/// for that prompt. 503 with no gateway.
-///
-/// The `{sid}` is the addressing namespace for parity with the other session
-/// endpoints; resolution itself is token-global (a pending is keyed by its
-/// token, unique per outstanding prompt), so the token is the authority.
-#[utoipa::path(
-    post,
-    path = "/api/v1/sessions/{sid}/resolve",
-    tag = "sessions",
-    params(("sid" = String, Path, description = "Gateway session id (`s{n}`)")),
-    request_body(content = ResolveForm, description = "Pending resolution (JSON or x-www-form-urlencoded)"),
-    responses(
-        (status = 200, description = "Resolved; the decision was delivered to the waiting hook. `{resolved:true}`", body = serde_json::Value),
-        (status = 400, description = "Empty token or selection"),
-        (status = 404, description = "Unknown/expired token or invalid selection (NOT submitted as a turn)"),
-        (status = 503, description = "No live gateway (standalone web)"),
-    ),
-)]
-pub(crate) async fn handle_session_resolve(
-    State(app): State<AppState>,
-    Extension(identity): Extension<crate::auth::Identity>,
-    Path(sid): Path<String>,
-    FormOrJson(form, mode): FormOrJson<ResolveForm>,
-) -> Response {
-    if let Some(deny) = gate_sid(&app, &identity, &sid).await {
-        return deny;
-    }
-    let Some(gw) = app.gateway.as_ref() else {
-        return no_gateway();
-    };
-    let token = form.token.trim();
-    let selection = form.selection.trim();
-    if token.is_empty() || selection.is_empty() {
-        return create_error(
-            StatusCode::BAD_REQUEST,
-            "token and selection must not be empty".into(),
-            mode,
-        );
-    }
-    let result = {
-        // resolve_web_selection takes &self (the pending registry is behind its
-        // own inner lock), so a shared guard suffices.
-        let guard = gw.lock().await;
-        guard.resolve_web_selection(token, selection).await
-    };
-    match result {
-        Ok(()) => Json(json!({"resolved": true})).into_response(),
-        Err(err) => {
-            // Unknown/expired token or a bad option id — a clean 4xx, never a
-            // turn (the whole point of R-H1). 404 mirrors the unknown-session
-            // shape the other session endpoints return.
-            tracing::warn!(%sid, %err, "resolve_web_selection failed");
-            (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": format!("resolve failed: {err}")})),
-            )
-                .into_response()
-        }
-    }
-}
-
 /// Query-string fallback for `Last-Event-ID` (v0.8.22 P1, review §3.1-3).
 /// `EventSource` cannot set arbitrary request headers, and
 /// [`handle_session_events`] deliberately opens a BRAND NEW `EventSource` on
@@ -1450,99 +1358,24 @@ pub(crate) fn parse_last_event_id(headers: &HeaderMap, query: &SessionEventsQuer
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-/// Rebuild the exact [`GatewayEvent`] shape the HITL approval flow
-/// (`patelebot_im::hitl::ask_permission` / `patelebot-cli`'s
-/// `execute_permission_ask`) originally broadcast, from the
-/// [`patelebot_im::pending::PendingInteractions`] entry alone — used to
-/// re-seed a still-outstanding approval on SSE (re)connect (v0.8.22 P1,
-/// review §3.1-3). The `id` mirrors the original (`"permission-{token}"`)
-/// so [`session_event_payload`] renders the identical `token`/`options`
-/// shape the live broadcast used.
-fn synthetic_approval_event(sid: &str, prompt: &ChoicePrompt) -> GatewayEvent {
-    use patelebot_im::gateway::GatewayEventKind;
-    GatewayEvent {
-        // Re-seeds the live prompt above: the turn is waiting, not over (#209).
-        interim: true,
-        id: format!("permission-{}", prompt.token),
-        channel: String::new(),
-        chat_id: String::new(),
-        thread_ts: None,
-        content: prompt.title.clone(),
-        kind: GatewayEventKind::Answer,
-        attachments: Vec::new(),
-        options: prompt
-            .options
-            .iter()
-            .enumerate()
-            .map(|(i, opt)| MessageOption {
-                weight: Default::default(),
-                data: format!("{}:{i}", prompt.token),
-                label: opt.label.clone(),
-                id: opt.id.clone(),
-            })
-            .collect(),
-        status: None,
-        sid: Some(sid.to_string()),
-        // Not resolvable from a bare `(sid, prompt)` pair; the reseed just
-        // won't ACL-filter into the team view's global SSE for a tenant
-        // (admin-visible only). Known scope reduction (W4).
-        slug: None,
-    }
-}
-
 /// Build the catch-up batch a (re)connecting SSE client gets BEFORE the live
-/// tail (v0.8.22 P1, review §3.1-3): the ring's best-effort backlog replay
-/// (only when the caller sent a `last_id` watermark) PLUS an unconditional
-/// pending-approval reseed. The reseed is independent of ring contents/
-/// `last_id` on purpose — a brand-new tab with no watermark at all must
-/// still see a still-outstanding approval, not just a reconnecting one whose
-/// gap happens to be covered by the ring. Skips the reseed when the ring
-/// replay already carries that same approval's token (avoids an
-/// always-visible double-render on a plain reconnect).
-///
-/// Returns `(seq, event)` pairs rather than rendered [`Event`]s — split out
-/// so this is unit-testable with plain assertions (mirrors why
-/// [`session_event_payload`] is split from [`session_event`]: asserting on
-/// an axum `Event`'s rendered body is awkward). [`build_catchup_events`] is
-/// the thin wrapper the handler actually calls.
+/// tail: the ring's best-effort backlog replay when the caller sent a
+/// `last_id` watermark.
 async fn build_catchup_entries(
     app: &AppState,
     sid: &str,
     last_id: Option<u64>,
 ) -> Vec<(u64, GatewayEvent)> {
-    let Some(gw) = app.gateway.as_ref() else {
-        return Vec::new();
-    };
-    let ring_entries: Vec<crate::ring::RingEntry> = match last_id {
+    match last_id {
         Some(since) => app
             .session_ring
             .replay_since(sid, since)
             .into_iter()
             .filter(|e| !is_im_only_event(&e.event))
+            .map(|e| (e.seq, e.event))
             .collect(),
         None => Vec::new(),
-    };
-    let already_seeded_token = ring_entries
-        .iter()
-        .rev()
-        .find_map(|e| approval_token(&e.event));
-
-    let mut entries: Vec<(u64, GatewayEvent)> =
-        ring_entries.into_iter().map(|e| (e.seq, e.event)).collect();
-
-    let pending_prompt = {
-        let pending = gw.lock().await.pending_handle();
-        let guard = pending.lock().await;
-        guard.pending_for_sid(sid).map(|p| p.prompt.clone())
-    };
-    if let Some(prompt) = pending_prompt {
-        if already_seeded_token.as_deref() != Some(prompt.token.as_str()) {
-            let synthetic = synthetic_approval_event(sid, &prompt);
-            let seq = app.session_ring.record(sid, synthetic.clone());
-            entries.push((seq, synthetic));
-        }
     }
-    entries
 }
 
 /// Render [`build_catchup_entries`]'s output as SSE [`Event`]s — the form
@@ -1568,12 +1401,9 @@ async fn build_catchup_events(app: &AppState, sid: &str, last_id: Option<u64>) -
 /// v0.8.22 P1 (review §3.1-3) — before the live tail, a (re)connecting
 /// client gets a catch-up batch ([`build_catchup_events`]): the ring's
 /// best-effort backlog replay when `Last-Event-ID` (header or
-/// `?last_event_id=` query fallback) names a watermark, PLUS an
-/// unconditional pending-approval reseed so an outstanding HITL approval
-/// renders again on ANY (re)connect — including a brand-new tab that never
-/// had a watermark. Every emitted frame now carries an SSE `id:` (the
-/// ring's per-sid monotonic seq) so the client can dedupe a replayed/
-/// reseeded frame against one it already rendered.
+/// `?last_event_id=` query fallback) names a watermark. Every emitted frame
+/// carries an SSE `id:` (the ring's per-sid monotonic seq) so the client can
+/// dedupe a replayed frame against one it already rendered.
 ///
 /// No-gateway: a 503 here would close the `EventSource` and the SPA would
 /// retry-loop, so we instead emit a single `gateway_unavailable` SSE frame
@@ -1588,7 +1418,7 @@ async fn build_catchup_events(app: &AppState, sid: &str, last_id: Option<u64>) -
 /// OpenAPI note: this is a **Server-Sent Events** stream, which OpenAPI
 /// cannot fully model as a JSON response body. The response is declared
 /// as `text/event-stream`; each `event: progress` frame's `data` is a
-/// JSON line `{id, sid, kind:"answer"|"progress", content, done?, options?}`,
+/// JSON line `{id, sid, kind:"answer"|"progress", content, done?}`,
 /// and the SSE frame itself carries an `id:` (the replay-ring seq).
 ///
 /// #247 — `event: turn_state` frames (`data` = `{sid, kind:"turn_state",
@@ -1607,7 +1437,7 @@ async fn build_catchup_events(app: &AppState, sid: &str, last_id: Option<u64>) -
         ("last_event_id" = Option<String>, Query, description = "Reconnect watermark (query fallback for the `Last-Event-ID` header — EventSource can't set custom headers)"),
     ),
     responses(
-        (status = 200, description = "SSE stream (text/event-stream). Frames: `event: progress` with `data` = `{id, sid, kind, content, done?, options?}`, each carrying an SSE `id:` seq; `event: turn_state` with `data` = `{sid, kind:\"turn_state\", busy, elapsed_seconds, after_seq}` (no `id:`) — sent on connect, whenever the session's in-flight turn starts, ends or is replaced (whoever started it), and periodically while busy; only a frame with a seq above `after_seq` can end that turn. Never 503 — a no-gateway path emits one `gateway_unavailable` frame then keep-alives.", content_type = "text/event-stream"),
+        (status = 200, description = "SSE stream (text/event-stream). Frames: `event: progress` with `data` = `{id, sid, kind, content, done?}`, each carrying an SSE `id:` seq; `event: turn_state` with `data` = `{sid, kind:\"turn_state\", busy, elapsed_seconds, after_seq}` (no `id:`) — sent on connect, whenever the session's in-flight turn starts, ends or is replaced (whoever started it), and periodically while busy; only a frame with a seq above `after_seq` can end that turn. Never 503 — a no-gateway path emits one `gateway_unavailable` frame then keep-alives.", content_type = "text/event-stream"),
     ),
 )]
 pub(crate) async fn handle_session_events(
@@ -2176,17 +2006,6 @@ fn session_event(ev: &GatewayEvent, seq: u64) -> Event {
 /// The JSON payload [`session_event`] serializes (split out for unit tests —
 /// asserting on an `axum` `Event`'s rendered body is awkward).
 ///
-/// v0.8.7 review-fix (R-H1): a choice prompt (e.g. the HITL approve/deny
-/// bubble) now also carries the resolution `token` plus, per option, its
-/// stable `id` — so the SPA can resolve the pending via
-/// `POST /api/v1/sessions/{sid}/resolve {token, selection=id}` (the SAME
-/// token-keyed pending the IM click resolves), instead of misfiring the
-/// option index as a brand-new turn (which never resolved the pending and
-/// let the blocked permission hook time out to deny). The `options` array
-/// stays backward-friendly: each entry is `{label, id}`. The token is parsed
-/// from the option callback `data` (`"{token}:{idx}"`), the single source of
-/// the token on the wire.
-///
 /// v0.9.0 W4 (F4) — also carries `slug` (unconditionally, `null` when
 /// unknown) and, for a [`GatewayEventKind::Delegation`], the
 /// `relation`/`parent_sid`/`child_sid`/`title?`/`reason?` fields — so
@@ -2278,28 +2097,7 @@ pub(crate) fn session_event_payload(ev: &GatewayEvent) -> serde_json::Value {
         payload["state"] = json!(state);
         payload["reason"] = json!(reason);
     }
-    if !ev.options.is_empty() {
-        payload["options"] = serde_json::Value::Array(
-            ev.options
-                .iter()
-                .map(|o| json!({ "label": o.label, "id": o.id }))
-                .collect(),
-        );
-        if let Some(token) = approval_token(ev) {
-            payload["token"] = serde_json::Value::String(token);
-        }
-    }
     payload
-}
-
-/// Extract the pending-resolution token from a choice-prompt event. Every
-/// option's callback `data` is `"{token}:{idx}"` (the single on-wire carrier
-/// of the token), so the token is the prefix before the first `:` of the
-/// first option. `None` when there are no options or the shape is unexpected
-/// (the SPA then omits the resolve affordance rather than guess).
-fn approval_token(ev: &GatewayEvent) -> Option<String> {
-    let data = &ev.options.first()?.data;
-    data.split_once(':').map(|(token, _)| token.to_string())
 }
 
 /// Synthetic lag/close frame — mirrors [`super::sse`]'s `reconnect_hint`.
@@ -2675,32 +2473,6 @@ mod tests {
     }
 
     #[test]
-    fn create_session_form_parses_optional_permission_mode() {
-        // v0.8.7 W2 (DB.1) — JSON body with permission_mode → parsed; absent
-        // field → None → default skip at the handler.
-        let with: CreateSessionForm =
-            serde_json::from_str(r#"{"role":"r","permission_mode":"hitl"}"#).unwrap();
-        assert_eq!(with.permission_mode.as_deref(), Some("hitl"));
-        assert_eq!(
-            PermissionMode::parse_opt(with.permission_mode.as_deref()).unwrap(),
-            PermissionMode::Hitl
-        );
-
-        let without: CreateSessionForm = serde_json::from_str(r#"{"role":"r"}"#).unwrap();
-        assert!(without.permission_mode.is_none());
-        assert_eq!(
-            PermissionMode::parse_opt(without.permission_mode.as_deref()).unwrap(),
-            PermissionMode::Skip,
-            "absent permission_mode ⇒ skip"
-        );
-
-        // A bad token is rejected at the API edge (→ 400).
-        let bad: CreateSessionForm =
-            serde_json::from_str(r#"{"role":"r","permission_mode":"nope"}"#).unwrap();
-        assert!(PermissionMode::parse_opt(bad.permission_mode.as_deref()).is_err());
-    }
-
-    #[test]
     fn collect_session_turns_reads_mirrored_turns() {
         // v0.8.8 F1 — the history handler reads the patelebot-owned mirror
         // `<project_dir>/.patelebot/chat/<sid>/turns.jsonl` (resolved from the
@@ -3037,57 +2809,6 @@ mod tests {
         assert_eq!(act["step_id"], "9f-1-t1");
     }
 
-    /// v0.8.7 review-fix (R-H1) — an approval ChoicePrompt event serializes its
-    /// resolution `token` plus, per option, `{label, id}`, so the SPA can
-    /// resolve via `POST /resolve {token, selection=id}` (NOT misfire the index
-    /// as a turn). The token is parsed from the option callback `data`
-    /// (`"{token}:{idx}"`), the single on-wire carrier.
-    #[test]
-    fn session_event_carries_token_and_option_ids_for_approval() {
-        use patelebot_im::transport::MessageOption;
-        let mut ev = gw_event(Some("s7"));
-        ev.content = "session s7 (cto) wants to run: Bash rm -rf /".into();
-        ev.options = vec![
-            MessageOption {
-                weight: Default::default(),
-                data: "pcafef00d:0".into(),
-                label: "✅ Approve".into(),
-                id: "allow".into(),
-            },
-            MessageOption {
-                weight: Default::default(),
-                data: "pcafef00d:1".into(),
-                label: "⛔ Deny".into(),
-                id: "deny".into(),
-            },
-        ];
-        let payload = session_event_payload(&ev);
-        // token lifted from the option `data` prefix.
-        assert_eq!(payload["token"], "pcafef00d");
-        // each option carries its stable id (the decision value) + label.
-        let opts = payload["options"].as_array().expect("options array");
-        assert_eq!(opts.len(), 2);
-        assert_eq!(opts[0]["label"], "✅ Approve");
-        assert_eq!(opts[0]["id"], "allow");
-        assert_eq!(opts[1]["id"], "deny");
-    }
-
-    #[test]
-    fn approval_token_parses_prefix_and_handles_empty() {
-        use patelebot_im::transport::MessageOption;
-        let mut ev = gw_event(Some("s1"));
-        ev.options = vec![MessageOption {
-            weight: Default::default(),
-            data: "ptok:0".into(),
-            label: "x".into(),
-            id: "allow".into(),
-        }];
-        assert_eq!(approval_token(&ev).as_deref(), Some("ptok"));
-        // No options ⇒ None (the payload then omits the resolve affordance).
-        let bare = gw_event(Some("s1"));
-        assert!(approval_token(&bare).is_none());
-    }
-
     /// No session is mid-turn as far as the daemon knows — the file verdict
     /// stands alone (what a daemonless reader sees too).
     fn no_live_turns() -> std::collections::HashMap<String, patelebot_core::stall::LiveTurn> {
@@ -3130,7 +2851,6 @@ mod tests {
             cost_usd: None,
             tokens_total: None,
             model: None,
-            waiting_approval: false,
             parent_sid: None,
             delegation_depth: 0,
         }
@@ -3212,7 +2932,6 @@ mod tests {
             cost_usd: None,
             tokens_total: None,
             model: None,
-            waiting_approval: false,
             parent_sid: None,
             delegation_depth: 0,
         }];
@@ -3266,7 +2985,6 @@ mod tests {
                 cost_usd: None,
                 tokens_total: None,
                 model: None,
-                waiting_approval: false,
                 parent_sid: None,
                 delegation_depth: 0,
             },
@@ -3292,7 +3010,6 @@ mod tests {
                 cost_usd: None,
                 tokens_total: None,
                 model: None,
-                waiting_approval: false,
                 parent_sid: None,
                 delegation_depth: 0,
             },
@@ -3353,7 +3070,6 @@ mod tests {
             cost_usd: None,
             tokens_total: None,
             model: None,
-            waiting_approval: false,
             parent_sid: None,
             delegation_depth: 0,
         }];
@@ -3401,7 +3117,6 @@ mod tests {
             cost_usd: None,
             tokens_total: None,
             model: None,
-            waiting_approval: false,
             parent_sid: None,
             delegation_depth: 0,
         }];
@@ -3495,38 +3210,75 @@ mod tests {
         );
     }
 
-    fn test_choice_prompt(token: &str) -> ChoicePrompt {
-        ChoicePrompt {
-            token: token.to_string(),
-            title: format!("session s1 wants to run: Bash rm -rf /tmp/{token}"),
-            options: vec![
-                patelebot_harness::ChoiceOption {
-                    id: "allow".into(),
-                    label: "✅ Approve".into(),
-                },
-                patelebot_harness::ChoiceOption {
-                    id: "deny".into(),
-                    label: "⛔ Deny".into(),
-                },
-            ],
-            multi: false,
-        }
-    }
+    #[tokio::test]
+    async fn scheduled_rest_create_list_and_cancel() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = test_app_with_gateway(tmp.path());
+        let sid = app
+            .gateway
+            .as_ref()
+            .unwrap()
+            .lock()
+            .await
+            .create_session_api(
+                "demo".into(),
+                String::new(),
+                AgentVendor::Pi,
+                PermissionMode::Skip,
+            )
+            .await
+            .unwrap()
+            .sid;
+        let identity = crate::auth::Identity::admin();
 
-    #[test]
-    fn synthetic_approval_event_mirrors_the_original_broadcast_shape() {
-        let prompt = test_choice_prompt("ptok");
-        let ev = synthetic_approval_event("s1", &prompt);
-        assert_eq!(ev.id, "permission-ptok");
-        assert_eq!(ev.sid.as_deref(), Some("s1"));
-        assert_eq!(ev.content, prompt.title);
+        let created = handle_create_scheduled(
+            State(app.clone()),
+            Extension(identity.clone()),
+            Path(sid.clone()),
+            Json(CreateScheduledRequest {
+                text: "run the checks".into(),
+                send_at: None,
+                when: Some("+30m".into()),
+            }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
 
-        let payload = session_event_payload(&ev);
-        assert_eq!(payload["token"], "ptok");
-        let opts = payload["options"].as_array().expect("options array");
-        assert_eq!(opts.len(), 2);
-        assert_eq!(opts[0]["id"], "allow");
-        assert_eq!(opts[1]["id"], "deny");
+        let listed = handle_list_scheduled(
+            State(app.clone()),
+            Extension(identity.clone()),
+            Path(sid.clone()),
+        )
+        .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        assert_eq!(
+            app.gateway
+                .as_ref()
+                .unwrap()
+                .lock()
+                .await
+                .scheduled_items_for_sid(&sid)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let cancelled = handle_cancel_scheduled(
+            State(app.clone()),
+            Extension(identity),
+            Path((sid.clone(), "d1".into())),
+        )
+        .await;
+        assert_eq!(cancelled.status(), StatusCode::OK);
+        assert!(app
+            .gateway
+            .as_ref()
+            .unwrap()
+            .lock()
+            .await
+            .scheduled_items_for_sid(&sid)
+            .unwrap()
+            .is_empty());
     }
 
     /// A minimal `HarnessAdapter` never actually invoked by these tests —
@@ -3638,122 +3390,6 @@ mod tests {
         AppState::new(paths).with_gateway_owned(gateway)
     }
 
-    #[tokio::test]
-    async fn scheduled_rest_create_list_and_cancel() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let app = test_app_with_gateway(tmp.path());
-        let sid = app
-            .gateway
-            .as_ref()
-            .unwrap()
-            .lock()
-            .await
-            .create_session_api(
-                "demo".into(),
-                String::new(),
-                AgentVendor::Pi,
-                PermissionMode::Skip,
-            )
-            .await
-            .unwrap()
-            .sid;
-        let identity = crate::auth::Identity::admin();
-
-        let created = handle_create_scheduled(
-            State(app.clone()),
-            Extension(identity.clone()),
-            Path(sid.clone()),
-            Json(CreateScheduledRequest {
-                text: "run the checks".into(),
-                send_at: None,
-                when: Some("+30m".into()),
-            }),
-        )
-        .await;
-        assert_eq!(created.status(), StatusCode::CREATED);
-
-        let listed = handle_list_scheduled(
-            State(app.clone()),
-            Extension(identity.clone()),
-            Path(sid.clone()),
-        )
-        .await;
-        assert_eq!(listed.status(), StatusCode::OK);
-        assert_eq!(
-            app.gateway
-                .as_ref()
-                .unwrap()
-                .lock()
-                .await
-                .scheduled_items_for_sid(&sid)
-                .unwrap()
-                .len(),
-            1
-        );
-
-        let cancelled = handle_cancel_scheduled(
-            State(app.clone()),
-            Extension(identity),
-            Path((sid.clone(), "d1".into())),
-        )
-        .await;
-        assert_eq!(cancelled.status(), StatusCode::OK);
-        assert!(app
-            .gateway
-            .as_ref()
-            .unwrap()
-            .lock()
-            .await
-            .scheduled_items_for_sid(&sid)
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn scheduled_request_rejects_attachment_fields() {
-        let parsed = serde_json::from_value::<CreateScheduledRequest>(serde_json::json!({
-            "text": "later",
-            "when": "+30m",
-            "attachments": [{"kind": "file", "path": "/tmp/nope"}]
-        }));
-        assert!(
-            parsed.is_err(),
-            "scheduled v1 must not silently accept attachments"
-        );
-    }
-
-    /// Register + sid-tag a pending approval directly against the app's
-    /// gateway's shared pending registry — the same steps
-    /// `patelebot_im::hitl::ask_permission` takes, without needing a live HITL
-    /// turn.
-    async fn seed_pending_approval(app: &AppState, sid: &str, token: &str) {
-        let gw = app.gateway.as_ref().unwrap();
-        let pending = gw.lock().await.pending_handle();
-        let mut guard = pending.lock().await;
-        let (tx, _rx) = tokio::sync::oneshot::channel();
-        guard.register(
-            token.to_string(),
-            test_choice_prompt(token),
-            patelebot_im::pending::InteractionOrigin::External { reply: tx },
-            std::time::Instant::now() + std::time::Duration::from_secs(60),
-        );
-        guard.tag_sid(token, sid.to_string());
-    }
-
-    /// review §3.1-3's explicit ask: "a fresh page load must also see a
-    /// pending approval, not just reconnects" — no `last_id` at all (a
-    /// brand-new tab) still gets the outstanding approval.
-    #[tokio::test]
-    async fn build_catchup_entries_fresh_connect_seeds_pending_even_without_last_id() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let app = test_app_with_gateway(tmp.path());
-        seed_pending_approval(&app, "s1", "ptok").await;
-
-        let entries = build_catchup_entries(&app, "s1", None).await;
-        assert_eq!(entries.len(), 1, "the pending approval must still surface");
-        assert_eq!(entries[0].1.id, "permission-ptok");
-    }
-
     /// No pending, no ring data ⇒ nothing to catch up on.
     #[tokio::test]
     async fn build_catchup_entries_empty_when_nothing_pending_or_buffered() {
@@ -3791,43 +3427,6 @@ mod tests {
         let entries = build_catchup_entries(&app, "s1", Some(since)).await;
         let ids: Vec<&str> = entries.iter().map(|(_, ev)| ev.id.as_str()).collect();
         assert_eq!(ids, vec!["c"]);
-    }
-
-    /// If the ring replay ALREADY carries the outstanding approval's token
-    /// (a plain reconnect whose gap the ring still covers), the reseed must
-    /// not ALSO append a duplicate entry.
-    #[tokio::test]
-    async fn build_catchup_entries_skips_reseed_when_ring_already_covers_it() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let app = test_app_with_gateway(tmp.path());
-        seed_pending_approval(&app, "s1", "ptok").await;
-        // The SAME token's original broadcast, already in the ring (as if
-        // ask_permission's own `sink.send` had recorded it moments ago).
-        let original = synthetic_approval_event("s1", &test_choice_prompt("ptok"));
-        app.session_ring.record("s1", original);
-
-        let entries = build_catchup_entries(&app, "s1", Some(0)).await;
-        let matching: Vec<_> = entries
-            .iter()
-            .filter(|(_, ev)| approval_token(ev).as_deref() == Some("ptok"))
-            .collect();
-        assert_eq!(
-            matching.len(),
-            1,
-            "must not double-render the same outstanding approval"
-        );
-    }
-
-    /// A pending approval for a DIFFERENT sid must never leak into this
-    /// sid's catchup.
-    #[tokio::test]
-    async fn build_catchup_entries_ignores_other_sids_pending() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let app = test_app_with_gateway(tmp.path());
-        seed_pending_approval(&app, "s2", "ptok").await;
-
-        let entries = build_catchup_entries(&app, "s1", None).await;
-        assert!(entries.is_empty());
     }
 
     /// The form -> SpawnTuning contract: both facets reach the vendor verbatim.

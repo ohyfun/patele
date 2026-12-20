@@ -136,8 +136,8 @@ describe("turn_state (#247)", () => {
     expect(foldTurnState(busy, older)).toBe(busy);
     const interim: SessionEvent = { kind: "answer", content: "still working", interim: true, seq: 11 };
     const tool: SessionEvent = { kind: "activity", content: "", seq: 12 };
-    const prompt: SessionEvent = { kind: "answer", content: "approve?", seq: 13, options: [{ id: "y", label: "yes" }] };
-    expect(foldTurnState(foldTurnState(foldTurnState(busy, interim), tool), prompt)).toBe(busy);
+    const interim2: SessionEvent = { kind: "answer", content: "still here", interim: true, seq: 13 };
+    expect(foldTurnState(foldTurnState(foldTurnState(busy, interim), tool), interim2)).toBe(busy);
     const final: SessionEvent = { kind: "answer", content: "turn B done", seq: 14 };
     const ended = foldTurnState(busy, final);
     expect(ended).toEqual({ ...busy, busy: false });
@@ -362,42 +362,6 @@ describe("parseSessionEvent (W2 payload shape)", () => {
     expect(ev!.done).toBe(true);
   });
 
-  it("carries approval options ({label,id}) + token (R-H1)", () => {
-    const ev = parseSessionEvent(
-      JSON.stringify({
-        sid: "s2",
-        kind: "answer",
-        content: "session s2 wants to run rm -rf /",
-        options: [
-          { label: "✅ Approve", id: "allow" },
-          { label: "⛔ Deny", id: "deny" },
-        ],
-        token: "pdeadbeef",
-      }),
-    );
-    expect(ev!.options).toEqual([
-      { label: "✅ Approve", id: "allow" },
-      { label: "⛔ Deny", id: "deny" },
-    ]);
-    expect(ev!.token).toBe("pdeadbeef");
-    expect(ev!.sid).toBe("s2");
-  });
-
-  it("drops malformed option entries but keeps well-formed ones (R-H1)", () => {
-    const ev = parseSessionEvent(
-      JSON.stringify({
-        kind: "answer",
-        content: "x",
-        // a non-object and an object missing label are both dropped; the id
-        // defaults to "" when absent.
-        options: ["bare-string", { label: "Approve" }, { foo: "bar" }],
-        token: "ptok",
-      }),
-    );
-    expect(ev!.options).toEqual([{ label: "Approve", id: "" }]);
-    expect(ev!.token).toBe("ptok");
-  });
-
   it("parses an activity frame with the nested structured payload (v0.8.19)", () => {
     const ev = parseSessionEvent(
       JSON.stringify({
@@ -499,13 +463,6 @@ describe("turn boundary vs interim answer (#209)", () => {
     expect(isTurnBoundary(parse({ kind: "answer", content: "final", status: STATUS }))).toBe(true);
     expect(isTurnBoundary(parse({ kind: "answer", content: "", status: STATUS }))).toBe(true);
     expect(isTurnBoundary(parse({ kind: "answer", content: "model set" }))).toBe(true);
-    // An approval prompt asks the human and waits: the turn goes on.
-    const approval = parse({
-      kind: "answer",
-      content: "run it?",
-      options: [{ label: "Approve", id: "allow" }],
-    });
-    expect(isTurnBoundary(approval)).toBe(false);
     // A sealed progress card is not a turn boundary, even the last one.
     const sealed = parse({ kind: "progress", content: "↳ 3 tools · 1 files", done: true });
     expect(sealed.done).toBe(true);

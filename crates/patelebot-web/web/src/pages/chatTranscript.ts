@@ -13,18 +13,13 @@ import {
   isTurnBoundary,
   type SessionActivity,
   type SessionEvent,
-  type SessionEventOption,
 } from "../hooks/useSessionEvents";
 import type { OutboundAttachmentRef, SessionHistoryEvent, TurnStatus } from "../lib/sessionsApi";
 
-export type RowKind = "user" | "assistant" | "tool" | "system" | "approval" | "activity";
+export type RowKind = "user" | "assistant" | "tool" | "system" | "activity";
 
-/** One rendered transcript row. `approval` rows carry the W2 ChoicePrompt
- *  options (`{label, id}`) so ChatConsole can render clickable
- *  [Approve][Deny] chips, plus the `token` the web resolve path POSTs back
- *  (R-H1); `resolved` flips once the user clicks (so the chips disable).
- *  `activity` rows carry the structured per-step payload (v0.8.19) for a
- *  compact mono activity line. */
+/** One rendered transcript row. `activity` rows carry the structured
+ *  per-step payload (v0.8.19) for a compact mono activity line. */
 export interface TranscriptRow {
   id: string;
   kind: RowKind;
@@ -37,13 +32,6 @@ export interface TranscriptRow {
   /** Project asset references only; rendering constructs a fixed same-origin
    * URL from `id` and never accepts a URL or byte payload from this state. */
   attachments?: OutboundAttachmentRef[];
-  /** Approval-only: the options to render as buttons (`{label, id}`). */
-  options?: SessionEventOption[];
-  /** Approval-only: the pending-resolution token the resolve POST carries
-   *  (R-H1). Absent ⇒ the row can't be resolved (no affordance). */
-  token?: string;
-  /** Approval-only: true once an option was clicked. */
-  resolved?: boolean;
   /** Activity-only (single, legacy): the structured per-step payload. Only a
    *  bare/malformed activity frame (no fold) carries this now; folded runs use
    *  {@link fold}. */
@@ -83,8 +71,7 @@ export function appendRow(rows: TranscriptRow[], row: TranscriptRow): Transcript
 }
 
 /** Map one SSE {@link SessionEvent} to a transcript row, or `null` when it
- *  carries nothing to render (an empty non-final progress edit). An event
- *  with non-empty `options` becomes an `approval` row (the W2 prompt); an
+ *  carries nothing to render (an empty non-final progress edit). An
  *  `activity` event becomes a compact `activity` row (v0.8.19); otherwise an
  *  `answer` becomes an assistant bubble and a `progress` becomes a system
  *  note. */
@@ -92,16 +79,6 @@ export function eventToRow(ev: SessionEvent): TranscriptRow | null {
   // Capacity/lifecycle frames update shell state; they are not conversation
   // content and must never appear as an assistant bubble.
   if (ev.kind === "session_lifecycle" || ev.kind === "scheduled_changed") return null;
-  if (ev.options && ev.options.length > 0) {
-    return {
-      id: ev.id ?? nextRowId("approval"),
-      kind: "approval",
-      content: ev.content || "needs approval",
-      ts: ev.ts,
-      options: ev.options,
-      token: ev.token,
-    };
-  }
   // A bare/malformed activity frame (no structured payload to fold) renders
   // as a single compact mono row. Well-formed activity frames are folded by
   // {@link appendEvent} into ONE counter row, so they never reach here.
@@ -344,7 +321,6 @@ export function currentTurnFold(
     kind: string;
     activity?: SessionActivity;
     interim?: boolean;
-    options?: readonly unknown[];
   }[],
   sid: string,
 ): ActivityFold {
@@ -361,7 +337,7 @@ export function currentTurnFold(
  *  `-1`. A long turn's replies go out mid-turn with no status, and the turn
  *  closes with a frame (live) / row (history) that has the status but no
  *  text: its `turn N · ctx` footer belongs on the turn's LAST reply. Walks
- *  back over activity / progress / approval rows and standalone answers
+ *  back over activity / progress rows and standalone answers
  *  (no turn's reply); a user row (where the turn began) or an
  *  already-footered reply (a previous turn's end) stops the walk, so a
  *  footer never lands on another turn's bubble. */
@@ -377,7 +353,7 @@ function turnFooterIndex(rows: readonly TranscriptRow[]): number {
 
 /** Reduce one SSE {@link SessionEvent} into the transcript, FOLDING a run of
  *  consecutive structured activity steps into a single counter row. Any other
- *  event (answer / approval / sealed progress card, or a bare activity frame
+ *  event (answer / sealed progress card, or a bare activity frame
  *  with no payload) lands as its own row via {@link eventToRow} — which
  *  naturally "closes" the current fold, so the next activity starts a fresh
  *  one. An interim answer is therefore a normal bubble that also closes the
@@ -421,34 +397,18 @@ export function appendEvent(rows: TranscriptRow[], ev: SessionEvent): Transcript
  *  `events` is the sid's whole SSE buffer and `barrier` how much of it was
  *  already buffered when the history request left. Everything before the
  *  barrier was mirrored to turns.jsonl before it was fanned out, hence is
- *  represented by `seeded` (or is transient activity) — with ONE exception:
- *  approval prompts never enter history, so an unresolved approval row that
- *  arrived on this stream is carried over from `current`. Frames after the
+ *  represented by `seeded` (or is transient activity). Frames after the
  *  barrier raced the server's read and are re-applied, minus the replies the
  *  page already mirrors ({@link mirroredLateReplies}), so a reply can neither
  *  vanish (`setRows(history)` over a just-folded answer — the "TG has it,
  *  web shows a bare completed turn" report) nor double. Pure —
  *  unit-testable. */
 export function mergeHistory(
-  current: TranscriptRow[],
   seeded: TranscriptRow[],
   events: SessionEvent[],
   barrier: number,
 ): TranscriptRow[] {
   let next = [...seeded];
-  const delivered = new Set(
-    events.slice(0, barrier).flatMap((ev) => (ev.id ? [ev.id] : [])),
-  );
-  for (const row of current) {
-    if (
-      row.kind === "approval" &&
-      !row.resolved &&
-      delivered.has(row.id) &&
-      !next.some((r) => r.id === row.id)
-    ) {
-      next = appendRow(next, row);
-    }
-  }
   const mirrored = mirroredLateReplies(seeded, events, barrier);
   for (const ev of events.slice(barrier)) {
     if (mirrored.has(ev)) continue; // already mirrored into this page
@@ -458,9 +418,9 @@ export function mergeHistory(
   return next;
 }
 
-/** A text reply a history page can hold (approval prompts never enter it). */
+/** A text reply a history page can hold. */
 function isMirrorableReply(ev: SessionEvent): boolean {
-  return ev.kind === "answer" && !(ev.options && ev.options.length > 0) && !!ev.content;
+  return ev.kind === "answer" && !!ev.content;
 }
 
 /** Whether a live reply is the one a history row mirrors. The IM leg may

@@ -29,7 +29,6 @@ fn capacity_candidate(sid: &str, idle: bool, last_active: &str) -> LiveCapacityC
         sid: sid.to_string(),
         idle,
         last_active: last_active.to_string(),
-        waiting_approval: false,
     }
 }
 
@@ -57,9 +56,9 @@ fn new_command_keeps_its_vendor_role_flag_grammar() {
     assert_eq!(bare.protocol, SessionProtocol::StreamJson);
     assert_eq!(bare.tuning, SpawnTuning::default());
 
-    let roled = parse_new("pi reviewer hitl").unwrap();
+    let roled = parse_new("pi reviewer").unwrap();
     assert_eq!(roled.role, "reviewer");
-    assert_eq!(roled.permission_mode, PermissionMode::Hitl);
+    assert_eq!(roled.permission_mode, PermissionMode::Skip);
 
     // Pi RPC is canonical stream-json at the gateway boundary whatever
     // was typed — a `terminal` flag is a no-op, not an error.
@@ -210,15 +209,13 @@ fn capacity_eviction_falls_back_to_busy_oldest() {
 }
 
 #[test]
-fn capacity_eviction_respects_sid_and_hitl_exclusions() {
-    let mut waiting = capacity_candidate("waiting", true, &capacity_ts(60));
-    waiting.waiting_approval = true;
+fn capacity_eviction_respects_excluded_sids() {
     let candidates = vec![
-        waiting,
+        capacity_candidate("excluded", true, &capacity_ts(60)),
         capacity_candidate("parent", true, &capacity_ts(40)),
         capacity_candidate("eligible", true, &capacity_ts(10)),
     ];
-    let excluded = HashSet::from(["parent".to_string()]);
+    let excluded = HashSet::from(["parent".to_string(), "excluded".to_string()]);
     assert_eq!(
         select_live_capacity_eviction(&candidates, &excluded).as_deref(),
         Some("eligible")
@@ -923,9 +920,9 @@ async fn session_views_marks_only_managed_sessions_driveable() {
         "recency is derived from meta.last_active"
     );
     assert_eq!(
-        (n.cost_usd, n.tokens_total, n.turn_count, n.waiting_approval),
-        (None, None, 0, false),
-        "no cost, token, turn or approval fabrication"
+        (n.cost_usd, n.tokens_total, n.turn_count),
+        (None, None, 0),
+        "no cost, token or turn fabrication"
     );
 
     // A payload written before the field existed described a managed
@@ -4990,58 +4987,6 @@ async fn gateway_resource_api_create_view_submit_stop() {
     );
     gateway.stop_session_detached("s1").await.unwrap();
     assert!(gateway.stop_session_detached("s99").await.is_err());
-}
-
-/// v0.8.23 review §1.3-D item 9 — `SessionView::waiting_approval` mirrors
-/// the shared pending registry: `false` for an ordinary session, flips to
-/// `true` the instant an External-origin HITL prompt is tagged with its
-/// sid (`PendingInteractions::tag_sid`, the exact step `hitl::ask_permission`
-/// takes), and back to `false` once the prompt is taken/resolved. Read via
-/// `try_lock` so `session_views()` stays a sync, non-blocking snapshot.
-#[tokio::test]
-async fn gateway_session_views_reports_waiting_approval() {
-    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
-    let proj = tempfile::TempDir::new().unwrap();
-    let mut gateway = Gateway::new(fake, "alpha", proj.path());
-    let shared = Arc::new(Mutex::new(crate::pending::PendingInteractions::new()));
-    gateway.set_pending(shared.clone());
-
-    let sid = gateway
-        .create_session_api(
-            "alpha".into(),
-            "reviewer".into(),
-            AgentVendor::Pi,
-            patelebot_harness::PermissionMode::Skip,
-        )
-        .await
-        .unwrap();
-
-    assert!(
-        !gateway.session_views()[0].waiting_approval,
-        "no pending yet"
-    );
-
-    let token = "pwaiting001";
-    let (tx, _rx) = tokio::sync::oneshot::channel::<ChoiceSelection>();
-    shared.lock().await.register(
-        token.to_string(),
-        permission_prompt(token),
-        InteractionOrigin::External { reply: tx },
-        Instant::now() + std::time::Duration::from_secs(600),
-    );
-    shared.lock().await.tag_sid(token, sid.to_string());
-
-    assert!(
-        gateway.session_views()[0].waiting_approval,
-        "tagged pending flips the flag"
-    );
-
-    // Resolving the approval consumes the pending — the flag drops again.
-    gateway.resolve_web_selection(token, "allow").await.unwrap();
-    assert!(
-        !gateway.session_views()[0].waiting_approval,
-        "resolved pending clears the flag"
-    );
 }
 
 /// v0.9 T2 — plan → spawn → apply round-trip matches the old monolithic
@@ -9831,107 +9776,6 @@ async fn gateway_resource_api_create_mints_distinct_sids() {
     );
 }
 
-/// v0.8.7 W2 (DB.1) — `/new pi reviewer hitl` parses the trailing
-/// token and threads `PermissionMode::Hitl` all the way to the adapter's
-/// SpawnCtx; the SessionView reports `hitl`. A plain `/new` stays skip.
-#[tokio::test]
-async fn new_command_parses_hitl_token_and_threads_mode() {
-    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
-    let proj = tempfile::TempDir::new().unwrap();
-    let mut gateway = Gateway::new(fake.clone(), "alpha", proj.path());
-
-    let created = gateway
-        .handle_text("mock", "chat-1", "alice", "/new pi reviewer hitl")
-        .await
-        .unwrap();
-    assert_eq!(created.len(), 1);
-    assert!(
-        created[0].contains("hitl"),
-        "the /new receipt should mention hitl, got: {created:?}"
-    );
-
-    // The SpawnCtx that reached the adapter carried Hitl.
-    assert_eq!(
-        fake.spawn_modes.lock().await.as_slice(),
-        &[PermissionMode::Hitl]
-    );
-    // The view reports the posture.
-    let views = gateway.session_views();
-    assert_eq!(views.len(), 1);
-    assert_eq!(views[0].permission_mode, "hitl");
-}
-
-/// v0.8.8 F1 — the R-M2 "false-hitl on a reused skip pane" footgun is
-/// STRUCTURALLY GONE: there is no (project, role) reuse path anymore, so a
-/// `/new … hitl` after a live skip session ALWAYS mints a SECOND, genuinely
-/// hitl session (its own pane spawned with the hitl flag). The receipt is
-/// therefore honestly hitl — there is no live skip process being silently
-/// re-labeled. This supersedes the pre-F1
-/// `new_hitl_onto_live_skip_pane_receipt_does_not_claim_hitl` (whose
-/// premise — reuse — no longer exists).
-#[tokio::test]
-async fn new_hitl_after_live_skip_spawns_second_honest_hitl_session() {
-    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
-    let proj = tempfile::TempDir::new().unwrap();
-    let mut gateway = Gateway::new(fake.clone(), "alpha", proj.path());
-
-    // First message auto-spawns the default cto in SKIP mode (s1).
-    gateway
-        .handle_text("mock", "chat-1", "alice", "hello")
-        .await
-        .unwrap();
-
-    // Now `/new … cto hitl` — post-F1 this mints a SECOND, distinct hitl
-    // session (s2), it does NOT reuse the live skip pane.
-    let receipt = gateway
-        .handle_text("mock", "chat-1", "alice", "/new pi cto hitl")
-        .await
-        .unwrap();
-    assert_eq!(receipt.len(), 1);
-    assert_eq!(
-        receipt[0],
-        "created session s2 (hitl: non-allowlist tools need IM approval)\n↓ 查看状态 → /status",
-        "F1: a fresh hitl session is spawned + honestly reported, got: {receipt:?}"
-    );
-
-    // TWO spawns: the original skip s1 + the new hitl s2 — the hitl request
-    // genuinely started its own pane with the hitl flag (no false labeling
-    // of a skip process).
-    assert_eq!(
-        fake.spawn_modes.lock().await.as_slice(),
-        &[PermissionMode::Skip, PermissionMode::Hitl],
-        "the hitl /new spawns a second, genuinely-hitl pane"
-    );
-    let views = gateway.session_views();
-    assert_eq!(views.len(), 2, "two independent cto sessions (skip + hitl)");
-    // The two same-role sessions carry their requested postures faithfully.
-    let mut modes: Vec<&str> = views.iter().map(|v| v.permission_mode.as_str()).collect();
-    modes.sort_unstable();
-    assert_eq!(modes, vec!["hitl", "skip"]);
-}
-
-/// v0.8.7 review-fix (R-M2) — the inverse honest case: a FRESH `/new …
-/// hitl` (no prior pane) does spawn hitl and the receipt says so. Guards
-/// against the fix over-correcting into never reporting hitl.
-#[tokio::test]
-async fn new_hitl_fresh_spawn_receipt_reports_hitl() {
-    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
-    let proj = tempfile::TempDir::new().unwrap();
-    let mut gateway = Gateway::new(fake.clone(), "alpha", proj.path());
-    let receipt = gateway
-        .handle_text("mock", "chat-1", "alice", "/new pi cto hitl")
-        .await
-        .unwrap();
-    assert!(
-        receipt[0].contains("non-allowlist tools need IM approval"),
-        "a fresh hitl spawn must report hitl: {receipt:?}"
-    );
-    assert_eq!(
-        fake.spawn_modes.lock().await.as_slice(),
-        &[PermissionMode::Hitl]
-    );
-}
-
 #[tokio::test]
 async fn new_command_defaults_to_skip() {
     let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
@@ -9950,7 +9794,7 @@ async fn new_command_defaults_to_skip() {
 }
 
 #[tokio::test]
-async fn new_command_rejects_bad_permission_token() {
+async fn new_command_rejects_extra_bare_token() {
     let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
     let proj = tempfile::TempDir::new().unwrap();
     let mut gateway = Gateway::new(fake.clone(), "alpha", proj.path());
@@ -9962,48 +9806,12 @@ async fn new_command_rejects_bad_permission_token() {
             "/new pi reviewer bogus",
         )
         .await;
-    assert!(res.is_err(), "a bad permission token must be rejected");
+    assert!(res.is_err(), "a second bare role token must be rejected");
     assert_eq!(
         fake.starts.load(Ordering::SeqCst),
         0,
         "no spawn on bad token"
     );
-}
-
-/// v0.8.7 W2 (DB.1) — a `/role` re-spawn preserves the session's hitl
-/// posture (the new pane re-applies the same spawn flag + hook install).
-#[tokio::test]
-async fn role_switch_preserves_hitl_mode() {
-    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
-    // The role validation reads `.claude/agents/<role>.md` under the
-    // project dir, so seed a target role on disk in a tempdir project.
-    let proj = tempfile::TempDir::new().unwrap();
-    let agents = proj.path().join(".claude/agents");
-    std::fs::create_dir_all(&agents).unwrap();
-    std::fs::write(agents.join("cto.md"), "---\nname: cto\n---\nx").unwrap();
-    std::fs::write(agents.join("builder.md"), "---\nname: builder\n---\nx").unwrap();
-    let mut gateway = Gateway::new(fake.clone(), "alpha", proj.path());
-
-    gateway
-        .handle_text("mock", "chat-1", "alice", "/new pi cto hitl")
-        .await
-        .unwrap();
-    gateway
-        .handle_text("mock", "chat-1", "alice", "/role builder")
-        .await
-        .unwrap();
-
-    // Two spawns: the cto (hitl) + the builder re-spawn — both hitl.
-    assert_eq!(
-        fake.spawn_modes.lock().await.as_slice(),
-        &[PermissionMode::Hitl, PermissionMode::Hitl],
-        "/role must preserve the hitl posture across the re-spawn"
-    );
-    // Same sid, still hitl in the view.
-    let views = gateway.session_views();
-    assert_eq!(views.len(), 1);
-    assert_eq!(views[0].role, "builder");
-    assert_eq!(views[0].permission_mode, "hitl");
 }
 
 /// v0.8.8 F1 — `session_sid_for(sid)` confirms a HITL-firing sid maps to a
@@ -10020,7 +9828,7 @@ async fn session_sid_for_maps_project_role_to_sid() {
             "alpha".into(),
             "reviewer".into(),
             AgentVendor::Pi,
-            PermissionMode::Hitl,
+            PermissionMode::Skip,
         )
         .await
         .unwrap();
@@ -10206,57 +10014,6 @@ async fn request_im_reload_signals_only_when_trigger_wired() {
     assert!(
         rx.try_recv().is_ok(),
         "the daemon's reload task actually received the nudge"
-    );
-}
-
-/// v0.8.7 W2 (DB.1) — a hitl session's mode survives a daemon restart:
-/// persist → reload → the released row still reports hitl → the first
-/// message RE-APPLIES it on resume. The posture round-trips through
-/// `meta.json` (`permission_mode`), which is exactly why boot no longer
-/// has to re-spawn anything to keep it.
-#[tokio::test]
-async fn hitl_mode_persists_across_reload() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    // Project dir under the tempdir so the session's meta.json write is
-    // isolated (the rebuild reads it back on restart).
-    let project_dir = tmp.path().join("alpha");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    {
-        let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
-        let mut gateway = Gateway::new(fake.clone(), "alpha", project_dir.clone());
-        gateway.enable_persistence(tmp.path()).unwrap();
-        gateway
-            .create_session_api(
-                "alpha".into(),
-                "reviewer".into(),
-                AgentVendor::Pi,
-                PermissionMode::Hitl,
-            )
-            .await
-            .unwrap();
-    }
-    // Fresh gateway loading the same persisted root (mirrors daemon
-    // startup): load_state restores routing, the reconcile pass spawns
-    // nothing, so the session comes back RELEASED.
-    let fake2 = Arc::new(FakeAdapter::new(AgentVendor::Pi));
-    let mut gw2 = Gateway::new(fake2.clone(), "alpha", project_dir);
-    gw2.enable_persistence(tmp.path()).unwrap();
-    gw2.reconcile_restored_sessions().await;
-    assert!(gw2.session_views().is_empty(), "boot holds no processes");
-    let released = gw2.released_session_views(None);
-    assert_eq!(released.len(), 1, "the session is listed from disk");
-    assert_eq!(
-        released[0].permission_mode, "hitl",
-        "the hitl posture must survive the persist/reload round-trip (via meta.json)"
-    );
-    // …and the resume re-applies it to the real vendor thread.
-    gw2.submit_to_sid("s1", "back".into()).await.unwrap();
-    let views = gw2.session_views();
-    assert_eq!(views.len(), 1, "the first message resumed the same sid");
-    assert_eq!(views[0].sid, "s1");
-    assert_eq!(
-        views[0].permission_mode, "hitl",
-        "the resumed live session carries the persisted posture"
     );
 }
 
@@ -11359,97 +11116,6 @@ async fn gateway_sessions_im_rows_lead_with_sid_then_vendor() {
         .next()
         .unwrap();
     assert!(listing.contains("s1 pi"), "{listing}");
-}
-
-/// v0.8.23 review §1.3-D item 9 — IM `/sessions` pins a session with an
-/// outstanding HITL approval to the top of the live list (a ⏳ marker
-/// prefixes its row), even when it is LESS recent than its siblings.
-/// `s2` (qa) is created after `s1` (reviewer) so the default recency
-/// order is `s2` then `s1`; tagging `s1` with a pending approval must
-/// invert that.
-#[tokio::test]
-async fn gateway_sessions_pins_waiting_approval_to_top_with_marker() {
-    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
-    let proj = tempfile::TempDir::new().unwrap();
-    let mut gateway = Gateway::new(fake, "alpha", proj.path());
-    let shared = Arc::new(Mutex::new(crate::pending::PendingInteractions::new()));
-    gateway.set_pending(shared.clone());
-
-    gateway
-        .handle_text("mock", "chat-1", "alice", "/new pi reviewer")
-        .await
-        .unwrap();
-    gateway
-        .handle_text("mock", "chat-1", "alice", "/new pi qa")
-        .await
-        .unwrap();
-
-    // No pending yet — plain recency order (s2 newer, sorts first).
-    let before = gateway
-        .handle_text("mock", "chat-1", "alice", "/sessions")
-        .await
-        .unwrap();
-    assert_eq!(before, vec!["📁 当前项目: alpha\ns2 pi\ns1 pi"]);
-
-    // Tag s1 (the OLDER session) with an outstanding approval.
-    let token = "pwaitpin001";
-    let (tx, _rx) = tokio::sync::oneshot::channel::<ChoiceSelection>();
-    shared.lock().await.register(
-        token.to_string(),
-        permission_prompt(token),
-        InteractionOrigin::External { reply: tx },
-        Instant::now() + std::time::Duration::from_secs(600),
-    );
-    shared.lock().await.tag_sid(token, "s1".to_string());
-
-    let after = gateway
-        .handle_text("mock", "chat-1", "alice", "/sessions")
-        .await
-        .unwrap();
-    assert_eq!(
-        after,
-        vec!["📁 当前项目: alpha\n⏳ s1 pi\ns2 pi"],
-        "s1 pinned to the top + ⏳-marked despite being less recent"
-    );
-}
-
-/// v0.8.23 review §1.3-D item 9 — the web bare-row feed (`parse_sessions_reply`'s
-/// contract, fixed-shape `id:project:vendor:role` text) is UNCHANGED by
-/// the waiting-approval pin: no reorder, no ⏳ marker, even with a
-/// tagged pending outstanding. Sessions are created + queried from the
-/// SAME `web` chat so ownership (the shared ACL) isn't a confound.
-#[tokio::test]
-async fn gateway_sessions_web_bare_rows_unaffected_by_waiting_approval() {
-    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
-    let proj = tempfile::TempDir::new().unwrap();
-    let mut gateway = Gateway::new(fake, "alpha", proj.path());
-    let shared = Arc::new(Mutex::new(crate::pending::PendingInteractions::new()));
-    gateway.set_pending(shared.clone());
-
-    gateway
-        .handle_text("web", "web-api", "web-api", "/new pi reviewer")
-        .await
-        .unwrap();
-    gateway
-        .handle_text("web", "web-api", "web-api", "/new pi qa")
-        .await
-        .unwrap();
-
-    let token = "pwaitweb001";
-    let (tx, _rx) = tokio::sync::oneshot::channel::<ChoiceSelection>();
-    shared.lock().await.register(
-        token.to_string(),
-        permission_prompt(token),
-        InteractionOrigin::External { reply: tx },
-        Instant::now() + std::time::Duration::from_secs(600),
-    );
-    shared.lock().await.tag_sid(token, "s1".to_string());
-
-    let web_view = gateway
-        .handle_text("web", "web-api", "web-api", "/sessions")
-        .await
-        .unwrap();
-    assert_eq!(web_view, vec!["s2:alpha:pi:qa\ns1:alpha:pi:reviewer"]);
 }
 
 /// v0.8.19 `/status` — fleet-health states derive deterministically from
@@ -13116,8 +12782,8 @@ async fn gateway_tenant_web_session_is_hidden_from_admin_im_bot() {
 }
 
 /// v0.8.18 (owner) — IM `/new` with NO role token creates a ROLELESS session
-/// (bare pi). `hitl`/`terminal` are flags, never mistaken for a role, so
-/// `/new pi` and `/new pi hitl` are both roleless; an explicit role
+/// (bare pi). `terminal` is a flag, never mistaken for a role, so
+/// `/new pi` and `/new pi terminal` are both roleless; an explicit role
 /// still works.
 #[tokio::test]
 async fn gateway_new_without_role_is_roleless() {
@@ -13130,7 +12796,7 @@ async fn gateway_new_without_role_is_roleless() {
         .await
         .unwrap();
     gateway
-        .handle_text("tg", "c1", "u1", "/new pi hitl")
+        .handle_text("tg", "c1", "u1", "/new pi terminal")
         .await
         .unwrap();
     gateway
@@ -13143,8 +12809,14 @@ async fn gateway_new_without_role_is_roleless() {
     let s2 = views.iter().find(|v| v.sid == "s2").expect("s2");
     let s3 = views.iter().find(|v| v.sid == "s3").expect("s3");
     assert_eq!(s1.role, "", "/new pi → roleless");
-    assert_eq!(s2.role, "", "/new pi hitl → roleless (hitl is a flag)");
-    assert_eq!(s2.permission_mode, "hitl", "the hitl flag still applies");
+    assert_eq!(
+        s2.role, "",
+        "/new pi terminal → roleless (terminal is a flag)"
+    );
+    assert_eq!(
+        s2.permission_mode, "skip",
+        "managed sessions always use skip"
+    );
     assert_eq!(s3.role, "reviewer", "/new pi reviewer → explicit role");
 }
 
@@ -15505,165 +15177,6 @@ async fn d6_external_stale_token_click_is_benign() {
         .unwrap();
     assert_eq!(replies, vec!["this choice has expired".to_string()]);
     assert!(shared.lock().await.is_empty());
-}
-
-/// A HITL approve/deny ChoicePrompt (the exact 2-option shape the daemon's
-/// `permission/ask` handler mints): ids are the decision wire values.
-fn permission_prompt(token: &str) -> ChoicePrompt {
-    ChoicePrompt {
-        token: token.to_string(),
-        title: "session s1 (cto) wants to run: Bash rm -rf /".to_string(),
-        options: vec![
-            ChoiceOption {
-                id: "allow".into(),
-                label: "✅ Approve".into(),
-            },
-            ChoiceOption {
-                id: "deny".into(),
-                label: "⛔ Deny".into(),
-            },
-        ],
-        multi: false,
-    }
-}
-
-/// v0.8.7 review-fix (R-H1) — the web HITL APPROVE path: the daemon's
-/// `permission/ask` handler registers a token-keyed External pending in the
-/// SHARED registry and blocks on its oneshot; the web `/resolve` endpoint
-/// calls `Gateway::resolve_web_selection(token, "allow")`, which routes
-/// through the SAME `take_by_token` → `apply_pending` machinery an IM click
-/// uses. The blocked hook then receives `allow` over the oneshot (→ the tool
-/// runs). This is NOT a turn; there is no gateway session for the chat,
-/// proving resolution is purely token-based. Single-flight: the pending is
-/// consumed.
-#[tokio::test]
-async fn web_resolve_approve_delivers_allow_over_oneshot() {
-    let fake = Arc::new(FakeAdapter::default());
-    let proj = tempfile::TempDir::new().unwrap();
-    let mut gateway = Gateway::new(fake, "alpha", proj.path());
-    let shared = Arc::new(Mutex::new(crate::pending::PendingInteractions::new()));
-    gateway.set_pending(shared.clone());
-
-    let token = "pcafef00d";
-    let (tx, rx) = tokio::sync::oneshot::channel::<ChoiceSelection>();
-    shared.lock().await.register(
-        token.to_string(),
-        permission_prompt(token),
-        InteractionOrigin::External { reply: tx },
-        Instant::now() + std::time::Duration::from_secs(600),
-    );
-
-    // The web user clicks [Approve] → POST /resolve {token, selection:"allow"}.
-    gateway
-        .resolve_web_selection(token, "allow")
-        .await
-        .expect("approve resolves cleanly");
-
-    // The blocked permission hook receives the decision (→ {behavior:allow}).
-    let got = rx.await.expect("oneshot delivered");
-    assert_eq!(got.ids, vec!["allow".to_string()]);
-    assert_eq!(got.token, token);
-    // Single-flight: pending consumed.
-    assert!(
-        shared.lock().await.is_empty(),
-        "pending consumed on resolve"
-    );
-}
-
-/// v0.8.7 review-fix (R-H1) — the web HITL DENY path: `[Deny]` resolves
-/// immediately to `deny` over the oneshot (no 600s timeout). Same machinery.
-#[tokio::test]
-async fn web_resolve_deny_delivers_deny_over_oneshot() {
-    let fake = Arc::new(FakeAdapter::default());
-    let proj = tempfile::TempDir::new().unwrap();
-    let mut gateway = Gateway::new(fake, "alpha", proj.path());
-    let shared = Arc::new(Mutex::new(crate::pending::PendingInteractions::new()));
-    gateway.set_pending(shared.clone());
-
-    let token = "pf00dbabe";
-    let (tx, rx) = tokio::sync::oneshot::channel::<ChoiceSelection>();
-    shared.lock().await.register(
-        token.to_string(),
-        permission_prompt(token),
-        InteractionOrigin::External { reply: tx },
-        Instant::now() + std::time::Duration::from_secs(600),
-    );
-
-    gateway
-        .resolve_web_selection(token, "deny")
-        .await
-        .expect("deny resolves cleanly");
-
-    let got = rx.await.expect("oneshot delivered");
-    assert_eq!(got.ids, vec!["deny".to_string()]);
-    assert!(shared.lock().await.is_empty());
-}
-
-#[tokio::test]
-async fn web_resolve_delivers_pi_free_text_without_fabricating_an_option() {
-    let fake = Arc::new(FakeAdapter::default());
-    let proj = tempfile::TempDir::new().unwrap();
-    let mut gateway = Gateway::new(fake, "alpha", proj.path());
-    let shared = Arc::new(Mutex::new(crate::pending::PendingInteractions::new()));
-    gateway.set_pending(shared.clone());
-
-    let token = "pifreetext";
-    let (tx, rx) = tokio::sync::oneshot::channel::<ChoiceSelection>();
-    shared.lock().await.register(
-        token.to_string(),
-        ChoicePrompt {
-            token: token.to_string(),
-            title: "Pi extension input".to_string(),
-            options: Vec::new(),
-            multi: false,
-        },
-        InteractionOrigin::External { reply: tx },
-        Instant::now() + std::time::Duration::from_secs(600),
-    );
-
-    gateway
-        .resolve_web_selection(token, "typed answer")
-        .await
-        .expect("free text resolves cleanly");
-    let got = rx.await.expect("oneshot delivered");
-    assert!(got.ids.is_empty());
-    assert_eq!(got.free_text.as_deref(), Some("typed answer"));
-}
-
-/// v0.8.7 review-fix (R-H1) — an unknown/expired token is a clean `Err`
-/// (the HTTP layer maps it to a 4xx), NOT a turn and NOT a panic; the
-/// registry is left untouched. Likewise a valid token with an option id
-/// that isn't in the prompt is rejected (and does NOT silently resolve).
-#[tokio::test]
-async fn web_resolve_unknown_token_and_bad_option_are_errors() {
-    let fake = Arc::new(FakeAdapter::default());
-    let proj = tempfile::TempDir::new().unwrap();
-    let mut gateway = Gateway::new(fake, "alpha", proj.path());
-    let shared = Arc::new(Mutex::new(crate::pending::PendingInteractions::new()));
-    gateway.set_pending(shared.clone());
-
-    // Unknown token → Err, registry untouched (it's empty here).
-    assert!(
-        gateway
-            .resolve_web_selection("nope", "allow")
-            .await
-            .is_err(),
-        "unknown token must be an Err (→ 4xx), never a turn"
-    );
-
-    // Register a real pending, then send a bogus option id → Err.
-    let token = "pdeadbeef";
-    let (tx, _rx) = tokio::sync::oneshot::channel::<ChoiceSelection>();
-    shared.lock().await.register(
-        token.to_string(),
-        permission_prompt(token),
-        InteractionOrigin::External { reply: tx },
-        Instant::now() + std::time::Duration::from_secs(600),
-    );
-    assert!(
-        gateway.resolve_web_selection(token, "maybe").await.is_err(),
-        "an option id not in the prompt must be an Err"
-    );
 }
 
 /// Timeout/drain: an External pending that lapses is returned by

@@ -59,8 +59,8 @@ describe("I18N dictionary", () => {
     expect(tStopped("en", "s9")).toContain("Stopped s9");
   });
 
-  it("keeps the HITL permission-mode semantics in both languages", () => {
-    expect(t("zh", "hitlOn")).toContain("--permission-mode default");
-    expect(t("en", "hitlOff")).toContain("--dangerously-skip-permissions");
+  it("no longer exposes retired HITL permission-mode copy", () => {
+    expect(t("zh", "hitlOn")).toBe("hitlOn");
+    expect(t("en", "hitlOff")).toBe("hitlOff");
   });
 });

@@ -12,7 +12,7 @@
 //
 // LAZY-CREATE: the session is created when the FIRST message is sent —
 // POST /projects (only for an inline 「＋ 新建项目…」 path) → POST
-// /projects/{slug}/sessions (vendor/protocol/host/hitl/role + v0.8.24 A-U3
+// /projects/{slug}/sessions (vendor/protocol/host/role + v0.8.24 A-U3
 // model/effort — the create form now carries them vendor-natively, replacing
 // the old post-spawn `/model` control turn) → POST the user's text as the
 // first turn → navigate to the Conversation view.
@@ -242,7 +242,7 @@ export default function HomeView({
     setDraft((cur) => switchDraftVendor(cur, patch.vendor));
   };
 
-  // Persist the model/effort/protocol/hitl draft.
+  // Persist the model/effort/protocol draft.
   useEffect(() => {
     try {
       localStorage.setItem(MODEL_DRAFT_KEY, JSON.stringify(draft));
@@ -390,7 +390,6 @@ export default function HomeView({
       const { sid } = await apiCreateSession(slug, {
         role,
         vendor: effectiveDraft.vendor,
-        permission_mode: effectiveDraft.hitl ? "hitl" : "skip",
         protocol: wireProtocol(effectiveDraft),
         model: modelSwitchFor(effectiveDraft, catalog) ?? undefined,
         effort: effortSwitchFor(effectiveDraft, catalog) ?? undefined,

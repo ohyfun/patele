@@ -21,7 +21,6 @@ Plain text, screenshots, and files go straight to your active session. Native ag
 | Command | Action |
 | :--- | :--- |
 | `/new` | Start a new Pi session |
-| `/new hitl` | Start with tap-to-approve prompts before edits or shell commands |
 | `/project` | List projects (`/projects` is the same) |
 | `/list` | List sessions in the current project (`/sessions` is the same) |
 | `/use <id>` | Switch to another session |

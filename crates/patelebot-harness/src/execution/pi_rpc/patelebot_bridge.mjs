@@ -1,6 +1,4 @@
 const TOOL_PREFIX = "patelebot_";
-const PERMISSION_TITLE = "__patelebot_permission_v1__";
-const MAX_PERMISSION_BYTES = 64 * 1024;
 
 function requiredEnv(name) {
   const value = process.env[name];
@@ -40,23 +38,6 @@ export default function patelebotBridge(pi) {
       throw new Error(`patelebot MCP ${method} failed: ${payload.error.message || "unknown error"}`);
     }
     return payload.result;
-  }
-
-  if (process.env.PATELEBOT_PERMISSION_MODE === "hitl") {
-    pi.on("tool_call", async (event, ctx) => {
-      const envelope = JSON.stringify({
-        toolCallId: event.toolCallId,
-        toolName: event.toolName,
-        input: event.input,
-      });
-      if (new TextEncoder().encode(envelope).byteLength > MAX_PERMISSION_BYTES) {
-        return { block: true, reason: "payload too large" };
-      }
-      const confirmed = await ctx.ui.confirm(PERMISSION_TITLE, envelope, { timeout: 120000 });
-      if (!confirmed) {
-        return { block: true, reason: "Tool call denied by patelebot HITL policy" };
-      }
-    });
   }
 
   pi.on("session_start", async (_event, ctx) => {

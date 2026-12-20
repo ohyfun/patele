@@ -548,21 +548,6 @@ button { font-family: inherit; cursor: pointer; }
 .icon-btn.sm { width: 28px; height: 28px; }
 .icon-btn.sm svg { width: 15px; height: 15px; }
 
-.hitl-btn {
-  display: flex; align-items: center; gap: 7px;
-  padding: 6px 12px; border-radius: 999px;
-  font-size: 13.5px; color: var(--text-muted);
-  background: none; border: none;
-  transition: background .15s, color .15s;
-}
-.hitl-btn svg { width: 15px; height: 15px; }
-.hitl-btn span, .model-btn span { white-space: nowrap; }
-.hitl-btn:hover { background: var(--bg-soft); }
-.hitl-btn.on { background: var(--ink); color: var(--on-ink); }
-.pi-hitl-note {
-  margin: 4px 4px 0; color: var(--text-muted); font-size: 11.5px; line-height: 1.4;
-}
-
 .model-btn {
   display: flex; align-items: center; gap: 6px;
   padding: 6px 10px; border-radius: 8px;
@@ -600,8 +585,7 @@ html.dark .account-menu .account-retry { color: #67e8f9; }
    starts at one line and grows with the text (ChatComposer autoGrow reads
    these bounds). */
 @media (max-width: 600px) {
-  .account-btn .account-label, .hitl-btn span, .model-btn .eff { display: none; }
-  .hitl-btn { padding: 6px 8px; }
+  .account-btn .account-label, .model-btn .eff { display: none; }
   .composer-row .right, .composer-row .model-sel, .model-btn { min-width: 0; }
   .model-btn { max-width: 100%; }
   .model-btn .model-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -838,10 +822,6 @@ html.dark .dot.off { background: #4b4e57; }
 }
 .msg.system { align-self: center; max-width: 100%; }
 .msg.system .bubble { background: transparent; color: var(--text-faint); font-size: 12px; text-align: center; padding: 2px 8px; }
-.msg.approval .bubble {
-  background: var(--bg-soft); border: 1px solid var(--border);
-  border-radius: var(--radius-card); white-space: pre-wrap;
-}
 /* WEB-TS-1 — per-row timestamp line: own line under the bubble (never an
    inline column, so the bubble keeps its width on narrow viewports). Follows
    the row's own alignment: user rows right-align via align-items, system rows

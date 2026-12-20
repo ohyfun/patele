@@ -58,11 +58,6 @@ pub type AdapterFactory = Arc<
 /// every factory call `.clone()`s its `Arc` so the adapter's live-session
 /// registry is shared across all chat sessions.
 ///
-/// The adapter's interaction resolver is wired POST-construction (see
-/// [`default_adapter_factory_with_pi_handle`] and
-/// `run_daemon_with_shutdown`) — a bare call to this fn returns an adapter
-/// with no resolver, so a `hitl` session default-denies until something
-/// calls [`PiRpcAdapter::set_interaction_resolver`] on the handle.
 pub fn default_adapter_factory() -> AdapterFactory {
     default_adapter_factory_with_pi_handle().0
 }
@@ -185,12 +180,8 @@ pub struct DaemonArgs {
     /// (standalone `patelebot-im run`, no web) → the daemon builds + owns its
     /// gateway exactly as before.
     pub gateway: Option<Arc<Mutex<Gateway>>>,
-    /// Pi RPC singleton paired with `gateway`, used to wire the shared
-    /// IM/web interaction resolver (HITL approvals, dialogs) onto the SAME
-    /// adapter this gateway spawns sessions through. `None` on the standalone
-    /// path (`patelebot-im run`) — the daemon then builds + wires its own via
-    /// `default_adapter_factory_with_pi_handle`, UNLESS `adapter_factory` is
-    /// test-overridden (no production adapter to wire).
+    /// Pi RPC singleton paired with `gateway`, kept for composition-root
+    /// symmetry. Approval/dialog prompting has been removed.
     pub pi_rpc_adapter: Option<Arc<PiRpcAdapter>>,
     /// The patelebot root (`~/.patelebot`) this daemon owns. `None` → the
     /// env-derived production root ([`crate::default_patelebot_root_public`]).
@@ -256,12 +247,8 @@ where
     );
 
     // When no test-injected `adapter_factory` is present, build the production
-    // factory via the handle-returning variant so the standalone path
-    // (`args.gateway` is `None`) can wire the interaction resolver onto the
-    // adapter it is ABOUT to bake into the gateway below. A test-injected
-    // factory means test doubles, not the production `PiRpcAdapter` —
-    // nothing to wire.
-    let (factory, standalone_pi_handle) = match args.adapter_factory.clone() {
+    // factory via the handle-returning variant.
+    let (factory, _standalone_pi_handle) = match args.adapter_factory.clone() {
         Some(f) => (f, None),
         None => {
             let (f, pi) = default_adapter_factory_with_pi_handle();
@@ -404,24 +391,6 @@ where
         g.set_event_sink(gateway_event_tx.clone());
         event_delivery_closing = g.event_delivery_closing();
         g.set_im_reload_trigger(reload_tx);
-        // Wire the production interaction resolver onto the pi RPC adapter
-        // singleton, now that the gateway + pending registry + event sink all
-        // exist. Composition root (`patelebot start`) supplies its handle via
-        // `args.pi_rpc_adapter` (built alongside `args.gateway` by
-        // `build_gateway_for_daemon`, so both name the SAME adapter this
-        // gateway spawns sessions through); the standalone path uses the one
-        // it just built above (`standalone_pi_handle`). `None` (a
-        // test-injected `adapter_factory`) ⇒ skip: nothing to wire (tests
-        // inject their own fake harness / deterministic resolver stub, never
-        // the production `PiRpcAdapter`).
-        let resolver = Arc::new(crate::hitl::GatewayCanUseToolResolver::new(
-            Arc::clone(&gateway),
-            g.pending_handle(),
-            gateway_event_tx.clone(),
-        ));
-        if let Some(adapter) = args.pi_rpc_adapter.clone().or(standalone_pi_handle) {
-            adapter.set_interaction_resolver(resolver);
-        }
     }
     let restore_gateway = Arc::clone(&gateway);
     let (restore_complete_tx, restore_complete_rx) = tokio::sync::watch::channel(false);

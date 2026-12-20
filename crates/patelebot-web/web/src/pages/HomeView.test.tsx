@@ -96,10 +96,9 @@ describe("HomeView (landing page)", () => {
     expect(tenant).toContain('data-testid="ctx-project"');
   });
 
-  it("composer carries the HITL pill + model button + 随心输入 placeholder", () => {
+  it("composer carries the model button + 随心输入 placeholder", () => {
     const html = render();
-    expect(html).toContain('data-testid="hitl-toggle"');
-    expect(html).toContain("请求批准");
+    expect(html).not.toContain('data-testid="hitl-toggle"');
     expect(html).toContain('data-testid="model-btn"');
     expect(html).toContain("随心输入");
     expect(html).toContain('data-testid="home-send"');

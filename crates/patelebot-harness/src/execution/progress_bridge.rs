@@ -79,11 +79,6 @@ pub const SESSION_BODY_DETACHED: &str = "session_body_detached";
 /// vendor's own record) | `stopped` (a user explicitly stopped it). The
 /// session is rebuilt by sid right after.
 pub const SESSION_BODY_EXITED: &str = "session_body_exited";
-/// v0.8.7 review-fix (R-L1) — a HITL session is PARKED awaiting a human
-/// approve/deny on a non-allowlist tool call. Emitted when the permission
-/// prompt is outstanding so an operator (status / dashboard / `progress`)
-/// sees the agent is blocked, not stuck.
-pub const CHAT_PERMISSION_PROMPT_OUTSTANDING: &str = "chat_permission_prompt_outstanding";
 // v0.9.0 W2 (F2/F5) — delegation lifecycle events. Schema authority for the
 // `delegation_*` family lives HERE (progress_bridge); the gateway/dispatch
 // layer only calls [`build_delegation_event`] at the corresponding points.
@@ -147,7 +142,6 @@ pub enum EventKind {
     SessionStreamReattached,
     SessionBodyDetached,
     SessionBodyExited,
-    ChatPermissionPromptOutstanding,
     DelegationSpawned,
     DelegationDispatched,
     DelegationCompleted,
@@ -188,7 +182,6 @@ impl EventKind {
         EventKind::SessionStreamReattached,
         EventKind::SessionBodyDetached,
         EventKind::SessionBodyExited,
-        EventKind::ChatPermissionPromptOutstanding,
         EventKind::DelegationSpawned,
         EventKind::DelegationDispatched,
         EventKind::DelegationCompleted,
@@ -229,7 +222,6 @@ impl EventKind {
             EventKind::SessionStreamReattached => SESSION_STREAM_REATTACHED,
             EventKind::SessionBodyDetached => SESSION_BODY_DETACHED,
             EventKind::SessionBodyExited => SESSION_BODY_EXITED,
-            EventKind::ChatPermissionPromptOutstanding => CHAT_PERMISSION_PROMPT_OUTSTANDING,
             EventKind::DelegationSpawned => DELEGATION_SPAWNED,
             EventKind::DelegationDispatched => DELEGATION_DISPATCHED,
             EventKind::DelegationCompleted => DELEGATION_COMPLETED,
@@ -271,7 +263,6 @@ impl EventKind {
             SESSION_STREAM_REATTACHED => EventKind::SessionStreamReattached,
             SESSION_BODY_DETACHED => EventKind::SessionBodyDetached,
             SESSION_BODY_EXITED => EventKind::SessionBodyExited,
-            CHAT_PERMISSION_PROMPT_OUTSTANDING => EventKind::ChatPermissionPromptOutstanding,
             DELEGATION_SPAWNED => EventKind::DelegationSpawned,
             DELEGATION_DISPATCHED => EventKind::DelegationDispatched,
             DELEGATION_COMPLETED => EventKind::DelegationCompleted,
@@ -335,7 +326,6 @@ pub const fn class(kind: EventKind) -> EventClass {
         | EventKind::SessionStreamReattached
         | EventKind::SessionBodyDetached
         | EventKind::SessionBodyExited
-        | EventKind::ChatPermissionPromptOutstanding
         | EventKind::DelegationSpawned
         | EventKind::DelegationDispatched
         | EventKind::DelegationCompleted
@@ -1280,28 +1270,6 @@ pub fn build_chat_tool_call_started_event(role: &str, tool: &str) -> Value {
         "event": CHAT_TOOL_CALL_STARTED,
         "role": role,
         "tool": tool,
-        "ts": Utc::now().to_rfc3339(),
-    })
-}
-
-/// v0.8.7 review-fix (R-L1) — a HITL permission prompt is OUTSTANDING: the
-/// session is parked awaiting a human approve/deny for `tool` (`summary` is
-/// the one-line tool-call preview). Lets an operator see a parked agent
-/// instead of mistaking the silence for a stuck/dead session. `ttl_secs` is
-/// the prompt's deadline (deny on lapse — fail-safe).
-pub fn build_chat_permission_prompt_outstanding_event(
-    role: &str,
-    tool: &str,
-    summary: &str,
-    ttl_secs: u64,
-) -> Value {
-    let trimmed: String = summary.chars().take(256).collect();
-    json!({
-        "event": CHAT_PERMISSION_PROMPT_OUTSTANDING,
-        "role": role,
-        "tool": tool,
-        "summary": trimmed,
-        "ttl_secs": ttl_secs,
         "ts": Utc::now().to_rfc3339(),
     })
 }

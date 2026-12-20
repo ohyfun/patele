@@ -5,15 +5,11 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 
-use async_trait::async_trait;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{patelebot_root_from_env, ApprovalIR, ApprovalRisk, ChoicePrompt, HarnessError};
+use crate::{patelebot_root_from_env, HarnessError};
 
 pub const BRIDGE_STATUS_KEY: &str = "patelebot.bridge";
-pub const PERMISSION_DIALOG_TITLE: &str = "__patelebot_permission_v1__";
-pub const MAX_PERMISSION_ENVELOPE_BYTES: usize = 64 * 1024;
 
 /// Every patelebot MCP tool a managed session may be served. The bridge itself
 /// contains no copy of this list: it registers and reports what `tools/list`
@@ -155,87 +151,6 @@ pub fn parse_ready_status(
         .collect::<Vec<_>>();
     validate_ready_names(&names)?;
     Ok(Some(names))
-}
-
-pub fn auto_allows_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "read"
-            | "grep"
-            | "find"
-            | "ls"
-            | "patelebot_status"
-            | "patelebot_pi_agent_status"
-            | "patelebot_agent_read"
-    )
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum PiApprovalDecision {
-    Allow,
-    Deny(String),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum PiDialogKind {
-    Select { options: Vec<String> },
-    Confirm { message: String },
-    Input { placeholder: Option<String> },
-    Editor { prefill: Option<String> },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PiDialogRequest {
-    pub request_id: String,
-    pub title: String,
-    pub kind: PiDialogKind,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum PiDialogResponse {
-    Value(String),
-    Confirmed(bool),
-    Cancelled,
-}
-
-#[async_trait]
-pub trait PiInteractionResolver: Send + Sync {
-    fn classify_tool_risk(&self, tool_name: &str, input: &Value) -> ApprovalRisk;
-
-    async fn resolve_approval(&self, sid: &str, request: &ApprovalIR) -> PiApprovalDecision;
-
-    async fn resolve_dialog(&self, sid: &str, request: &PiDialogRequest) -> PiDialogResponse;
-
-    async fn cancel_sid(&self, _sid: &str) {}
-}
-
-pub fn dialog_prompt(token: String, request: &PiDialogRequest) -> ChoicePrompt {
-    let options = match &request.kind {
-        PiDialogKind::Select { options } => options
-            .iter()
-            .map(|value| crate::ChoiceOption {
-                id: value.clone(),
-                label: value.clone(),
-            })
-            .collect(),
-        PiDialogKind::Confirm { .. } => vec![
-            crate::ChoiceOption {
-                id: "true".to_string(),
-                label: "✅ Confirm".to_string(),
-            },
-            crate::ChoiceOption {
-                id: "false".to_string(),
-                label: "⛔ Cancel".to_string(),
-            },
-        ],
-        PiDialogKind::Input { .. } | PiDialogKind::Editor { .. } => Vec::new(),
-    };
-    ChoicePrompt {
-        token,
-        title: request.title.clone(),
-        options,
-        multi: false,
-    }
 }
 
 #[cfg(test)]

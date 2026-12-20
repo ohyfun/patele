@@ -109,7 +109,6 @@ describe("SessionView mount-empty invariant (key={sid} remount)", () => {
     // SSE/history seeds can't run under SSR.
     expect(html).not.toContain('class="msg user');
     expect(html).not.toContain('class="msg agent');
-    expect(html).not.toContain('class="msg approval');
   });
 
   it("loads THIS sid's persisted rows on mount (the per-sid seed, not a flat key)", () => {
@@ -200,19 +199,18 @@ describe("SessionView mount-empty invariant (key={sid} remount)", () => {
     expect(render()).toContain('<span class="eff">default</span>');
   });
 
-  it("renders Pi's vendor identity, current /role state, and strict-HITL notice", () => {
+  it("renders Pi's vendor identity and current /role state", () => {
     const html = render({
       ...SESSION,
       vendor: "pi",
       role: "reviewer",
-      permission_mode: "hitl",
       protocol: "stream-json",
     });
     expect(html).toContain('data-testid="session-model"');
     expect(html).toContain('title="pi"');
     expect(html).toContain('data-testid="session-role"');
     expect(html).toContain("reviewer");
-    expect(html).toContain('data-testid="pi-hitl-tradeoff"');
+    expect(html).not.toContain('data-testid="pi-hitl-tradeoff"');
   });
 
   it("keeps host and identity details out of the header, and omits an empty role", () => {
@@ -984,42 +982,6 @@ describe("SessionView history seed vs live stream (GitHub #186)", () => {
     }
   });
 
-  it("carries an outstanding approval prompt across a reconnect reseed", async () => {
-    const box = {
-      stream: {
-        ...healthy(),
-        events: [
-          {
-            id: "ap1",
-            kind: "answer" as const,
-            content: "run rm -rf?",
-            options: [{ label: "Allow", id: "allow" }],
-            token: "tok",
-          },
-        ],
-      },
-    };
-    const history = vi.fn().mockResolvedValue(historyPage("earlier"));
-    try {
-      const render = await mountSeedView(box, history);
-      render();
-      await settle();
-      let text = collectElementText(render());
-      expect(text).toContain("run rm -rf?");
-      expect(text).toContain("earlier");
-      // A real disconnect → reseed: the prompt is not in history, but it is
-      // still outstanding — it must not vanish.
-      box.stream = { ...box.stream, connectionEpoch: 2 };
-      render();
-      await settle();
-      text = collectElementText(render());
-      expect(history).toHaveBeenCalledTimes(2);
-      expect(text.filter((value) => value === "run rm -rf?")).toHaveLength(1);
-      expect(text).toContain("earlier");
-    } finally {
-      unmockSeedView();
-    }
-  });
 });
 
 describe("SessionView working state across interim answers (#209)", () => {
@@ -1192,27 +1154,6 @@ describe("SessionView working state across interim answers (#209)", () => {
       tree = push(box, render, { id: "r1", kind: "answer", content: "model set to opus" });
       expect(collectElementText(tree)).toContain("model set to opus");
       expect(composerOf(tree)?.busy).toBe(false);
-    } finally {
-      unmockTurnView();
-    }
-  });
-
-  it("an approval prompt keeps the working state: the turn waits, it did not end", async () => {
-    const box = { stream: healthy() };
-    try {
-      const render = await mountTurnView(box);
-      render();
-      await settle();
-      const tree = render();
-      (composerOf(tree)?.onSend as (content: string) => void)("deploy");
-      const prompted = push(box, render, {
-        id: "permission-p1",
-        kind: "answer",
-        content: "wants to run: rm -rf dist",
-        options: [{ label: "Approve", id: "allow" }],
-        token: "p1",
-      });
-      expect(composerOf(prompted)?.busy).toBe(true);
     } finally {
       unmockTurnView();
     }

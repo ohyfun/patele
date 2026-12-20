@@ -676,8 +676,6 @@ enum HookCommand {
     LoadContext,
     /// PreToolUse hook for `AskUserQuestion`: deny, route via the async clarify flow.
     InterceptAsk,
-    /// PermissionRequest hook: non-allowlist tool call → IM approve/deny round-trip.
-    PermissionRequest,
     /// Chat-mode hook callback: map each hook event to a progress emission.
     ChatProgress {
         /// Hook event arg (e.g. `session-start`, `stop`, `tool-use`, `session-end`).
@@ -1474,9 +1472,6 @@ fn run_hook(cmd: HookCommand) -> Result<()> {
         // from stdin (the chat variant routes the question to IM); the bg
         // variant ignores the payload and still denies.
         HookCommand::InterceptAsk => ("intercept-ask", None, true),
-        // v0.8.7 W2 (DB.3) — reads the PermissionRequest payload from stdin
-        // and prints the allow/deny decision JSON.
-        HookCommand::PermissionRequest => ("permission-request", None, true),
         HookCommand::ChatProgress { event } => ("chat-progress", Some(event.as_str()), true),
     };
     let stdin = if needs_stdin {

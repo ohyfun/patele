@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::execution::mcp_config::{project_bridge_child_env, SessionMcpEndpoint};
-use crate::{PermissionMode, SpawnCtx};
+use crate::SpawnCtx;
 
 pub const PI_BIN_ENV: &str = "PATELEBOT_PI_BIN";
 
@@ -116,12 +116,6 @@ pub fn build_spawn_spec(ctx: &SpawnCtx, input: PiSpawnInput) -> PiSpawnSpec {
             args.push(session_file.to_string_lossy().into_owned());
         }
     }
-    if ctx.permission_mode == PermissionMode::Hitl {
-        // Pi keeps explicitly supplied CLI extensions under this flag. In
-        // strict HITL mode that leaves the patelebot bridge loaded while keeping
-        // later user extensions from rewriting an already-approved tool call.
-        args.push("--no-extensions".to_string());
-    }
     args.push("-e".to_string());
     args.push(input.bridge_extension.to_string_lossy().into_owned());
     // Catalog registration is patelebot's project-trust decision. Managed Pi
@@ -154,17 +148,7 @@ pub fn build_spawn_spec(ctx: &SpawnCtx, input: PiSpawnInput) -> PiSpawnSpec {
 /// start` exports nothing, so an inherited-env bridge dies on load even on a
 /// perfectly healthy default daemon.
 fn child_env(ctx: &SpawnCtx, mcp: &SessionMcpEndpoint) -> Vec<(String, String)> {
-    let mut env = vec![
-        ("PATELEBOT_CHAT_SID".to_string(), ctx.sid.clone()),
-        (
-            "PATELEBOT_PERMISSION_MODE".to_string(),
-            match ctx.permission_mode {
-                PermissionMode::Skip => "skip",
-                PermissionMode::Hitl => "hitl",
-            }
-            .to_string(),
-        ),
-    ];
+    let mut env = vec![("PATELEBOT_CHAT_SID".to_string(), ctx.sid.clone())];
     env.extend(project_bridge_child_env(mcp));
     env
 }
@@ -182,7 +166,7 @@ mod tests {
     use super::*;
     use crate::execution::mcp_config::{BRIDGE_MCP_BEARER_ENV, BRIDGE_MCP_URL_ENV};
 
-    fn ctx(mode: PermissionMode) -> SpawnCtx {
+    fn ctx() -> SpawnCtx {
         SpawnCtx {
             generation: 0,
             slug: "demo".to_string(),
@@ -190,15 +174,14 @@ mod tests {
             owner: "user:web-api".into(),
             cwd: PathBuf::from("/tmp/demo"),
             project_dir: PathBuf::from("/tmp/demo"),
-            secret: "sekret".to_string(),
-            permission_mode: mode,
+            secret: "[REDACTED]".to_string(),
             ..SpawnCtx::default()
         }
     }
 
-    fn spec(mode: PermissionMode) -> PiSpawnSpec {
+    fn spec() -> PiSpawnSpec {
         build_spawn_spec(
-            &ctx(mode),
+            &ctx(),
             PiSpawnInput {
                 session: PiSessionArg::Fresh {
                     session_id: deterministic_session_id("s42"),
@@ -226,44 +209,24 @@ mod tests {
     /// now an input, so a Pi spawn spec cannot exist without one.
     #[test]
     fn child_env_always_carries_the_resolved_endpoint() {
-        for mode in [PermissionMode::Skip, PermissionMode::Hitl] {
-            let spec = spec(mode);
-            assert_eq!(
-                env_of(&spec, BRIDGE_MCP_URL_ENV).as_deref(),
-                Some("http://127.0.0.1:9100/mcp"),
-                "bridge url must come from the endpoint, never the parent env"
-            );
-            assert_eq!(
-                env_of(&spec, BRIDGE_MCP_BEARER_ENV).as_deref(),
-                Some("patelebot-sid:s42:sekret")
-            );
-            assert_eq!(env_of(&spec, "PATELEBOT_CHAT_SID").as_deref(), Some("s42"));
-        }
-    }
-
-    #[test]
-    fn permission_mode_is_projected_and_hitl_pins_extensions() {
+        let spec = spec();
         assert_eq!(
-            env_of(&spec(PermissionMode::Skip), "PATELEBOT_PERMISSION_MODE").as_deref(),
-            Some("skip")
+            env_of(&spec, BRIDGE_MCP_URL_ENV).as_deref(),
+            Some("http://127.0.0.1:9100/mcp"),
+            "bridge url must come from the endpoint, never the parent env"
         );
-        let hitl = spec(PermissionMode::Hitl);
         assert_eq!(
-            env_of(&hitl, "PATELEBOT_PERMISSION_MODE").as_deref(),
-            Some("hitl")
+            env_of(&spec, BRIDGE_MCP_BEARER_ENV).as_deref(),
+            Some("patelebot-sid:s42:sekret")
         );
-        assert!(hitl.args.iter().any(|a| a == "--no-extensions"));
-        assert!(!spec(PermissionMode::Skip)
-            .args
-            .iter()
-            .any(|a| a == "--no-extensions"));
+        assert_eq!(env_of(&spec, "PATELEBOT_CHAT_SID").as_deref(), Some("s42"));
     }
 
     /// The bearer is the session principal; it must never reach argv (process
     /// listings are world-readable).
     #[test]
     fn the_principal_never_lands_in_argv() {
-        let spec = spec(PermissionMode::Skip);
+        let spec = spec();
         assert!(spec.args.iter().all(|a| !a.contains("sekret")));
         assert!(spec.args.iter().any(|a| a == "-e"));
     }

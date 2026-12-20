@@ -122,7 +122,7 @@ fn ephemeral_home(slug: &str) -> (tempfile::TempDir, PathBuf, PathBuf, String) {
         "s2",
         "builder",
         patelebot_harness::AgentVendor::Pi,
-        patelebot_harness::PermissionMode::Hitl,
+        patelebot_harness::PermissionMode::Skip,
     );
     // routing.json — the live-set the reader filters by.
     std::fs::create_dir_all(root.join("state").join("gateway")).unwrap();

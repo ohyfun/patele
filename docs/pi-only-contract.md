@@ -34,7 +34,7 @@ Removed: all non-Pi `*_BIN` variables, Claude/Codex/DSH variables (`CLAUDE_CONFI
 - Session properties: `role`, `harness` (only `pi`), model/provider, protocol.
 - Streaming: canonical events projected from Pi RPC; progress persisted to `progress.jsonl`.
 - Cancel/timeout/error: cancellation and timeouts return structured errors; missing binary or empty `PATH` returns an actionable `Err` (never panic) mentioning `PATELEBOT_PI_BIN`.
-- Permissions/HITL: approval events are surfaced to Web/Telegram (tap-to-approve).
+- Permissions: managed sessions run with per-tool approval prompting disabled.
 
 ## 4. Telegram
 

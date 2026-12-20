@@ -1,18 +1,14 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use futures::StreamExt;
 use patelebot_harness::{
-    AgentSpecBrief, ApprovalIR, ApprovalRisk, HarnessAdapter, PermissionMode, PiApprovalDecision,
-    PiDialogKind, PiDialogRequest, PiDialogResponse, PiInteractionResolver, PiRoleDocument,
-    PiRpcAdapter, SpawnCtx, ThreadEvent, ThreadHandle, ThreadItemDetails, TurnInput, TurnRouting,
+    AgentSpecBrief, HarnessAdapter, PermissionMode, PiRoleDocument, PiRpcAdapter, SpawnCtx,
+    ThreadEvent, ThreadHandle, ThreadItemDetails, TurnInput, TurnRouting,
 };
 use serde_json::Value;
 use serial_test::serial;
-use tokio::sync::Notify;
 
 #[path = "support/fake_mcp.rs"]
 mod fake_mcp;
@@ -104,59 +100,6 @@ impl Drop for TestEnv {
                 std::env::remove_var(key);
             }
         }
-    }
-}
-
-#[derive(Default)]
-struct TestResolver {
-    approvals: Mutex<Vec<ApprovalIR>>,
-    dialogs: Mutex<Vec<PiDialogRequest>>,
-    dialog_started: Notify,
-    cancelled_sids: AtomicUsize,
-}
-
-#[async_trait]
-impl PiInteractionResolver for TestResolver {
-    fn classify_tool_risk(&self, tool_name: &str, _input: &Value) -> ApprovalRisk {
-        match tool_name {
-            "bash" => ApprovalRisk::Medium,
-            "write" => ApprovalRisk::Medium,
-            _ => ApprovalRisk::Unknown,
-        }
-    }
-
-    async fn resolve_approval(&self, _sid: &str, request: &ApprovalIR) -> PiApprovalDecision {
-        self.approvals.lock().unwrap().push(request.clone());
-        match request
-            .raw
-            .pointer("/input/testDecision")
-            .and_then(Value::as_str)
-        {
-            Some("approve") => PiApprovalDecision::Allow,
-            Some("timeout") => {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                PiApprovalDecision::Allow
-            }
-            _ => PiApprovalDecision::Deny("test denial".to_string()),
-        }
-    }
-
-    async fn resolve_dialog(&self, _sid: &str, request: &PiDialogRequest) -> PiDialogResponse {
-        self.dialogs.lock().unwrap().push(request.clone());
-        if request.title == "Hang" {
-            self.dialog_started.notify_one();
-            std::future::pending::<()>().await;
-        }
-        match &request.kind {
-            PiDialogKind::Select { .. } => PiDialogResponse::Value("B".to_string()),
-            PiDialogKind::Confirm { .. } => PiDialogResponse::Confirmed(true),
-            PiDialogKind::Input { .. } => PiDialogResponse::Value("input-text".to_string()),
-            PiDialogKind::Editor { .. } => PiDialogResponse::Value("edited-text".to_string()),
-        }
-    }
-
-    async fn cancel_sid(&self, _sid: &str) {
-        self.cancelled_sids.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -260,9 +203,7 @@ async fn bridge_executes_status_and_agent_read_while_skip_prompts_zero_times() {
     let capture = McpCapture::default();
     let (server, url) = start_fake_mcp(capture.clone()).await;
     let env = TestEnv::new(&url);
-    let resolver = Arc::new(TestResolver::default());
     let adapter = PiRpcAdapter::new(role_reader());
-    adapter.set_interaction_resolver(resolver.clone());
     let handle = adapter
         .start_thread(
             &AgentSpecBrief {
@@ -277,7 +218,6 @@ async fn bridge_executes_status_and_agent_read_while_skip_prompts_zero_times() {
     assert_eq!(answer, "bridge-tools-ok");
     let (_, answer) = submit_and_terminal(&adapter, &handle, "skip-tool").await;
     assert_eq!(answer, "skip-no-prompt");
-    assert!(resolver.approvals.lock().unwrap().is_empty());
 
     adapter.close_thread(&handle).await.unwrap();
     server.abort();
@@ -295,106 +235,6 @@ async fn bridge_executes_status_and_agent_read_while_skip_prompts_zero_times() {
         })
         .collect::<Vec<_>>();
     assert_eq!(tool_names, ["status".to_string(), "agent_read".to_string()]);
-}
-
-#[tokio::test]
-#[serial]
-async fn strict_hitl_covers_auto_allow_approve_deny_timeout_and_oversize() {
-    let capture = McpCapture::default();
-    let (server, url) = start_fake_mcp(capture).await;
-    let env = TestEnv::new(&url);
-    let resolver = Arc::new(TestResolver::default());
-    let adapter = PiRpcAdapter::new(role_reader());
-    adapter.set_interaction_resolver(resolver.clone());
-    let handle = adapter
-        .start_thread(
-            &AgentSpecBrief {
-                role: String::new(),
-            },
-            &env.ctx(PermissionMode::Hitl),
-        )
-        .await
-        .unwrap();
-    assert_eq!(env.log_rows()[0]["no_extensions"], true);
-
-    let (_, answer) = submit_and_terminal(&adapter, &handle, "hitl:read:auto").await;
-    assert_eq!(answer, "approved:read");
-    assert!(resolver.approvals.lock().unwrap().is_empty());
-
-    for tool in ["bash", "write", "unknown_custom"] {
-        for (decision, expected) in [
-            ("approve", "approved"),
-            ("deny", "continued-after-deny"),
-            ("timeout", "continued-after-deny"),
-        ] {
-            let message = format!("hitl:{tool}:{decision}");
-            let (_, answer) = submit_and_terminal(&adapter, &handle, &message).await;
-            assert_eq!(answer, format!("{expected}:{tool}"), "{message}");
-        }
-    }
-    let approval_count = resolver.approvals.lock().unwrap().len();
-    assert_eq!(approval_count, 9);
-    for approval in resolver.approvals.lock().unwrap().iter() {
-        assert!(approval.req_id.starts_with("s901/call-"));
-        assert_eq!(approval.vendor, patelebot_harness::AgentVendor::Pi);
-        assert_eq!(approval.scope, patelebot_harness::ApprovalScope::Once);
-    }
-
-    let (_, answer) = submit_and_terminal(&adapter, &handle, "hitl:bash:oversize").await;
-    assert_eq!(answer, "continued-after-deny:bash");
-    assert_eq!(resolver.approvals.lock().unwrap().len(), approval_count);
-
-    adapter.close_thread(&handle).await.unwrap();
-    server.abort();
-}
-
-#[tokio::test]
-#[serial]
-async fn generic_extension_dialogs_resolve_and_teardown_cancels_outstanding() {
-    let capture = McpCapture::default();
-    let (server, url) = start_fake_mcp(capture).await;
-    let env = TestEnv::new(&url);
-    let resolver = Arc::new(TestResolver::default());
-    let adapter = PiRpcAdapter::new(role_reader());
-    adapter.set_interaction_resolver(resolver.clone());
-    let handle = adapter
-        .start_thread(
-            &AgentSpecBrief {
-                role: String::new(),
-            },
-            &env.ctx(PermissionMode::Skip),
-        )
-        .await
-        .unwrap();
-    let (_, answer) = submit_and_terminal(&adapter, &handle, "dialogs").await;
-    assert!(answer.contains("\"value\":\"B\""));
-    assert!(answer.contains("\"confirmed\":true"));
-    assert!(answer.contains("\"value\":\"input-text\""));
-    assert!(answer.contains("\"value\":\"edited-text\""));
-    assert_eq!(resolver.dialogs.lock().unwrap().len(), 4);
-
-    let mut submission = adapter
-        .submit_turn_routed(
-            &handle,
-            TurnInput::UserText("dialog-hang".to_string()),
-            TurnRouting::Inject,
-        )
-        .await
-        .unwrap();
-    submission.release_completion();
-    tokio::time::timeout(Duration::from_secs(2), resolver.dialog_started.notified())
-        .await
-        .expect("hanging dialog reached resolver");
-    adapter.close_thread(&handle).await.unwrap();
-    assert!(resolver.cancelled_sids.load(Ordering::SeqCst) >= 1);
-    assert!(env.log_rows().iter().any(|row| {
-        row.pointer("/ui_response/id").and_then(Value::as_str) == Some("dialog-hang")
-            && row
-                .pointer("/ui_response/cancelled")
-                .and_then(Value::as_bool)
-                == Some(true)
-    }));
-    server.abort();
 }
 
 #[tokio::test]
