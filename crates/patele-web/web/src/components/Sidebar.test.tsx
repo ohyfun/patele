@@ -9,7 +9,6 @@ import {
   RemoveProjectDialog,
   rowStoppable,
   Sidebar,
-  WS_SHOW,
   type RailRow,
 } from "./Sidebar";
 
@@ -129,17 +128,15 @@ describe("Sidebar SSR structure", () => {
     expect(html).toContain("停止(状态保留");
   });
 
-  it("caps each workspace at WS_SHOW rows and offers 展开显示(还有 N 个)", () => {
-    const rows = Array.from({ length: WS_SHOW + 3 }, (_, i) =>
+  it("lists every session of a workspace without folding or a 展开显示 cap", () => {
+    const rows = Array.from({ length: 12 }, (_, i) =>
       row({ sid: `s${i}`, label: `任务 ${i}` }),
     );
     const html = renderSidebar(rows);
-    expect(html).toContain("展开显示");
-    expect(html).toContain("还有 3 个");
-    // Only WS_SHOW rows rendered.
-    expect(html).toContain("任务 0");
-    expect(html).toContain(`任务 ${WS_SHOW - 1}`);
-    expect(html).not.toContain(`任务 ${WS_SHOW}`);
+    expect(html).not.toContain("展开显示");
+    for (let i = 0; i < 12; i += 1) {
+      expect(html).toContain(`任务 ${i}`);
+    }
   });
 
   it("marks the active row + renders the hover stop for live rows only", () => {

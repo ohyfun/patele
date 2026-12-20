@@ -473,18 +473,24 @@ impl PiRpcAdapter {
                 reason: "remote execution is not yet supported for Pi RPC".to_string(),
             });
         }
-        let identity = deterministic_session_id(&ctx.sid);
-        if let Some(live) = self.lookup(&identity) {
-            if live.transport.read().await.is_alive() {
-                return Ok(thread_handle(
-                    &live,
-                    pi_state_path(&ctx.project_dir, &ctx.sid),
-                ));
-            }
-        }
-
+        let nominal_identity = deterministic_session_id(&ctx.sid);
         let sidecar_path = pi_state_path(&ctx.project_dir, &ctx.sid);
         let sidecar = read_sidecar(&sidecar_path)?;
+        // A session adopted from a pre-existing Pi transcript keeps that
+        // transcript's own header id (`--session <file>` preserves it), so its
+        // sidecar carries the foreign id. Treat that as the live identity and
+        // handshake expectation instead of demanding the nominal
+        // `patele-<sid>` id, which Pi only honors on fresh `--session-id` spawns.
+        let adopted_foreign_id = sidecar.as_ref().and_then(|state| {
+            (state.session_id != nominal_identity && state.session_file.exists())
+                .then(|| state.session_id.clone())
+        });
+        let identity = adopted_foreign_id.unwrap_or_else(|| nominal_identity.clone());
+        if let Some(live) = self.lookup(&identity) {
+            if live.transport.read().await.is_alive() {
+                return Ok(thread_handle(&live, sidecar_path.clone()));
+            }
+        }
         if let Some(sidecar) = &sidecar {
             if sidecar.session_id != identity {
                 return Err(HarnessError::SpawnFailed(format!(

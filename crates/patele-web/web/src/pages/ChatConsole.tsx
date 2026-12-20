@@ -58,10 +58,6 @@ export function shellViewFor(pathname: string): ShellView {
   return "home";
 }
 
-/** How many stopped (history) sessions each project contributes to the rail
- *  — enough to resume recent work without drowning the live rows. */
-const HISTORY_PER_PROJECT = 6;
-
 /** Synthesize a live-shaped `SessionSummary` from a stopped/history row so a
  *  directly-navigated session that is no longer live still renders its REAL
  *  vendor / protocol / role / title (not the default a `null` session
@@ -150,7 +146,7 @@ export default function ChatConsole() {
         if (history.status === "fulfilled") {
           setHistoryByProject((previous) => ({
             ...previous,
-            [slug]: history.value.slice(0, HISTORY_PER_PROJECT),
+            [slug]: history.value,
           }));
         }
         if (live.status === "rejected") throw live.reason;

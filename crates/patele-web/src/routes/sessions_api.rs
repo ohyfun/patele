@@ -1887,7 +1887,7 @@ pub(crate) async fn handle_session_history_list(
         return no_gateway();
     };
     let metas = {
-        let guard = patele_im::latency::gateway_lock(gw, "web.sessions.history_list").await;
+        let mut guard = patele_im::latency::gateway_lock(gw, "web.sessions.history_list").await;
         guard.list_history_sessions(&slug)
     };
     let views: Vec<serde_json::Value> = metas

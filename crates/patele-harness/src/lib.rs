@@ -79,6 +79,10 @@ pub use execution::pi_rpc::{
     PiRoleReader, PiRpcAdapter, KNOWN_MCP_TOOL_NAMES as PI_KNOWN_MCP_TOOL_NAMES, PI_BIN_ENV,
     PI_RPC_ADAPTER_NAME,
 };
+pub use execution::pi_sessions::{
+    list_pi_sessions, parse_pi_session_file, pi_agent_dir, pi_sessions_root, session_dirs_for_cwd,
+    PiSessionFile,
+};
 pub use execution::remote_exec::{
     connect as remote_exec_connect, ExecExit, ExecFile, ExecSpec, ExecStarted, RemoteExecTarget,
     CONNECT_TIMEOUT, EXEC_SUBPROTOCOL, EXEC_WIRE_VERSION,

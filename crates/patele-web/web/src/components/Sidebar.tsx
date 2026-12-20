@@ -2,7 +2,7 @@
 // expanded 296px column / collapsed 64px icon rail / mobile fixed drawer.
 //
 // Expanded, top→bottom: logo(→home)+collapse → ⌘K search → 「新建会话」 →
-// 「工作区」 groups (per-project sessions, 4 shown + 展开显示(还有 N 个),
+// 「工作区」 groups (per-project sessions, every session listed),
 // hover-stop per running row) → bottom user row + 「设置」(settings last).
 //
 // Collapsed rail keeps the SAME order: logo(→home) → expand → search → new →
@@ -26,7 +26,7 @@ import { VendorChip } from "./VendorChip";
 import { Dialog, Input } from "./ui";
 import { copyText } from "../lib/clipboard";
 import { toastBus } from "../lib/toastBus";
-import { makeT, tShowMore, type Lang } from "../lib/i18n";
+import { makeT, type Lang } from "../lib/i18n";
 
 /** One sidebar session row — a live gateway session OR a stopped (history)
  *  session (dimmer; clicking resumes it). */
@@ -42,9 +42,6 @@ export interface RailRow {
   /** A stopped session (resume on click). */
   history?: boolean;
 }
-
-/** Default rows shown per workspace before 「展开显示」. */
-export const WS_SHOW = 4;
 
 /** Filter rows by the sidebar query (title + sid + model + project + vendor —
  *  mirrors the prototype's haystack). Pure for unit tests. */
@@ -210,7 +207,6 @@ export function Sidebar({
 }) {
   const t = makeT(lang);
   const [closedWs, setClosedWs] = useState<Record<string, boolean>>({});
-  const [expandedWs, setExpandedWs] = useState<Record<string, boolean>>({});
   /** Project whose ⋯ menu is open (at most one), and the remove-confirm
    *  dialog's target + typed echo + in-flight flag. */
   const [menuFor, setMenuFor] = useState<string | null>(null);
@@ -314,7 +310,6 @@ export function Sidebar({
           {groups.map(({ project, rows: list }) => {
             const closed = closedWs[project] && !q;
             const projectHost = projectHosts[project] ?? { host: "local", online: true };
-            const shown = expandedWs[project] || q ? list : list.slice(0, WS_SHOW);
             return (
               <div key={project}>
                 <div
@@ -425,7 +420,7 @@ export function Sidebar({
                       )
                     : (
                         <>
-                          {shown.map((row) => (
+                          {list.map((row) => (
                             <div
                               key={row.sid}
                               className={`srow ${row.sid === activeSid ? "active" : ""} ${row.history ? "hist" : ""}`}
@@ -457,20 +452,6 @@ export function Sidebar({
                               ) : null}
                             </div>
                           ))}
-                          {list.length > shown.length ? (
-                            <div
-                              className="srow more"
-                              role="button"
-                              tabIndex={0}
-                              onClick={() => setExpandedWs((s) => ({ ...s, [project]: true }))}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter")
-                                  setExpandedWs((s) => ({ ...s, [project]: true }));
-                              }}
-                            >
-                              {tShowMore(lang, list.length - shown.length)}
-                            </div>
-                          ) : null}
                         </>
                       )}
               </div>

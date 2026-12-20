@@ -21006,3 +21006,92 @@ async fn routing_json_keeps_thread_session_routes_and_the_conversation_project()
         Some("beta".to_string())
     );
 }
+
+/// A workspace registered in config.yaml but not yet in the gateway's
+/// in-memory map must still list all of its sessions, including Pi-native
+/// transcripts (adopted into patele metadata so normal resume works).
+#[tokio::test]
+async fn history_lists_workspace_and_adopts_pi_native_sessions_once() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let paths = PatelePaths {
+        root: tmp.path().join("home"),
+        projects_root: tmp.path().join("projects"),
+    };
+    let other_dir = tmp.path().join("other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let workspace_dir = tmp.path().join("workspace").join("alice").join("demo");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    patele_core::create_project(
+        &paths,
+        &patele_core::NewProject {
+            slug: "demo",
+            dir: &workspace_dir,
+            team: Some("dev"),
+            owner: Some("user:u1"),
+        },
+    )
+    .unwrap();
+
+    // Pi's native session bucket for this workspace.
+    let pi_root = tmp.path().join("pi-agent");
+    let canonical = workspace_dir.canonicalize().unwrap();
+    let bucket = pi_root
+        .join("sessions")
+        .join(patele_harness::execution::pi_sessions::encode_cwd(
+            &canonical,
+        ));
+    std::fs::create_dir_all(&bucket).unwrap();
+    let body = [
+        serde_json::json!({"type":"session","version":3,"id":"pi-uuid-1","timestamp":"2026-01-01T10:00:00Z","cwd":workspace_dir}),
+        serde_json::json!({"type":"message","id":"u1","timestamp":"2026-01-01T10:00:01Z","message":{"role":"user","content":"existing pi work"}}),
+        serde_json::json!({"type":"message","id":"a1","timestamp":"2026-01-01T10:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"provider":"anthropic","model":"claude-sonnet-4-5"}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let pi_file = bucket.join("2026-01-01T10-00-00_pi-uuid-1.jsonl");
+    std::fs::write(&pi_file, body).unwrap();
+
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let mut gateway = Gateway::new(fake, "other", &other_dir);
+    gateway.enable_project_creation(paths.clone());
+
+    let previous = std::env::var("PI_CODING_AGENT_DIR").ok();
+    std::env::set_var("PI_CODING_AGENT_DIR", &pi_root);
+    let first = gateway.list_history_sessions("demo");
+    let second = gateway.list_history_sessions("demo");
+    match previous {
+        Some(value) => std::env::set_var("PI_CODING_AGENT_DIR", value),
+        None => std::env::remove_var("PI_CODING_AGENT_DIR"),
+    }
+
+    assert_eq!(first.len(), 1, "one adopted Pi session: {first:?}");
+    let meta = &first[0];
+    assert_eq!(meta.origin, SessionOrigin::Adopted);
+    assert_eq!(meta.vendor_uuid, "pi-uuid-1");
+    assert_eq!(meta.title.as_deref(), Some("existing pi work"));
+    assert_eq!(meta.owner, "user:u1");
+    assert_eq!(
+        meta.observed_model.as_deref(),
+        Some("anthropic/claude-sonnet-4-5")
+    );
+    let sidecar_path = workspace_dir
+        .join(".patele")
+        .join("chat")
+        .join(&meta.sid)
+        .join("pi-state.json");
+    let sidecar: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
+    assert_eq!(sidecar["session_id"], "pi-uuid-1");
+    assert_eq!(
+        sidecar["session_file"].as_str().unwrap(),
+        pi_file.canonicalize().unwrap().to_string_lossy()
+    );
+    assert_eq!(
+        second.len(),
+        1,
+        "the second listing does not re-import: {second:?}"
+    );
+    assert_eq!(second[0].sid, meta.sid);
+}

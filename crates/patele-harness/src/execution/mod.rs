@@ -7,6 +7,7 @@ pub mod host_channel;
 pub mod journal;
 pub mod mcp_config;
 pub mod pi_rpc;
+pub mod pi_sessions;
 pub mod process_inspect;
 pub mod progress_bridge;
 pub mod remote_exec;

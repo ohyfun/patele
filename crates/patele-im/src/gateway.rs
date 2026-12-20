@@ -16,18 +16,19 @@ use futures::StreamExt;
 use patele_core::config::PateleConfig;
 use patele_core::projects::{create_project, validate_slug_format, NewProject};
 use patele_core::{HotConfig, PatelePaths, RoleDetail};
+use patele_harness::execution::pi_sessions::{list_pi_sessions, PiSessionFile};
 use patele_harness::execution::session_body::{self, BodyProbe, SessionBody};
+#[cfg(test)]
+use patele_harness::read_session_meta;
 use patele_harness::{
     apply_title, atomic_write_durable, chat_session_name, format_tokens, list_session_metas,
-    parse_chat_session_name, truncate_title, AgentSpecBrief, AgentVendor, ChoicePrompt,
-    ChoiceSelection, DetachOutcome, Directive, DirectiveOutcome, EventAttachment, HarnessAdapter,
-    HarnessError, PermissionMode, ProcessBackend, RunningTask, SessionMeta, SessionOrigin,
-    SessionProtocol, SessionTitleTarget, SpawnCtx, ThreadEvent, ThreadHandle, ThreadItemDetails,
-    ThreadStatus, TitleSource, TitleSync, TurnDisposition, TurnInput, TurnRouting,
-    UnobservedTurnCtx,
+    parse_chat_session_name, truncate_title, write_session_meta, AgentSpecBrief, AgentVendor,
+    ChoicePrompt, ChoiceSelection, DetachOutcome, Directive, DirectiveOutcome, EventAttachment,
+    HarnessAdapter, HarnessError, PermissionMode, ProcessBackend, RunningTask, SessionMeta,
+    SessionOrigin, SessionProtocol, SessionTitleTarget, SpawnCtx, ThreadEvent, ThreadHandle,
+    ThreadItemDetails, ThreadStatus, TitleSource, TitleSync, TurnDisposition, TurnInput,
+    TurnRouting, UnobservedTurnCtx,
 };
-#[cfg(test)]
-use patele_harness::{read_session_meta, write_session_meta};
 use serde::{Deserialize, Serialize};
 
 use crate::pending::InteractionOrigin;
@@ -3681,6 +3682,66 @@ fn append_next_hint(reply: &mut String, hint: &str) {
         reply.push('\n');
     }
     reply.push_str(hint);
+}
+
+/// Pi session files / ids already represented by patele metadata or sidecars.
+fn known_pi_sessions(cwd: &Path, metas: &[SessionMeta]) -> (HashSet<PathBuf>, HashSet<String>) {
+    let mut files = HashSet::new();
+    let mut ids = HashSet::new();
+    for meta in metas {
+        if !meta.vendor_uuid.is_empty() {
+            ids.insert(meta.vendor_uuid.clone());
+        }
+        ids.insert(format!("patele-{}", meta.sid));
+    }
+    let chat_base = cwd.join(".patele").join("chat");
+    if let Ok(entries) = std::fs::read_dir(&chat_base) {
+        for entry in entries.flatten() {
+            let sidecar_path = entry.path().join("pi-state.json");
+            let Ok(raw) = std::fs::read_to_string(&sidecar_path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if let Some(id) = value.get("session_id").and_then(|v| v.as_str()) {
+                ids.insert(id.to_string());
+            }
+            if let Some(file) = value.get("session_file").and_then(|v| v.as_str()) {
+                let path = PathBuf::from(file);
+                files.insert(path.canonicalize().unwrap_or(path));
+            }
+        }
+    }
+    (files, ids)
+}
+
+fn deleted_pi_sessions_path(cwd: &Path) -> PathBuf {
+    cwd.join(".patele").join("deleted-pi-sessions.json")
+}
+
+fn deleted_pi_sessions(cwd: &Path) -> HashSet<String> {
+    std::fs::read_to_string(deleted_pi_sessions_path(cwd))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .map(|items| items.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn record_deleted_pi_session(cwd: &Path, id: &str) {
+    let mut deleted = deleted_pi_sessions(cwd);
+    if !deleted.insert(id.to_string()) {
+        return;
+    }
+    let mut items: Vec<String> = deleted.drain().collect();
+    items.sort();
+    if let Ok(body) = serde_json::to_string_pretty(&items) {
+        let path = deleted_pi_sessions_path(cwd);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = atomic_write_durable(&path, body.as_bytes());
+    }
 }
 
 impl Gateway {
@@ -13899,19 +13960,129 @@ impl Gateway {
     /// `meta.json` on disk that are NOT currently in the live map.
     /// Returns them sorted by `last_active` descending (scan-on-demand,
     /// called lazily from the web UI "expand history" affordance).
-    pub fn list_history_sessions(&self, slug: &str) -> Vec<SessionMeta> {
-        let Some(cwd) = self.projects.get(slug) else {
+    pub fn list_history_sessions(&mut self, slug: &str) -> Vec<SessionMeta> {
+        // A workspace registered after daemon startup may not be in the
+        // in-memory map yet; load it from the catalog before scanning its
+        // session records.
+        self.ensure_project_loaded(slug);
+        let Some(cwd) = self.projects.get(slug).cloned() else {
             return vec![];
         };
-        let live_sids: HashSet<&str> = self.sessions.keys().map(|s| s.as_str()).collect();
-        let metas = list_session_metas(cwd);
-        for meta in &metas {
-            self.session_catalog.insert(cwd, meta);
+        let live_sids: HashSet<String> = self.sessions.keys().cloned().collect();
+        let mut metas = list_session_metas(&cwd);
+
+        // Also list Pi's own native sessions for this workspace, exactly like
+        // `pi /resume`. Sessions patele already knows (meta sidecars, or a
+        // header id matching a meta) are skipped; the rest are adopted into
+        // patele metadata so the normal resume path works on them too.
+        let (known_files, known_ids) = known_pi_sessions(&cwd, &metas);
+        let deleted = deleted_pi_sessions(&cwd);
+        for pi in list_pi_sessions(&cwd) {
+            let canonical = pi.path.canonicalize().unwrap_or_else(|_| pi.path.clone());
+            if known_files.contains(&canonical)
+                || known_ids.contains(&pi.id)
+                || deleted.contains(&pi.id)
+                || deleted.contains(&canonical.to_string_lossy().to_string())
+            {
+                continue;
+            }
+            match self.adopt_pi_session(slug, &cwd, &pi) {
+                Ok(meta) => metas.push(meta),
+                Err(err) => {
+                    tracing::warn!(%slug, session = %pi.id, %err, "could not adopt Pi session file");
+                }
+            }
         }
+
+        for meta in &metas {
+            self.session_catalog.insert(&cwd, meta);
+        }
+        metas.retain(|m| !live_sids.contains(&m.sid));
+        metas.sort_by(|a, b| {
+            b.last_active
+                .cmp(&a.last_active)
+                .then_with(|| session_index(&b.sid).cmp(&session_index(&a.sid)))
+        });
         metas
-            .into_iter()
-            .filter(|m| !live_sids.contains(m.sid.as_str()))
-            .collect()
+    }
+
+    /// Adopt one pre-existing Pi native session into patele metadata + the Pi
+    /// sidecar so the ordinary history/resume path can reopen it.
+    fn adopt_pi_session(
+        &mut self,
+        slug: &str,
+        cwd: &Path,
+        pi: &PiSessionFile,
+    ) -> Result<SessionMeta> {
+        let chat_base = cwd.join(".patele").join("chat");
+        let sid = loop {
+            self.next_session += 1;
+            let candidate = format!("s{}", self.next_session);
+            if !chat_base.join(&candidate).exists() && !self.sessions.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        self.persist_next_sid()?;
+        let owner = patele_core::ProjectState::load(&PatelePaths::project_state_in(cwd))
+            .ok()
+            .and_then(|state| state.owner)
+            .unwrap_or_else(|| "user:web-api".to_string());
+        let observed_model = pi
+            .observed_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| model.contains('/'))
+            .map(str::to_string);
+        let meta = SessionMeta {
+            sid: sid.clone(),
+            slug: slug.to_string(),
+            vendor: AgentVendor::Pi,
+            protocol: SessionProtocol::StreamJson,
+            role: String::new(),
+            permission_mode: PermissionMode::Skip,
+            owner,
+            vendor_uuid: pi.id.clone(),
+            model: None,
+            observed_model,
+            effort: None,
+            mode: None,
+            model_pinned_generation: None,
+            host: "local".to_string(),
+            created_at: pi.created_at.clone(),
+            last_active: pi.last_active.clone(),
+            origin: SessionOrigin::Adopted,
+            title: pi.title.clone(),
+            title_source: pi.title.as_ref().map(|_| TitleSource::Vendor),
+            turn_count: pi.turn_count,
+            cost_usd: None,
+            tokens_total: None,
+            role_sha: None,
+            skills_sha: None,
+            trigger: Some("import".to_string()),
+            parent_sid: None,
+            spawned_by_role: None,
+            delegation_depth: 0,
+            tool_face: None,
+            managed_by: Default::default(),
+            stopped_at: None,
+        };
+        write_session_meta(cwd, &meta)?;
+        let sidecar_path = chat_base.join(&sid).join("pi-state.json");
+        let sidecar = serde_json::json!({
+            "session_id": pi.id,
+            "session_file": pi.path,
+            "pi_version": "",
+            "role_prompt_sha": null,
+            "model": null,
+            "effort": null,
+            "role": "",
+        });
+        atomic_write_durable(
+            &sidecar_path,
+            serde_json::to_string_pretty(&sidecar)?.as_bytes(),
+        )?;
+        self.session_catalog.insert(cwd, &meta);
+        Ok(meta)
     }
 
     /// Resume a *stopped* patele session by its sid: read `meta.json`, re-insert
@@ -17988,10 +18159,36 @@ impl Gateway {
         } else if let Err(error) = Self::end_detached_body_shared(gateway, sid, "deleting").await {
             tracing::debug!(%sid, %error, "delete: no detached body to end");
         }
-        let project_dir = {
+        let (project_dir, adopted_pi_id) = {
             let guard = gateway.lock().await;
-            guard.find_meta_for_sid(sid)?.1
+            let (_slug, dir, meta) = guard.find_meta_for_sid(sid)?;
+            // A session adopted from a Pi native transcript leaves Pi's own
+            // file on disk; tombstone its id so the next history listing does
+            // not resurrect the deleted entry from that file.
+            let adopted_pi_id = std::fs::read_to_string(
+                dir.join(".patele")
+                    .join("chat")
+                    .join(sid)
+                    .join("pi-state.json"),
+            )
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|value| {
+                value
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+            .filter(|id| id != &format!("patele-{sid}"))
+            .or_else(|| {
+                (meta.origin == SessionOrigin::Adopted && !meta.vendor_uuid.is_empty())
+                    .then(|| meta.vendor_uuid.clone())
+            });
+            (dir, adopted_pi_id)
         };
+        if let Some(pi_id) = adopted_pi_id.as_deref() {
+            record_deleted_pi_session(&project_dir, pi_id);
+        }
         let chat = patele_harness::execution::turns_mirror::chat_dir(&project_dir, sid);
         match std::fs::remove_dir_all(&chat) {
             Ok(()) => {}
