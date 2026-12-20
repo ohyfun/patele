@@ -192,7 +192,12 @@ export function Dialog({
     <div
       className={cn(
         "fixed inset-0 z-50 flex bg-black/50 backdrop-blur-sm animate-fade-in",
-        placement === "end" ? "justify-end" : "place-items-center p-4",
+        // Flex centring: `place-items-center` only works in GRID — in a flex
+        // container it vertically centres (align-items) but leaves the panel
+        // pinned to the left. `justify-center` is what actually centres it.
+        placement === "end"
+          ? "justify-end"
+          : "items-center justify-center p-4",
         backdropClassName,
       )}
       onClick={onClose}
