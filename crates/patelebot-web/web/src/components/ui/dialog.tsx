@@ -158,7 +158,7 @@ export function Dialog({
         "outline-none",
         placement === "end"
           ? "flex h-full w-full max-w-xl flex-col border-l border-surface-700 bg-surface-900 shadow-xl animate-slide-in-right"
-          : "w-full max-w-md overflow-hidden rounded-lg border border-surface-700 bg-surface-900 shadow-xl animate-slide-up",
+          : "flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col overflow-hidden rounded-lg border border-surface-700 bg-surface-900 shadow-xl animate-slide-up",
         className,
       )}
     >

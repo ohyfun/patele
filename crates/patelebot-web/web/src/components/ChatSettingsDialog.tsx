@@ -22,6 +22,7 @@ import {
   Pencil,
   Share2,
   Trash2,
+  Unlink,
 } from "lucide-react";
 import { Badge, Button, Dialog, Input, Label } from "./ui";
 import { copyText } from "../lib/clipboard";
@@ -202,7 +203,7 @@ export function ChatSettingsDialog({
       className="max-w-lg"
     >
       <div
-        className="flex flex-col p-5 text-text-primary"
+        className="flex flex-col overflow-y-auto p-5 text-text-primary"
         data-testid="chat-settings-dialog"
       >
         {/* ── title ─────────────────────────────────────────────────────── */}
@@ -280,17 +281,17 @@ export function ChatSettingsDialog({
             </div>
           ) : share.shared && share.share_id ? (
             <>
-              <div className="flex flex-col gap-1.5 rounded-lg border border-surface-700 bg-surface-950/50 p-2.5">
-                <div className="flex items-center gap-1.5">
-                  <Link2 className="size-3.5 shrink-0 text-text-dim" />
-                  <input
-                    className="min-w-0 flex-1 bg-transparent font-mono text-[11.5px] text-text-primary outline-none"
-                    data-testid="share-url"
-                    readOnly
-                    value={shareUrl}
-                    aria-label={t("shareCopy")}
-                    onFocus={(e) => e.currentTarget.select()}
-                  />
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-surface-700 bg-surface-950/50 p-2.5">
+                <Link2 className="size-3.5 shrink-0 text-text-dim" />
+                <input
+                  className="min-w-[140px] flex-1 bg-transparent font-mono text-[11.5px] text-text-primary outline-none"
+                  data-testid="share-url"
+                  readOnly
+                  value={shareUrl}
+                  aria-label={t("shareCopy")}
+                  onFocus={(e) => e.currentTarget.select()}
+                />
+                <div className="flex shrink-0 items-center gap-1.5">
                   <Button
                     variant="outline"
                     size="sm"
@@ -298,6 +299,17 @@ export function ChatSettingsDialog({
                     onClick={() => void copyShareLink()}
                   >
                     {t("shareCopy")}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    data-testid="share-stop"
+                    className="border-status-error/30 text-status-error hover:bg-status-error/10 hover:text-status-error"
+                    disabled={shareBusy}
+                    onClick={() => void stopSharing()}
+                  >
+                    <Unlink />
+                    {t("shareStop")}
                   </Button>
                 </div>
               </div>
@@ -336,18 +348,6 @@ export function ChatSettingsDialog({
                   {t("shareCustomHint")}
                 </p>
               </form>
-              <div className="-mt-1 flex justify-end">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  data-testid="share-stop"
-                  className="text-text-muted hover:bg-status-error/10 hover:text-status-error"
-                  disabled={shareBusy}
-                  onClick={() => void stopSharing()}
-                >
-                  {t("shareStop")}
-                </Button>
-              </div>
             </>
           ) : (
             <div className="flex items-center justify-between gap-3 rounded-lg border border-surface-700 bg-surface-950/50 px-3.5 py-3">
