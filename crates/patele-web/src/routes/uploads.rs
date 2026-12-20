@@ -453,7 +453,27 @@ mod tests {
         let stranger = users.add("stranger");
         users.save(&paths.users_dir()).unwrap();
 
-        let project = seed_project(&paths, "private", Some(format!("user:{}", owner.id)));
+        // Tenant workspaces live under <workspace_root>/<username>/.
+        let project = paths.workspace_root().join("owner").join("private");
+        std::fs::create_dir_all(project.join(".patele")).unwrap();
+        let mut state = ProjectState::initial("private".to_string());
+        state.owner = Some(format!("user:{}", owner.id));
+        state
+            .save(&PatelePaths::project_state_in(&project))
+            .unwrap();
+        patele_core::config::upsert_project(
+            &paths.root,
+            patele_core::config::ProjectEntry {
+                slug: "private".into(),
+                path: project.clone(),
+                host: patele_core::LOCAL_HOST.to_string(),
+                remote_slug: None,
+                remote_path: None,
+                team: "dev".into(),
+                installed_at: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
         let uploads = patele_im::transport::project_uploads_dir(&project);
         std::fs::create_dir_all(&uploads).unwrap();
         std::fs::write(uploads.join("1-chart.png"), b"png").unwrap();

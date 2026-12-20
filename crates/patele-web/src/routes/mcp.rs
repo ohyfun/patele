@@ -1102,10 +1102,20 @@ fn mcp_tool_error(req: &Value, message: String) -> Response {
 /// Ownership-filtered so the hint cannot enumerate another tenant's workspaces.
 fn addressable_projects(app: &AppState, owner: &str) -> Vec<String> {
     let identity = identity_for_owner(owner);
+    let username = crate::routes::api_v1::workspace_username_for_identity(app, &identity);
     patele_core::collect_projects(&app.paths)
         .unwrap_or_default()
         .into_iter()
-        .filter(|p| identity.can_see_owner(p.state.owner.as_deref()))
+        .filter(|p| {
+            let path = app.paths.project_dir(&p.state.slug);
+            crate::routes::api_v1::project_visible_to_identity(
+                app,
+                &identity,
+                username.as_deref(),
+                &p.state,
+                &path,
+            )
+        })
         .map(|p| p.state.slug)
         .collect()
 }

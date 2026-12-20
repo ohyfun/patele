@@ -155,6 +155,7 @@ pub(crate) async fn handle_create_project(
         Ok(p) => p,
         Err(err) => return create_error(StatusCode::BAD_REQUEST, err, mode),
     };
+    let workspace_user_for_blocking = workspace_user.clone();
 
     // 4. Bootstrap on disk (leaves existing user files alone; creates the
     //    dir when empty) then register in config.yaml.
@@ -184,6 +185,16 @@ pub(crate) async fn handle_create_project(
                 owner: Some(&owner_for_blocking),
             },
         )?;
+        // Persist workspace metadata: an admin-added directory outside the
+        // creator's own workspace root is an "external workspace" and is
+        // recorded in `.patele/state.json` (the catalog already stores its
+        // path), so it is re-read on the next startup.
+        let inside_own = patele_core::workspaces::is_within_user_workspace(
+            &paths,
+            &workspace_user_for_blocking,
+            &abs_for_blocking,
+        );
+        patele_core::workspaces::set_external_workspace_metadata(&abs_for_blocking, !inside_own)?;
         Ok(())
     })
     .await;
@@ -209,6 +220,7 @@ pub(crate) async fn handle_create_project(
             // on the same directory gets the project already there.
             if let Some(taken) = err.downcast_ref::<patele_core::ProjectDirTaken>() {
                 return existing_project_response(
+                    &app,
                     &identity,
                     &taken.slug,
                     patele_core::LOCAL_HOST,
@@ -335,6 +347,7 @@ async fn create_remote_project(
         Ok(config) => {
             if let Some(existing) = cataloged_remote(&config, &host, &remote_slug) {
                 return existing_project_response(
+                    app,
                     identity,
                     &existing.slug,
                     &existing.host,
@@ -513,6 +526,7 @@ fn cataloged_remote<'a>(
 /// idempotently: `200` with that project when the caller can see it (same
 /// ownership policy as every project read), `denied` otherwise.
 fn existing_project_response(
+    app: &AppState,
     identity: &crate::auth::Identity,
     slug: &str,
     host: &str,
@@ -520,10 +534,19 @@ fn existing_project_response(
     denied: (StatusCode, &str),
     mode: InputMode,
 ) -> Response {
-    let owner = patele_core::ProjectState::load(&patele_core::PatelePaths::project_state_in(path))
-        .ok()
-        .and_then(|state| state.owner);
-    if !identity.can_see_owner(owner.as_deref()) {
+    let state =
+        patele_core::ProjectState::load(&patele_core::PatelePaths::project_state_in(path)).ok();
+    let username = crate::routes::api_v1::workspace_username_for_identity(app, identity);
+    let visible = state.as_ref().is_some_and(|state| {
+        crate::routes::api_v1::project_visible_to_identity(
+            app,
+            identity,
+            username.as_deref(),
+            state,
+            path,
+        )
+    });
+    if !visible {
         return create_error(denied.0, denied.1.to_string(), mode);
     }
     (

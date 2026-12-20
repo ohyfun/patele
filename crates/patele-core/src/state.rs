@@ -64,6 +64,12 @@ pub struct ProjectState {
     /// a chat. EXPLICIT field — ownership is NEVER derived from the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Workspace metadata: `true` when an administrator added this workspace
+    /// from an arbitrary absolute directory outside the per-user workspace
+    /// root. Recorded in `.patele/state.json` (and the project catalog entry
+    /// carries its path) so the workspace is reloaded on the next startup.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub workspace_external: bool,
     /// Team this project runs under. serde-default `"dev"` keeps state.json
     /// files written before M3.1 loadable as the dev team, no migration
     /// script needed.
@@ -162,8 +168,8 @@ fn is_zero_u32(n: &u32) -> bool {
     *n == 0
 }
 
-fn is_false(b: &bool) -> bool {
-    !*b
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl ProjectState {
@@ -188,6 +194,7 @@ impl ProjectState {
             tmux_session: format!("patele-{slug}"),
             slug,
             owner: None,
+            workspace_external: false,
             team,
             team_kind: TeamKind::Workflow,
             created_at: now,

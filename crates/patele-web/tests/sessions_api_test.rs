@@ -1036,6 +1036,24 @@ async fn rename_session_denies_cross_tenant_project() {
     let mut st = patele_core::ProjectState::initial_for_team("demo".into(), "dev".into());
     st.owner = Some(format!("user:{}", tenant_a.id));
     st.save(&state_path).unwrap();
+    // Tenant workspaces must live under <workspace_root>/<username>/.
+    let new_project_dir = paths.workspace_root().join("alice").join("demo");
+    std::fs::create_dir_all(new_project_dir.parent().unwrap()).unwrap();
+    std::fs::rename(&project_dir, &new_project_dir).unwrap();
+    patele_core::config::upsert_project(
+        &paths.root,
+        patele_core::config::ProjectEntry {
+            slug: "demo".into(),
+            path: new_project_dir.clone(),
+            host: patele_core::LOCAL_HOST.to_string(),
+            remote_slug: None,
+            remote_path: None,
+            team: "dev".into(),
+            installed_at: chrono::Utc::now(),
+        },
+    )
+    .unwrap();
+    let project_dir = new_project_dir;
 
     let factory = Arc::new(|vendor, _protocol| {
         Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
@@ -1476,6 +1494,24 @@ async fn tenant_can_list_and_attach_global_skills_in_own_session() {
         patele_core::ProjectState::initial_for_team("demo".into(), "dev".into());
     project_state.owner = Some(format!("user:{}", tenant.id));
     project_state.save(&state_path).unwrap();
+    // Tenant workspaces must live under <workspace_root>/<username>/.
+    let new_project_dir = paths.workspace_root().join("alice").join("demo");
+    std::fs::create_dir_all(new_project_dir.parent().unwrap()).unwrap();
+    std::fs::rename(&project_dir, &new_project_dir).unwrap();
+    patele_core::config::upsert_project(
+        &paths.root,
+        patele_core::config::ProjectEntry {
+            slug: "demo".into(),
+            path: new_project_dir.clone(),
+            host: patele_core::LOCAL_HOST.to_string(),
+            remote_slug: None,
+            remote_path: None,
+            team: "dev".into(),
+            installed_at: chrono::Utc::now(),
+        },
+    )
+    .unwrap();
+    let project_dir = new_project_dir;
 
     let factory = Arc::new(|vendor, _protocol| {
         Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>

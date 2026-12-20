@@ -80,6 +80,40 @@ pub fn default_workspace_dir(paths: &PatelePaths, username: &str) -> PathBuf {
     user_workspace_dir(paths, username).join(DEFAULT_WORKSPACE_NAME)
 }
 
+/// Whether `candidate` resolves (canonicalized, following symlinks) inside
+/// `root`. Both paths must exist for containment to be provable.
+pub fn path_within_dir(root: &std::path::Path, candidate: &std::path::Path) -> bool {
+    let (Ok(root), Ok(candidate)) = (root.canonicalize(), candidate.canonicalize()) else {
+        return false;
+    };
+    candidate.starts_with(root)
+}
+
+/// Whether `dir` is inside `<workspace_root>/<username>/` after resolving
+/// symlinks and `..` components. Enforced for every non-admin workspace
+/// access.
+pub fn is_within_user_workspace(
+    paths: &PatelePaths,
+    username: &str,
+    dir: &std::path::Path,
+) -> bool {
+    path_within_dir(&user_workspace_dir(paths, username), dir)
+}
+
+/// Mark the workspace rooted at `dir` as an admin-added external workspace
+/// (or clear the flag). Persists the metadata into the workspace's
+/// `.patele/state.json` so it survives restarts.
+pub fn set_external_workspace_metadata(dir: &std::path::Path, external: bool) -> Result<()> {
+    let state_path = PatelePaths::project_state_in(dir);
+    let mut state = crate::state::ProjectState::load(&state_path)
+        .with_context(|| format!("load {}", state_path.display()))?;
+    if state.workspace_external != external {
+        state.workspace_external = external;
+        state.save(&state_path)?;
+    }
+    Ok(())
+}
+
 /// Ensure a user's default workspace directory exists.
 pub fn ensure_user_workspace(paths: &PatelePaths, username: &str) -> Result<PathBuf> {
     validate_username(username).map_err(|e| anyhow::anyhow!(e))?;
@@ -229,6 +263,57 @@ mod tests {
         let dir = ensure_user_workspace(&paths, "alice").unwrap();
         assert_eq!(dir, paths.root.join("workspace/alice/default"));
         assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn workspace_containment_rejects_escapes_and_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let alice_root = user_workspace_dir(&paths, "alice");
+        let bob_root = user_workspace_dir(&paths, "bob");
+        let alice_ws = alice_root.join("demo");
+        let bob_ws = bob_root.join("demo");
+        std::fs::create_dir_all(&alice_ws).unwrap();
+        std::fs::create_dir_all(&bob_ws).unwrap();
+        assert!(is_within_user_workspace(&paths, "alice", &alice_ws));
+        assert!(!is_within_user_workspace(&paths, "alice", &bob_ws));
+        assert!(!is_within_user_workspace(
+            &paths,
+            "alice",
+            &bob_ws.join("..").join("..").join("bob").join("demo")
+        ));
+        // A symlink inside alice's directory pointing at bob's directory must
+        // not count as alice's workspace.
+        #[cfg(unix)]
+        {
+            let link = alice_root.join("escape");
+            std::os::unix::fs::symlink(&bob_ws, &link).unwrap();
+            assert!(!is_within_user_workspace(&paths, "alice", &link));
+        }
+    }
+
+    #[test]
+    fn external_workspace_metadata_is_persisted_in_state_json() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let dir = tmp.path().join("external-dir");
+        create_project(
+            &paths,
+            &NewProject {
+                slug: "external",
+                dir: &dir,
+                team: Some("dev"),
+                owner: Some("user:web-api"),
+            },
+        )
+        .unwrap();
+        set_external_workspace_metadata(&dir, true).unwrap();
+        let state = crate::state::ProjectState::load(&PatelePaths::project_state_in(&dir)).unwrap();
+        assert!(state.workspace_external);
+        assert_eq!(state.owner.as_deref(), Some("user:web-api"));
+        // Survives a fresh load from disk.
+        let raw = std::fs::read_to_string(PatelePaths::project_state_in(&dir)).unwrap();
+        assert!(raw.contains("\"workspace_external\": true"), "{raw}");
     }
 
     #[test]

@@ -405,10 +405,18 @@ fn session_items(app: &AppState, identity: &Identity) -> Vec<SessionItem> {
     let Ok(projects) = patele_core::collect_projects(&app.paths) else {
         return Vec::new();
     };
+    let username = crate::routes::api_v1::workspace_username_for_identity(app, identity);
     let mut items = Vec::new();
     for project in projects {
         let state = project.state;
-        if !identity.can_see_owner(state.owner.as_deref()) {
+        let path = app.paths.project_dir(&state.slug);
+        if !crate::routes::api_v1::project_visible_to_identity(
+            app,
+            identity,
+            username.as_deref(),
+            &state,
+            &path,
+        ) {
             continue;
         }
         items.push(SessionItem {

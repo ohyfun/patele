@@ -31,7 +31,10 @@ fn visible_project_slugs(app: &AppState, identity: &Identity) -> Vec<String> {
         .map(|summaries| {
             summaries
                 .into_iter()
-                .filter(|s| identity.can_see_owner(s.state.owner.as_deref()))
+                .filter(|s| {
+                    let path = app.paths.project_dir(&s.state.slug);
+                    crate::routes::api_v1::project_visible(app, identity, &s.state, &path)
+                })
                 .map(|s| s.state.slug)
                 .collect()
         })

@@ -1255,7 +1255,10 @@ pub(crate) async fn handle_create_scheduled(
             patele_core::collect_projects(&app.paths)
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|project| identity.can_see_owner(project.state.owner.as_deref()))
+                .filter(|project| {
+                    let path = app.paths.project_dir(&project.state.slug);
+                    crate::routes::api_v1::project_visible(&app, &identity, &project.state, &path)
+                })
                 .map(|project| project.state.slug)
                 .collect::<std::collections::HashSet<_>>(),
         )

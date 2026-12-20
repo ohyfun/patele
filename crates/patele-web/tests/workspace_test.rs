@@ -180,3 +180,238 @@ async fn new_user_gets_default_workspace_and_can_only_create_one_folder_under_it
         assert_eq!(r.status(), 400, "admin path {bad:?} must be rejected");
     }
 }
+
+#[tokio::test]
+async fn workspace_isolation_and_admin_external_metadata_survive_restart() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    std::fs::create_dir_all(&paths.root).unwrap();
+    let workspace_root = paths.root.join("workspace");
+    let state = AppState::with_auth(paths.clone(), AuthState::enabled(ADMIN_HEX.into()));
+    let addr = spawn(state).await;
+    let c = client();
+    let base = format!("http://{addr}");
+
+    // Two regular users.
+    for name in ["alice", "bob"] {
+        c.post(format!("{base}/api/v1/users"))
+            .header("Authorization", bearer(ADMIN_HEX))
+            .json(&json!({"username": name, "password": "a-good-secret"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let reg = TenantRegistry::load(&paths.users_dir());
+    let alice = reg.by_handle("alice").unwrap();
+    let bob = reg.by_handle("bob").unwrap();
+    let alice_tok = alice.web_token.clone();
+    let bob_tok = bob.web_token.clone();
+    let alice_id = alice.id.clone();
+    let bob_id = bob.id.clone();
+
+    // Bob creates a workspace; it lands under workspace/bob/secret.
+    let bob_ws: Value = c
+        .post(format!("{base}/api/v1/projects"))
+        .header("Authorization", bearer(&bob_tok))
+        .json(&json!({"slug": "secret", "path": "secret"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret_dir = workspace_root.join("bob").join("secret");
+    assert_eq!(bob_ws["path"], secret_dir.display().to_string());
+
+    // Alice cannot list, inspect, browse or start a session in Bob's workspace.
+    let alice_list: Value = c
+        .get(format!("{base}/api/v1/projects"))
+        .header("Authorization", bearer(&alice_tok))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_slugs: Vec<&str> = alice_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["slug"].as_str())
+        .collect();
+    assert!(!alice_slugs.contains(&"secret"), "alice list: {alice_list}");
+    for path in ["/api/v1/projects/secret", "/api/v1/projects/secret/files"] {
+        let r = c
+            .get(format!("{base}{path}"))
+            .header("Authorization", bearer(&alice_tok))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404, "alice must be denied {path}");
+    }
+    let r = c
+        .post(format!("{base}/api/v1/projects/secret/sessions"))
+        .header("Authorization", bearer(&alice_tok))
+        .json(&json!({"role": "", "vendor": "pi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        404,
+        "alice must not create a session in Bob's workspace"
+    );
+
+    // Even tampered ownership metadata cannot escape the username boundary:
+    // 1) Alice-owned project physically inside Bob's workspace -> denied.
+    let stolen_dir = workspace_root.join("bob").join("stolen");
+    patele_core::create_project(
+        &paths,
+        &patele_core::NewProject {
+            slug: "stolen",
+            dir: &stolen_dir,
+            team: Some("dev"),
+            owner: Some(&format!("user:{alice_id}")),
+        },
+    )
+    .unwrap();
+    // 2) Alice-owned project outside her workspace root -> denied.
+    let outside_dir = tmp.path().join("outside-alice");
+    patele_core::create_project(
+        &paths,
+        &patele_core::NewProject {
+            slug: "outside",
+            dir: &outside_dir,
+            team: Some("dev"),
+            owner: Some(&format!("user:{alice_id}")),
+        },
+    )
+    .unwrap();
+    for slug in ["stolen", "outside"] {
+        let r = c
+            .get(format!("{base}/api/v1/projects/{slug}"))
+            .header("Authorization", bearer(&alice_tok))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            404,
+            "{slug} must be outside Alice's allowed root"
+        );
+    }
+    // And an owner-mismatched project in Alice's own directory is still denied.
+    let planted_dir = workspace_root.join("alice").join("planted");
+    patele_core::create_project(
+        &paths,
+        &patele_core::NewProject {
+            slug: "planted",
+            dir: &planted_dir,
+            team: Some("dev"),
+            owner: Some(&format!("user:{bob_id}")),
+        },
+    )
+    .unwrap();
+    let r = c
+        .get(format!("{base}/api/v1/projects/planted"))
+        .header("Authorization", bearer(&alice_tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "owner mismatch must stay denied");
+
+    // Admin adds an external workspace outside the per-user workspace root.
+    let external_dir = tmp.path().join("srv").join("extra");
+    let created: Value = c
+        .post(format!("{base}/api/v1/projects"))
+        .header("Authorization", bearer(ADMIN_HEX))
+        .json(&json!({"slug": "extra", "path": external_dir.display().to_string()}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["path"], external_dir.display().to_string());
+
+    // Metadata is recorded in both the catalog and the workspace state.
+    let cfg = patele_core::config::load(&paths.root).unwrap();
+    assert_eq!(
+        cfg.projects
+            .iter()
+            .find(|p| p.slug == "extra")
+            .unwrap()
+            .path,
+        external_dir
+    );
+    let ext_state =
+        patele_core::ProjectState::load(&patele_core::PatelePaths::project_state_in(&external_dir))
+            .unwrap();
+    assert_eq!(ext_state.owner.as_deref(), Some("user:web-api"));
+    assert!(ext_state.workspace_external);
+
+    // Tenants never see or reach the admin's external workspace.
+    let alice_list: Value = c
+        .get(format!("{base}/api/v1/projects"))
+        .header("Authorization", bearer(&alice_tok))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!alice_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["slug"] == "extra"));
+    let r = c
+        .get(format!("{base}/api/v1/projects/extra"))
+        .header("Authorization", bearer(&alice_tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+
+    // Simulate a daemon restart: a fresh AppState reads the same metadata from
+    // disk and still exposes the admin's external workspace.
+    let restarted = AppState::with_auth(paths.clone(), AuthState::enabled(ADMIN_HEX.into()));
+    let addr2 = spawn(restarted).await;
+    let base2 = format!("http://{addr2}");
+    let admin_list: Value = c
+        .get(format!("{base2}/api/v1/projects"))
+        .header("Authorization", bearer(ADMIN_HEX))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let extra = admin_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["slug"] == "extra")
+        .expect("admin external workspace must reload after restart");
+    assert_eq!(extra["path"], external_dir.display().to_string());
+    let detail = c
+        .get(format!("{base2}/api/v1/projects/extra"))
+        .header("Authorization", bearer(ADMIN_HEX))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(detail.status(), 200);
+    let r = c
+        .get(format!("{base2}/api/v1/projects/extra"))
+        .header("Authorization", bearer(&alice_tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "isolation holds after restart");
+}

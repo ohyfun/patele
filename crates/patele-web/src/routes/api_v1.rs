@@ -200,6 +200,65 @@ pub(crate) fn snapshot_etag<T: Serialize>(
     Some(format!("\"{kind}-{version}-{digest:x}\""))
 }
 
+/// Username whose per-user workspace directory governs `identity`.
+///
+/// Members resolve through their tenant record (`identity.id` → handle); the
+/// admin uses the admin account's handle, falling back to `admin`. `None` for
+/// a missing tenant record (fail closed for members).
+pub(crate) fn workspace_username_for_identity(
+    app: &AppState,
+    identity: &crate::auth::Identity,
+) -> Option<String> {
+    let reg = patele_core::tenants::TenantRegistry::load(&app.paths.users_dir());
+    if identity.is_admin {
+        Some(
+            reg.list()
+                .iter()
+                .find(|t| t.role == patele_core::tenants::UserRole::Admin)
+                .map(|t| t.handle.clone())
+                .unwrap_or_else(|| "admin".to_string()),
+        )
+    } else {
+        reg.by_id(&identity.id).map(|t| t.handle.clone())
+    }
+}
+
+/// Central project visibility policy used by every listing and ACL gate.
+///
+/// - Owner visibility is required first (`user:<id>` / admin pool).
+/// - A member may additionally only see projects whose canonical directory is
+///   inside `<workspace_root>/<their username>/` (symlink/`..` escapes fail).
+/// - The admin may see its own pool plus explicitly added external workspaces
+///   (their path + metadata live in `config.yaml` and `.patele/state.json`).
+pub(crate) fn project_visible_to_identity(
+    app: &AppState,
+    identity: &crate::auth::Identity,
+    username: Option<&str>,
+    state: &ProjectState,
+    path: &std::path::Path,
+) -> bool {
+    if !identity.can_see_owner(state.owner.as_deref()) {
+        return false;
+    }
+    if identity.is_admin {
+        return true;
+    }
+    username.is_some_and(|name| {
+        patele_core::workspaces::is_within_user_workspace(&app.paths, name, path)
+    })
+}
+
+/// Load the caller's workspace username and apply [`project_visible_to_identity`].
+pub(crate) fn project_visible(
+    app: &AppState,
+    identity: &crate::auth::Identity,
+    state: &ProjectState,
+    path: &std::path::Path,
+) -> bool {
+    let username = workspace_username_for_identity(app, identity);
+    project_visible_to_identity(app, identity, username.as_deref(), state, path)
+}
+
 fn build_projects(
     app: &AppState,
     identity: &crate::auth::Identity,
@@ -208,11 +267,19 @@ fn build_projects(
     let config = patele_core::config::load(&app.paths.root).unwrap_or_default();
     let hosts =
         patele_core::HostRegistry::load(&app.paths.host_registry_path()).unwrap_or_default();
+    let workspace_user = workspace_username_for_identity(app, identity);
     let mut rows = Vec::with_capacity(summaries.len());
     for s in summaries {
-        // v0.8.18 档1 — per-user project isolation: the admin sees every
-        // project; a tenant sees only the ones it owns (`user:<id>`).
-        if !identity.can_see_owner(s.state.owner.as_deref()) {
+        // Per-user project isolation: owner + (for members) canonical workspace
+        // path containment under <workspace_root>/<username>/.
+        let project_dir = app.paths.project_dir(&s.state.slug);
+        if !project_visible_to_identity(
+            app,
+            identity,
+            workspace_user.as_deref(),
+            &s.state,
+            &project_dir,
+        ) {
             continue;
         }
         let projection = app.progress_projection.project_snapshot(&s.state.slug);
@@ -228,7 +295,6 @@ fn build_projects(
         // progress file folds to 0.00 — same shape pre-F91 fresh
         // projects displayed.
         let cost_total = projection.cost.cost_total_usd;
-        let project_dir = app.paths.project_dir(&s.state.slug);
         let host = config
             .projects
             .iter()
@@ -456,7 +522,10 @@ pub(crate) fn can_see_project(
     slug: &str,
 ) -> bool {
     match ProjectState::load(&app.paths.project_state(slug)) {
-        Ok(state) => identity.can_see_owner(state.owner.as_deref()),
+        Ok(state) => {
+            let project_dir = app.paths.project_dir(slug);
+            project_visible(app, identity, &state, &project_dir)
+        }
         // state.json is gone. Under multi-tenant auth, allow the admin ONLY for
         // a genuine ORPHAN (still registered in config.yaml, state.json gone) so
         // it can be deregistered via DELETE; deny a never-registered "ghost" for
@@ -519,9 +588,10 @@ pub(crate) async fn handle_project(
         }
     };
 
-    // v0.8.18 档1 — per-user isolation: a tenant may only see its own projects.
-    // 404 (not 403) so an unowned slug's existence isn't revealed.
-    if !identity.can_see_owner(state.owner.as_deref()) {
+    // Per-user isolation: owner + canonical workspace containment for members.
+    // 404 (not 403) so an inaccessible slug's existence isn't revealed.
+    let project_dir = app.paths.project_dir(&slug);
+    if !project_visible(&app, &identity, &state, &project_dir) {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": format!("project not found: {slug}")})),
@@ -1034,10 +1104,18 @@ pub(crate) async fn handle_active_sessions_aggregate(
         }
     };
     let mut out: Vec<ActiveSessionWithSlug> = Vec::new();
+    let workspace_user = workspace_username_for_identity(&app, &identity);
     for s in summaries {
-        // v0.8.18 档1 — this aggregate spans ALL projects, so it must filter to
-        // the ones the caller owns (the middleware only covers `/projects/{slug}`).
-        if !identity.can_see_owner(s.state.owner.as_deref()) {
+        // This aggregate spans ALL projects, so apply the same owner +
+        // workspace-containment policy as GET /projects.
+        let project_dir = app.paths.project_dir(&s.state.slug);
+        if !project_visible_to_identity(
+            &app,
+            &identity,
+            workspace_user.as_deref(),
+            &s.state,
+            &project_dir,
+        ) {
             continue;
         }
         let slug = s.state.slug;

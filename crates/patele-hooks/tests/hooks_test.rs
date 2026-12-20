@@ -47,6 +47,7 @@ impl Fixture {
         let state = ProjectState {
             slug: slug.into(),
             owner: None,
+            workspace_external: false,
             team: "dev".into(),
             team_kind: TeamKind::Workflow,
             created_at: now,

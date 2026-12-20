@@ -272,15 +272,33 @@ async fn chat_ws_binds_to_the_authenticated_identity_not_the_query() {
     reg.save(&paths.users_dir()).unwrap();
     let tenant_tok = tenant.web_token.clone();
     let tenant_id = tenant.id.clone();
-    for (slug, owner) in [
-        ("adminproj", "user:web-api".to_string()),
-        ("aliceproj", format!("user:{tenant_id}")),
+    for (slug, owner, under_workspace) in [
+        ("adminproj", "user:web-api".to_string(), false),
+        ("aliceproj", format!("user:{tenant_id}"), true),
     ] {
-        let path = paths.project_state(slug);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let project_dir = if under_workspace {
+            paths.workspace_root().join("alice").join(slug)
+        } else {
+            paths.project_dir(slug)
+        };
+        std::fs::create_dir_all(project_dir.join(".patele")).unwrap();
         let mut st = patele_core::ProjectState::initial_for_team(slug.into(), "dev".into());
         st.owner = Some(owner);
-        st.save(&path).unwrap();
+        st.save(&patele_core::PatelePaths::project_state_in(&project_dir))
+            .unwrap();
+        patele_core::config::upsert_project(
+            &paths.root,
+            patele_core::config::ProjectEntry {
+                slug: slug.into(),
+                path: project_dir,
+                host: patele_core::LOCAL_HOST.to_string(),
+                remote_slug: None,
+                remote_path: None,
+                team: "dev".into(),
+                installed_at: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
     }
 
     let (in_tx, _in_rx) = mpsc::channel(8);

@@ -106,9 +106,28 @@ async fn ownership_changes_revoke_previews_and_remote_projects_never_read_local_
             .status(),
         404
     );
-    let mut state = ProjectState::load(&paths.project_state("demo")).unwrap();
+    // A tenant's workspace must live under <workspace_root>/<username>/.
+    let old_root = paths.project_dir("demo");
+    let new_root = paths.workspace_root().join("alice").join("demo");
+    std::fs::create_dir_all(new_root.parent().unwrap()).unwrap();
+    std::fs::rename(&old_root, &new_root).unwrap();
+    patele_core::config::upsert_project(
+        &paths.root,
+        patele_core::config::ProjectEntry {
+            slug: "demo".into(),
+            path: new_root.clone(),
+            host: patele_core::LOCAL_HOST.to_string(),
+            remote_slug: None,
+            remote_path: None,
+            team: "dev".into(),
+            installed_at: chrono::Utc::now(),
+        },
+    )
+    .unwrap();
+    let state_path = patele_core::PatelePaths::project_state_in(&new_root);
+    let mut state = ProjectState::load(&state_path).unwrap();
     state.owner = Some(format!("user:{}", alice.id));
-    state.save(&paths.project_state("demo")).unwrap();
+    state.save(&state_path).unwrap();
     let preview: Value = client
         .post(format!("{root}/files/preview"))
         .bearer_auth(format!("patele:{alice_token}"))
@@ -131,7 +150,7 @@ async fn ownership_changes_revoke_previews_and_remote_projects_never_read_local_
         200
     );
     state.owner = Some("user:web-api".into());
-    state.save(&paths.project_state("demo")).unwrap();
+    state.save(&state_path).unwrap();
     assert_eq!(
         client
             .get(url)
@@ -142,6 +161,10 @@ async fn ownership_changes_revoke_previews_and_remote_projects_never_read_local_
             .status(),
         404
     );
+    // Restore demo to the legacy projects_root location for the remote/config
+    // failure checks below (which exercise project_root's catalog fallback).
+    patele_core::config::remove_project(&paths.root, "demo").unwrap();
+    std::fs::rename(&new_root, &old_root).unwrap();
     let config = PateleConfig {
         projects: vec![ProjectEntry {
             slug: "demo".into(),
