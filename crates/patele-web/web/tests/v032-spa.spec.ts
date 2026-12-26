@@ -554,7 +554,6 @@ async function mockPateleApi(page: Page): Promise<CapturedRequest[]> {
 
   await page.route("**/api/v1/sessions/s1/turn", captureJson);
   await page.route("**/api/v1/sessions/s2/turn", captureJson);
-  await page.route("**/api/v1/sessions/s1/stop", captureJson);
   await page.route("**/api/v1/sessions/s1/interrupt", captureJson);
 
   return captured;
@@ -585,7 +584,7 @@ test("desktop shell: sidebar groups sessions by project and opens a sid conversa
   await expect(page.getByText("hi from history")).toBeVisible();
 });
 
-test("conversation posts a turn; sidebar hover-stop stops the session", async ({
+test("conversation posts a turn and session rows expose no stop button", async ({
   page,
 }) => {
   const captured = await mockPateleApi(page);
@@ -598,27 +597,13 @@ test("conversation posts a turn; sidebar hover-stop stops the session", async ({
       captured.some((r) => r.url.endsWith("/api/v1/sessions/s1/turn")),
     )
     .toBe(true);
-
-  // The sidebar row's hover stop (prototype `.srow .stop`) → POST /stop.
-  await page.getByText("评审登录页").first().hover();
-  await page
-    .getByRole("button", { name: "停止(状态保留,可 resume) s1", exact: true })
-    .click();
-  await expect
-    .poll(() =>
-      captured.some((r) => r.url.endsWith("/api/v1/sessions/s1/stop")),
-    )
-    .toBe(true);
+  await expect(page.locator(".srow .stop")).toHaveCount(0);
 
   expect(captured).toEqual(
     expect.arrayContaining([
       expect.objectContaining({
         method: "POST",
         body: { text: "ship gate note" },
-      }),
-      expect.objectContaining({
-        method: "POST",
-        body: {},
       }),
     ]),
   );

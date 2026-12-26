@@ -395,11 +395,6 @@ export async function getDaemonTimezone(): Promise<string> {
   return response.daemon_timezone || "local";
 }
 
-/** `POST /api/v1/sessions/{sid}/stop` — deregister the session. */
-export function stopSession(sid: string): Promise<{ stopped: boolean }> {
-  return postJson<{ stopped: boolean }>(`${sessionUrl(sid)}/stop`, {});
-}
-
 /** What the VENDOR's own title surface did with a rename:
  *  - `pushed` — the agent's own session-title surface now carries it, so the
  *    session reads the same in the agent's own UI.
@@ -433,9 +428,9 @@ export function renameSession(sid: string, title: string): Promise<RenameResult>
 }
 
 /** `POST /api/v1/sessions/{sid}/interrupt` — interrupt the session's
- *  CURRENTLY-RUNNING turn WITHOUT destroying it. The non-destructive twin of
- *  `stopSession`: the session stays live (context preserved), so the user can
- *  then `/model` switch or send a follow-up. Reaches the adapter out-of-band,
+ *  CURRENTLY-RUNNING turn WITHOUT destroying it: the session stays live
+ *  (context preserved), so the user can then `/model` switch or send a
+ *  follow-up. Reaches the adapter out-of-band,
  *  so it stops the turn even while it's mid-stream. 200 `{interrupted:true}`. */
 export function interruptSession(sid: string): Promise<{ interrupted: boolean }> {
   return postJson<{ interrupted: boolean }>(`${sessionUrl(sid)}/interrupt`, {});

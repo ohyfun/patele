@@ -1475,49 +1475,6 @@ pub const DELIVERY_UNDELIVERED: &str = "undelivered";
 /// The bytes reached the harness and nothing was ever observed running them.
 pub const DELIVERY_UNCONFIRMED: &str = "unconfirmed";
 
-/// The resolved half of an IM `/stop`: who to stop, or why not.
-enum StopCommandPlan {
-    Stop { sid: String, was_detached: bool },
-    Refuse(String),
-}
-
-/// The IM reply for one `/stop`. It says what the stop cost, in the same
-/// vocabulary `agent_stop` answers in: a write that failed is never reported as
-/// a success, and a retained line is named rather than left to be guessed at
-/// (issue #197 E).
-fn stop_command_receipt(sid: &str, was_detached: bool, outcome: &StopOutcome) -> String {
-    let mut line = if was_detached {
-        format!("stopped session {sid} (its body from before the restart was ended)")
-    } else {
-        format!("stopped session {sid}")
-    };
-    if let Some(cut) = outcome.interrupted.as_ref() {
-        line.push_str(&format!(
-            "\n· cut a turn in flight ({}); it is in the transcript as {}",
-            cut.reason.as_str(),
-            cut.row_turn_id
-        ));
-    }
-    let retained = outcome
-        .undelivered
-        .iter()
-        .filter(|request| request.retained_in.is_some())
-        .count()
-        + outcome.retained_unattributed;
-    if retained > 0 {
-        line.push_str(&format!(
-            "\n· {retained} undelivered line(s) kept; they replay after the first answer of the \
-             next life of {sid}"
-        ));
-    }
-    if let Some(error) = outcome.settle_error.as_deref() {
-        line.push_str(&format!(
-            "\n· ⚠ the record of that could not be written: {error}"
-        ));
-    }
-    line
-}
-
 /// Every queue file that could still be holding one session's undelivered
 /// lines, read together so one answer serves the stop receipt and
 /// `agent_read`'s request rows alike.
@@ -3459,12 +3416,6 @@ pub const GATEWAY_COMMANDS: &[GatewayCommandSpec] = &[
         in_menu: true,
     },
     GatewayCommandSpec {
-        name: "/stop",
-        arg_hint: Some("<id>"),
-        help: "stop (destroy) a session by id",
-        in_menu: true,
-    },
-    GatewayCommandSpec {
         name: "/delete",
         arg_hint: Some("<id>"),
         help: "delete a session by id (records + vendor context, irreversible)",
@@ -3535,7 +3486,7 @@ const PASSTHROUGH_MENU_COMMANDS: &[GatewayCommandSpec] = &[
 /// if its API wants bare names, e.g. Telegram `setMyCommands`).
 ///
 /// v0.8.23 review §3.2-4 — navigation verbs that take an argument (`/use`,
-/// `/cd`, `/role`, `/stop`, `/interrupt`, `/newproject`) are now `in_menu`
+/// `/cd`, `/role`, `/interrupt`, `/newproject`) are now `in_menu`
 /// too (a menu tap still only inserts the bare command name — the channel
 /// has no per-command "fill in the blank" affordance), so their
 /// `command_menu_description` weaves the `arg_hint` into the description
@@ -3607,7 +3558,7 @@ impl NextStep {
 fn command_next_step(cmd: &str) -> Option<NextStep> {
     Some(match cmd {
         "/new" | "/use" | "/role" | "/interrupt" | "/account" => NextStep::Session,
-        "/stop" | "/delete" | "/rename" | "/cd" | "/newproject" => NextStep::Sessions,
+        "/delete" | "/rename" | "/cd" | "/newproject" => NextStep::Sessions,
         "/status" => NextStep::SessionControls,
         "/help" => NextStep::Menu,
         _ => return None,
@@ -5272,7 +5223,7 @@ impl Gateway {
              message is queued (#{queued}). Once that process has gone quiet patele ends it \
              and resumes {sid} on the same context with your message; background processes \
              it started keep running and are listed then. `/interrupt {sid}` does that now; \
-             `/stop {sid}` ends the session and that process with its background processes.",
+             `/interrupt {sid}` ends that process now while keeping the session.",
             detached.body.pid, since
         );
         Ok((receipt, format!("queued-behind-body:{sid}:{queued}")))
@@ -6135,12 +6086,9 @@ impl Gateway {
     /// Commands that MUST enter through [`Self::handle_message_shared`]: they
     /// take a per-child claim, which is impossible from inside a
     /// `&mut Gateway` (the claim is always taken before the gateway lock).
-    /// The daemon asks this so a `/stop` never reaches the inline path.
     pub fn inbound_needs_shared_entry(text: &str) -> bool {
-        matches!(
-            text.split_whitespace().next(),
-            Some("/stop" | "/delete" | "/account")
-        ) || Self::is_status_command(text)
+        matches!(text.split_whitespace().next(), Some("/delete" | "/account"))
+            || Self::is_status_command(text)
     }
 
     /// A button that stands for a command needing the shared entry (an
@@ -6474,13 +6422,6 @@ impl Gateway {
             ))
             .await;
         }
-        // `/stop` before anything else: it is the one gateway command that has
-        // to take a per-child claim, which means it cannot run inside a
-        // `&mut Gateway` (issue #197 E). Handled here, where the lock can be
-        // dropped between resolving the target and stopping it.
-        if let Some(result) = Self::handle_stop_command_shared(&gateway, &chat, text).await {
-            return result;
-        }
         // `/delete` follows the same off-lock shape: it fences the session,
         // closes its process and removes the record in steps.
         if let Some(result) = Self::handle_delete_command_shared(&gateway, &chat, text).await {
@@ -6558,26 +6499,8 @@ impl Gateway {
             .await
     }
 
-    /// Resolve and AUTHORIZE a `/stop <sid>` without stopping anything.
-    ///
-    /// v0.8.18 柱2 档0 — own-only: a chat can `/stop` only its own session.
-    /// Not-resident is not not-there: a detached body (alive from before a
-    /// restart) and a RELEASED session (patele holds no process, but the next
-    /// message would resume it) are both stoppable through the same gate,
-    /// resolved from their `meta.json` owner — otherwise "stop the thing I'm
-    /// talking to" would fail on exactly the sessions whose process was let go.
-    fn plan_stop_command(&self, chat: &ChatKey, sid: &str) -> StopCommandPlan {
-        match self.authorize_sid_command(chat, sid) {
-            Ok(sid) => {
-                let was_detached = self.is_session_detached(&sid);
-                StopCommandPlan::Stop { sid, was_detached }
-            }
-            Err(error) => StopCommandPlan::Refuse(error.to_string()),
-        }
-    }
-
-    /// Resolve and AUTHORIZE a sid-addressed destructive command (`/stop`,
-    /// `/delete`): own-only — a chat can address only its own session (or the
+    /// Resolve and AUTHORIZE a sid-addressed destructive command (`/delete`):
+    /// own-only — a chat can address only its own session (or the
     /// shared web-pool session). Not-resident is not not-there: a detached body
     /// (alive from before a restart) and a RELEASED session are both
     /// addressable through the same gate, resolved from their `meta.json`
@@ -6592,44 +6515,6 @@ impl Gateway {
             anyhow::bail!("unknown session for this chat: {sid}");
         }
         Ok(sid.to_string())
-    }
-
-    /// The IM `/stop` leg of [`Self::handle_message_shared`]: plan under a short
-    /// lock, drop it, stop through the one door that takes the child's claim.
-    /// `None` = this message is not a `/stop` and belongs to the ordinary path.
-    async fn handle_stop_command_shared(
-        gateway: &Arc<tokio::sync::Mutex<Self>>,
-        chat: &ChatKey,
-        text: &str,
-    ) -> Option<Result<Vec<String>>> {
-        let mut parts = text.split_whitespace();
-        if parts.next() != Some("/stop") {
-            return None;
-        }
-        let Some(sid) = parts.next() else {
-            return Some(Err(anyhow!(
-                "/stop 必须带 session id:/stop <sid>(安全起见不支持裸 /stop)"
-            )));
-        };
-        let plan = crate::latency::gateway_lock(gateway, "im.stop.plan")
-            .await
-            .plan_stop_command(chat, sid);
-        let (sid, was_detached) = match plan {
-            StopCommandPlan::Refuse(reason) => return Some(Ok(vec![reason])),
-            StopCommandPlan::Stop { sid, was_detached } => (sid, was_detached),
-        };
-        // No gateway lock held: the door below takes the child's delegation
-        // claim first, exactly as `agent_stop` does.
-        Some(match Self::stop_session_shared(gateway, &sid).await {
-            Err(error) => Err(error),
-            Ok(outcome) => {
-                let reply = stop_command_receipt(&sid, was_detached, &outcome);
-                // The same next step every other IM command gets: this leg
-                // answers ahead of `handle_command`, so it adds its own.
-                let g = crate::latency::gateway_lock(gateway, "im.stop.next_step").await;
-                Ok(g.reply_with_next_step(chat, reply, command_next_step("/stop")))
-            }
-        })
     }
 
     /// The IM `/delete` leg of [`Self::handle_message_shared`]. Deletion is
@@ -6738,7 +6623,7 @@ impl Gateway {
                     ));
                 }
                 // `[<sid>] <title>` — same leading-id convention as
-                // /stop /use /interrupt. Splitting only when a REMAINDER
+                // /delete /use /interrupt. Splitting only when a REMAINDER
                 // follows keeps `/rename s3` meaning "title the current
                 // session s3", not "rename s3 to nothing".
                 let (sid, raw_title) = match split_leading_sid(rest) {
@@ -6783,29 +6668,9 @@ impl Gateway {
                 // clickable session picker's `nav:use:<sid>` button tap).
                 self.use_session(chat, id).await.map(Some)
             }
-            "/stop" => {
-                // The COMMAND is resolved here; the stop itself is not. Settling
-                // a stopped session's delegation requests needs that child's
-                // single-flight claim, and a claim is always taken BEFORE the
-                // gateway lock — which `&mut self` is already holding, so this
-                // door cannot take one without inverting the order (issue #197
-                // E). [`Gateway::handle_message_shared`] runs the plan under a
-                // short lock, drops it, and stops through the one door that can.
-                let sid = parts.next().ok_or_else(|| {
-                    anyhow!("/stop 必须带 session id:/stop <sid>(安全起见不支持裸 /stop)")
-                })?;
-                Ok(Some(match self.plan_stop_command(chat, sid) {
-                    StopCommandPlan::Refuse(reason) => reason,
-                    StopCommandPlan::Stop { sid, .. } => format!(
-                        "/stop {sid} must be routed through the shared entry point \
-                         (it takes the session's delegation claim before the gateway lock)"
-                    ),
-                }))
-            }
-
             "/delete" => {
-                // Same off-lock shape as `/stop`: deletion fences the session
-                // and closes its process, so it is handled in
+                // Deletion fences the session and closes its process off the
+                // gateway lock, so it is handled in
                 // [`Gateway::handle_message_shared`]. This arm only answers the
                 // inline (mis-routed) case instead of silently swallowing it.
                 let sid = parts.next().ok_or_else(|| {
@@ -6844,17 +6709,17 @@ impl Gateway {
                 // `submit_to_current`), so it reaches the adapter OUT-OF-BAND
                 // via `interrupt_turn` (stream-json `interrupt` control_request
                 // / TUI ESC / legacy harness `turn/interrupt`) and never queues behind
-                // the running turn. Unlike `/stop` (explicit sid for safety), a
-                // bare `/interrupt` targets the CURRENT session — non-destructive,
-                // so fat-fingering it just stops the live turn.
+                // the running turn. A bare `/interrupt` targets the CURRENT
+                // session — non-destructive, so fat-fingering it just stops the
+                // live turn.
                 let sid = match parts.next() {
                     Some(id) => id.to_string(),
                     None => self.current_session.get(chat).ok_or_else(|| {
                         anyhow!("/interrupt 需要一个活动会话(或 /interrupt <sid>)")
                     })?,
                 };
-                // Own-only ACL — identical to /stop (a chat can interrupt only
-                // its own / the shared web-pool session).
+                // Own-only ACL — a chat can interrupt only its own / the
+                // shared web-pool session.
                 let detached = self.is_session_detached(&sid);
                 let accessible = match self.sessions.get(&sid) {
                     Some(s) => self.chat_can_access(chat, s),
@@ -13500,7 +13365,7 @@ impl Gateway {
             .map(|d| {
                 format!(
                     "⏳ {} detached — finishing a turn from before the patele restart (pid {}); \
-                     messages queue behind it, /stop {} ends it now",
+                     messages queue behind it, /interrupt {} ends it now",
                     d.sid, d.body.pid, d.sid
                 )
             })
@@ -21576,7 +21441,7 @@ fn render_help() -> String {
         "常用命令",
         "会话  /new [harness] [model=…] · /use <id> · /list · /status",
         "切换  /model · /thinking · /history [id]",
-        "控制  /interrupt · /stop <id> · /rename <标题> · /role <角色>",
+        "控制  /interrupt · /rename <标题> · /role <角色>",
         "项目  /project · /cd <项目> · /newproject <slug> <路径>",
         "定时  /inbox",
         "其他命令(如 /compact)会转给当前会话的 agent。",

@@ -294,9 +294,8 @@ pub struct SessionMeta {
     /// metas parse as [`ManagedBy::Patele`], which is what they all are.
     #[serde(default)]
     pub managed_by: ManagedBy,
-    /// RFC3339 timestamp of the user's EXPLICIT stop (`/stop`, `POST
-    /// /sessions/{sid}/stop`, `agent_stop`), or `None` for a session that is
-    /// merely not resident right now.
+    /// RFC3339 timestamp of an explicit internal stop (e.g. `agent_stop`), or
+    /// `None` for a session that is merely not resident right now.
     ///
     /// This is the one fact that separates the two ways a session can be
     /// absent from the live map. Without it they are indistinguishable, so

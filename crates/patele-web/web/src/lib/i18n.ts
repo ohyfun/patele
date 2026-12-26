@@ -210,7 +210,6 @@ export const I18N: Record<Lang, Record<string, string>> = {
     ctxOutput: "输出",
     busyElapsed: "已运行",
     busyLastEvent: "最近事件",
-    stopTip: "停止(状态保留,可 resume)",
     renameTip: "重命名(双击标题也可以)",
     renameHint: "回车保存,Esc 取消",
     renameFailed: "重命名失败",
@@ -490,7 +489,6 @@ export const I18N: Record<Lang, Record<string, string>> = {
     ctxOutput: "output",
     busyElapsed: "running",
     busyLastEvent: "last event",
-    stopTip: "Stop (state kept, resume anytime)",
     renameTip: "Rename (or double-click the title)",
     renameHint: "Enter to save, Esc to cancel",
     renameFailed: "Rename failed",
@@ -595,11 +593,6 @@ export function tShowMore(lang: Lang, n: number): string {
  *  execution hosts (per-row badges carry the specifics). */
 export function tHostsCount(lang: Lang, n: number): string {
   return lang === "en" ? `${n} hosts` : `${n} 台主机`;
-}
-export function tStopped(lang: Lang, sid: string): string {
-  return lang === "en"
-    ? `Stopped ${sid} (state kept, resume anytime)`
-    : `已停止 ${sid}(状态保留,随时 resume)`;
 }
 export function tRemoteProjectPath(lang: Lang, host: string): string {
   return t(lang, "newProjRemotePath").replace("{host}", host);

@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { I18N, makeT, navLabel, t, tr, tShowMore, tStopped } from "./i18n";
+import { I18N, makeT, navLabel, t, tr, tShowMore } from "./i18n";
 
 describe("i18n", () => {
   it("tr defaults to zh and picks en when chosen", () => {
@@ -55,8 +55,6 @@ describe("I18N dictionary", () => {
   it("parameterized phrases interpolate per language", () => {
     expect(tShowMore("zh", 3)).toBe("展开显示(还有 3 个)");
     expect(tShowMore("en", 3)).toBe("Show more (3 more)");
-    expect(tStopped("zh", "s9")).toContain("s9");
-    expect(tStopped("en", "s9")).toContain("Stopped s9");
   });
 
   it("no longer exposes retired HITL permission-mode copy", () => {

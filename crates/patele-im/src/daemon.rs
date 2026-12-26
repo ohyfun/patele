@@ -1447,10 +1447,10 @@ async fn route_inbound_message(
             msg.selection.is_some(),
         )
     };
-    // `/stop` joins the same off-loop entry point for a different
-    // reason: it has to take the stopped child's delegation claim, and
-    // a claim is never taken while the gateway lock is held (issue #197
-    // E). `handle_message_shared` is where the lock can be dropped.
+    // `/delete` joins the same off-loop entry point because it has to fence
+    // the session and close its process with the gateway lock dropped
+    // (issue #197 E). `handle_message_shared` is where that lock can be
+    // released.
     // `/account` (#236) runs cswap and the account switch without the lock;
     // a button standing for such a command takes the same entry.
     if may_spawn

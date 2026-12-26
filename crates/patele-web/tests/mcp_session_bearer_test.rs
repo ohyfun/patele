@@ -743,17 +743,12 @@ async fn web_auto_resume_routes_chat_send_file_to_web_uploads() {
     let addr = spawn_server(app).await;
     let c = client();
 
-    let stopped = c
-        .post(format!("http://{addr}/api/v1/sessions/{sid}/stop"))
-        .send()
+    gateway
+        .lock()
+        .await
+        .stop_session_detached(&sid)
         .await
         .unwrap();
-    assert_eq!(
-        stopped.status(),
-        200,
-        "stop: {}",
-        stopped.text().await.unwrap()
-    );
 
     let turn = c
         .post(format!("http://{addr}/api/v1/sessions/{sid}/turn"))

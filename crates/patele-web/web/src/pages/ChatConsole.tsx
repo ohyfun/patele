@@ -30,13 +30,12 @@ import {
   renameSession as apiRenameSession,
   resumeSession,
   deleteSession as apiDeleteSession,
-  stopSession as apiStopSession,
   type HistorySessionView,
   type SessionView as SessionSummary,
 } from "../lib/sessionsApi";
 import { toastBus } from "../lib/toastBus";
 import { rowsKeyFor } from "./chatTranscript";
-import { t, tStopped } from "../lib/i18n";
+import { t } from "../lib/i18n";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useAgentsEvents } from "../hooks/useAgentsEvents";
 import { useMe } from "../hooks/useMe";
@@ -314,22 +313,6 @@ export default function ChatConsole() {
     [navigate, reconcileProject, closeMobile],
   );
 
-  const stopRow = useCallback(
-    (row: { sid: string; project?: string }) => {
-      apiStopSession(row.sid)
-        .then(() => {
-          toastBus.handler?.info(tStopped(lang, row.sid));
-          if (row.project) void reconcileProject(row.project).catch(() => {});
-          else void refreshSessions();
-          if (row.sid === sid) navigate("/");
-        })
-        .catch((e) => {
-          toastBus.handler?.error(`Stop failed: ${e instanceof Error ? e.message : e}`);
-        });
-    },
-    [refreshSessions, reconcileProject, lang, sid, navigate],
-  );
-
   // One rename action for every surface that offers it (rail rows + the
   // conversation header), so the toast, the refresh and the failure handling
   // are identical wherever the user renames from. Live and stopped sessions
@@ -461,7 +444,6 @@ export default function ChatConsole() {
           closeMobile();
         }}
         onOpenRow={openRow}
-        onStopRow={stopRow}
         onRemoveProject={removeProject}
       />
 

@@ -7,7 +7,6 @@ import {
   filterRows,
   groupRows,
   RemoveProjectDialog,
-  rowStoppable,
   Sidebar,
   type RailRow,
 } from "./Sidebar";
@@ -56,13 +55,6 @@ describe("groupRows", () => {
   });
 });
 
-describe("rowStoppable", () => {
-  it("live rows get the hover stop; history rows don't", () => {
-    expect(rowStoppable({ history: undefined })).toBe(true);
-    expect(rowStoppable({ history: true })).toBe(false);
-  });
-});
-
 function renderSidebar(rows: RailRow[], over: Partial<React.ComponentProps<typeof Sidebar>> = {}) {
   return renderToString(
     <Sidebar
@@ -83,7 +75,6 @@ function renderSidebar(rows: RailRow[], over: Partial<React.ComponentProps<typeo
       onNewInProject={() => {}}
       onOpenSettings={() => {}}
       onOpenRow={() => {}}
-      onStopRow={() => {}}
       {...over}
     />,
   );
@@ -124,8 +115,9 @@ describe("Sidebar SSR structure", () => {
     expect(html).not.toContain("srow-delete-");
     expect(html).not.toContain('aria-label="删除会话');
     expect(html).not.toContain("重命名");
-    // The hover stop for live rows stays.
-    expect(html).toContain("停止(状态保留");
+    // Session rows offer no stop control (stopping is no longer a feature).
+    expect(html).not.toContain("停止(状态保留");
+    expect(html).not.toContain('class="stop"');
   });
 
   it("lists every session of a workspace without folding or a 展开显示 cap", () => {
@@ -139,13 +131,13 @@ describe("Sidebar SSR structure", () => {
     }
   });
 
-  it("marks the active row + renders the hover stop for live rows only", () => {
+  it("marks the active row and keeps history rows visually dimmed", () => {
     const html = renderSidebar([row({ sid: "s1" }), row({ sid: "s2", history: true })], {
       activeSid: "s1",
     });
     expect(html).toContain("srow active");
-    expect(html).toContain("停止(状态保留");
-    // history row is dimmed (`hist`) and offers no stop button.
+    expect(html).not.toContain("停止(状态保留");
+    expect(html).not.toContain('class="stop"');
     expect(html).toContain("srow  hist");
   });
 

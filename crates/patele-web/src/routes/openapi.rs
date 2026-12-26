@@ -234,7 +234,6 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(super::sessions_api::handle_cancel_scheduled))
         .routes(routes!(super::sessions_api::handle_session_events))
-        .routes(routes!(super::sessions_api::handle_session_stop))
         .routes(routes!(super::sessions_api::handle_session_model))
         .routes(routes!(super::sessions_api::handle_session_effort))
         // Read-only public chat share: GET/POST/DELETE the session's share
@@ -245,7 +244,7 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
             super::share::handle_delete_session_share
         ))
         // v0.8.19 — interrupt the running turn WITHOUT destroying the session
-        // (the non-destructive twin of /stop; keeps context for a /model switch).
+        // (keeps context for a /model switch).
         .routes(routes!(super::sessions_api::handle_session_interrupt))
         // v0.8.21 — history list, resume stopped session.
         .routes(routes!(super::sessions_api::handle_session_history_list))

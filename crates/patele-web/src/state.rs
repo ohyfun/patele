@@ -60,8 +60,7 @@ pub struct AppState {
     /// that owns the session map (the web server runs in the same daemon
     /// process). `Some` when `patele start` runs the gateway alongside web;
     /// the resource-API session endpoints compose
-    /// `Gateway::{session_views,create_session_api,submit_to_sid,
-    /// stop_session}` through it. `None` for the standalone "internal web"
+    /// `Gateway::{session_views,create_session_api,submit_to_sid}` through it. `None` for the standalone "internal web"
     /// path (no daemon gateway) — session endpoints then return 503. The
     /// coupling is a direct crate dep (`patele-web -> patele-im`), acyclic
     /// because `patele-im` does not depend on `patele-web`.

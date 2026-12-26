@@ -73,14 +73,6 @@ export function groupRows(
   return Array.from(byProject.entries()).map(([project, list]) => ({ project, rows: list }));
 }
 
-/** A row is "running" (hover shows the stop affordance) when it is a LIVE
- *  session — stop keeps state + stays resumable, so it's offered for any
- *  non-history row. Pure for unit tests. */
-// eslint-disable-next-line react-refresh/only-export-components -- pure helper co-located for unit tests.
-export function rowStoppable(row: Pick<RailRow, "history">): boolean {
-  return !row.history;
-}
-
 /** The 「从 patele 移除」 confirm dialog behind the workspace ⋯ menu.
  *  Type-the-slug gate for a destructive-looking action that is deliberately
  *  NOT destructive on disk (`DELETE /api/v1/projects/{slug}` = deregister +
@@ -172,7 +164,6 @@ export function Sidebar({
   onNewInProject,
   onOpenSettings,
   onOpenRow,
-  onStopRow,
   onRemoveProject,
   projectPaths = {},
 }: {
@@ -199,7 +190,6 @@ export function Sidebar({
   onNewInProject: (project: string) => void;
   onOpenSettings: () => void;
   onOpenRow: (row: RailRow) => void;
-  onStopRow: (row: RailRow) => void;
   /** Remove a project FROM PATELE (deregister only — disk untouched). The
    *  caller owns the API call + toast + list refresh and resolves `true` on
    *  success (closes the dialog). Omitted ⇒ the ⋯ menu hides the entry. */
@@ -434,22 +424,6 @@ export function Sidebar({
                             >
                               <VendorChip vendor={row.vendor} />
                               <span className="name">{row.label}</span>
-                              {rowStoppable(row) ? (
-                                <button
-                                  type="button"
-                                  className="stop"
-                                  title={t("stopTip")}
-                                  aria-label={`${t("stopTip")} ${row.sid}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onStopRow(row);
-                                  }}
-                                >
-                                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden>
-                                    <rect x="6" y="6" width="12" height="12" rx="2" />
-                                  </svg>
-                                </button>
-                              ) : null}
                             </div>
                           ))}
                         </>

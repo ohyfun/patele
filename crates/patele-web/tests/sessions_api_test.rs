@@ -6,7 +6,7 @@
 //! keeps the stream open and emits a one-shot `gateway_unavailable` frame
 //! so a browser `EventSource` doesn't retry-loop on a 503.
 //!
-//! The gateway-attached happy path (create/list/turn/stop driving a real
+//! The gateway-attached happy path (create/list/turn driving a real
 //! `Gateway`) needs a live daemon + harness fakes and is covered by the
 //! gateway spine's own unit tests in `patele-im`; here we lock the network
 //! contract + that the router builds without a route-matcher conflict
@@ -152,6 +152,24 @@ async fn spawn_server(state: AppState) -> SocketAddr {
     addr
 }
 
+async fn spawn_demo_gateway(
+    paths: PatelePaths,
+    project_dir: std::path::PathBuf,
+) -> (
+    SocketAddr,
+    Arc<tokio::sync::Mutex<patele_im::gateway::Gateway>>,
+) {
+    let factory = Arc::new(|vendor, _protocol| {
+        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
+    });
+    let gateway = patele_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir);
+    let principals = gateway.principals();
+    let gateway = Arc::new(tokio::sync::Mutex::new(gateway));
+    let addr =
+        spawn_server(AppState::new(paths).with_gateway(Arc::clone(&gateway), principals)).await;
+    (addr, gateway)
+}
+
 #[tokio::test]
 async fn list_sessions_no_gateway_is_503() {
     let tmp = TempDir::new().unwrap();
@@ -221,7 +239,7 @@ async fn session_turn_no_gateway_is_503() {
 }
 
 #[tokio::test]
-async fn agent_stop_no_gateway_is_503() {
+async fn session_stop_route_is_removed() {
     let tmp = TempDir::new().unwrap();
     let addr = spawn_server(AppState::new(fake_paths(tmp.path()))).await;
     let client = reqwest::Client::new();
@@ -230,12 +248,12 @@ async fn agent_stop_no_gateway_is_503() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 503);
+    assert_eq!(resp.status(), 404, "the stop-session endpoint is gone");
 }
 
-/// The interrupt route (non-destructive twin of stop) is wired + gated the same
-/// way: with no live gateway it 503s (standalone web), proving the endpoint
-/// exists and reaches the spine's `interrupt_session` path.
+/// The interrupt route is wired + gated the same way: with no live gateway it
+/// 503s (standalone web), proving the endpoint exists and reaches the spine's
+/// `interrupt_session` path.
 #[tokio::test]
 async fn session_interrupt_no_gateway_is_503() {
     let tmp = TempDir::new().unwrap();
@@ -328,12 +346,7 @@ async fn session_rows_carry_context_pct_once_observed() {
     let paths = fake_paths(tmp.path());
     let project_dir = paths.projects_root.join("demo");
     std::fs::create_dir_all(&project_dir).unwrap();
-    let factory = Arc::new(|vendor, _protocol| {
-        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
-    });
-    let gateway =
-        patele_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
-    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
+    let (addr, _gateway) = spawn_demo_gateway(paths, project_dir.clone()).await;
     let client = reqwest::Client::new();
     let base = format!("http://{addr}/api/v1");
 
@@ -419,12 +432,7 @@ async fn a_model_switch_is_applied_and_persisted() {
     let paths = fake_paths(tmp.path());
     let project_dir = paths.projects_root.join("demo");
     std::fs::create_dir_all(&project_dir).unwrap();
-    let factory = Arc::new(|vendor, _protocol| {
-        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
-    });
-    let gateway =
-        patele_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
-    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
+    let (addr, gateway) = spawn_demo_gateway(paths, project_dir.clone()).await;
     let client = reqwest::Client::new();
     let base = format!("http://{addr}/api/v1");
 
@@ -469,10 +477,12 @@ async fn a_model_switch_is_applied_and_persisted() {
         "a request-sourced model must pin its generation"
     );
 
-    // A released session records the pick without spawning anything.
-    client
-        .post(format!("{base}/sessions/{sid}/stop"))
-        .send()
+    // A released session records the pick without spawning anything (internal
+    // lifecycle teardown; the old user-facing stop route no longer exists).
+    gateway
+        .lock()
+        .await
+        .stop_session_detached(&sid)
         .await
         .unwrap();
     let resp = client
@@ -665,12 +675,7 @@ async fn history_and_resume_roundtrip_over_http() {
     std::fs::create_dir_all(&project_dir).unwrap();
     seed_role_with_model(&project_dir, "cto", None);
 
-    let factory = Arc::new(|vendor, _protocol| {
-        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
-    });
-    let gateway =
-        patele_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
-    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
+    let (addr, gateway) = spawn_demo_gateway(paths, project_dir.clone()).await;
     let client = reqwest::Client::new();
     let base = format!("http://{addr}/api/v1");
 
@@ -699,13 +704,13 @@ async fn history_and_resume_roundtrip_over_http() {
         "create must write meta.json at {meta_path:?}"
     );
 
-    // 3. Stop → 200; meta.json must NOT be deleted (resume depends on it).
-    let stopped = client
-        .post(format!("{base}/sessions/{sid}/stop"))
-        .send()
+    // 3. Internal stop keeps meta.json so resume can rebuild it.
+    gateway
+        .lock()
+        .await
+        .stop_session_detached(&sid)
         .await
         .unwrap();
-    assert_eq!(stopped.status(), 200);
     assert!(meta_path.exists(), "stop must NOT delete meta.json");
 
     // 4. Live list no longer shows it.
@@ -796,12 +801,7 @@ async fn rename_session_over_http_happy_path_and_validation() {
     std::fs::create_dir_all(&project_dir).unwrap();
     seed_role_with_model(&project_dir, "cto", None);
 
-    let factory = Arc::new(|vendor, _protocol| {
-        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
-    });
-    let gateway =
-        patele_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
-    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
+    let (addr, gateway) = spawn_demo_gateway(paths, project_dir.clone()).await;
     let client = reqwest::Client::new();
     let base = format!("http://{addr}/api/v1");
 
@@ -880,15 +880,14 @@ async fn rename_session_over_http_happy_path_and_validation() {
     assert_eq!(again["previous"], "Fix the login bug");
     assert_eq!(again["title"], "Fix the logout bug");
 
-    // A STOPPED session renames exactly like a live one — meta.json outlives
-    // the live map, and the rail offers rename on history rows.
-    let stopped = client
-        .post(format!("{base}/sessions/{sid}/stop"))
-        .json(&serde_json::json!({}))
-        .send()
+    // A non-resident session renames exactly like a live one — meta.json
+    // outlives the live map, and the rail offers rename on history rows.
+    gateway
+        .lock()
+        .await
+        .stop_session_detached(&sid)
         .await
         .unwrap();
-    assert_eq!(stopped.status(), 200);
     let after_stop = client
         .patch(format!("{base}/sessions/{sid}"))
         .json(&serde_json::json!({"title": "archived work"}))
@@ -1105,7 +1104,7 @@ async fn rename_session_denies_cross_tenant_project() {
     // Cross-user fix (2026-07-28) — the ADMIN is gated by the same rule. `can_see_owner` keeps the
     // operator out of a tenant's PROJECT (`/projects/demo/*` 404s below), but
     // `gate_sid` used to short-circuit on `is_admin`, leaving every by-sid door
-    // (read history/status/events, POST turn, stop, rename) open on exactly the
+    // (read history/status/events, POST turn, rename) open on exactly the
     // resources the project door refuses. One door, one policy.
     for (method, path) in [
         ("GET", format!("{base}/sessions/{sid}")),

@@ -24,7 +24,6 @@ import {
   setSessionEffort,
   setSessionModel,
   setSessionShare,
-  stopSession,
   submitTurn,
   type HistorySessionView,
   type RoleDetail,
@@ -235,19 +234,6 @@ describe("sessionsApi", () => {
     await expect(submitTurn("s2", "review")).rejects.toThrow(
       "发送失败: tmux session missing",
     );
-  });
-
-  it("stopSession POSTs to /sessions/{sid}/stop", async () => {
-    const fetchMock = vi.mocked(globalThis.fetch);
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, { stopped: true }));
-    const got = await stopSession("s3");
-    expect(fetchMock).toHaveBeenCalledWith("/api/v1/sessions/s3/stop", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({}),
-    });
-    expect(got.stopped).toBe(true);
   });
 
   it("interruptSession POSTs to /sessions/{sid}/interrupt (non-destructive)", async () => {

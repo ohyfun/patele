@@ -102,7 +102,6 @@ async fn daemon_registers_command_menu_per_channel() {
         ("/use", "<id> | @<role>"),
         ("/cd", "<project>"),
         ("/role", "<role>"),
-        ("/stop", "<id>"),
         ("/interrupt", "[id]"),
         // Rename joined the menu with the session-title system's second half
         // (vendor sync + rename-any-session): an affordance nobody can find

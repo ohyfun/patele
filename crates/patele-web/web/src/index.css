@@ -321,13 +321,6 @@ button { font-family: inherit; cursor: pointer; }
 .srow.empty:hover { background: transparent; }
 .srow.more { color: var(--text-faint); font-size: 12.5px; }
 .srow.hist { color: var(--text-muted); }
-.srow .stop {
-  width: 20px; height: 20px; border-radius: 6px; flex: none;
-  display: none; align-items: center; justify-content: center;
-  color: var(--text-faint); background: var(--bg-card); border: 1px solid var(--border);
-}
-.srow:hover .stop { display: flex; }
-.srow .stop:hover { color: var(--red); border-color: #F5C6C6; }
 .srow .stop svg { width: 10px; height: 10px; }
 .srow .stop.clear:hover { color: var(--red); border-color: #F5C6C6; }
 .srow .stop.clear svg { width: 11px; height: 11px; }
@@ -1718,8 +1711,6 @@ html.dark .srow.active {
 .srow.hist { color: var(--text-muted); }
 .side .vendor-chip, .conv-head .vendor-chip { color: var(--green-text); }
 .main .dot.pi { background: var(--green); }
-.srow .stop { width: 22px; height: 22px; border-radius: 999px; background: var(--bg-card); border-color: var(--border-soft); }
-.srow .stop:hover { color: var(--red-text); border-color: color-mix(in srgb, var(--red) 35%, var(--border)); }
 .side-bottom { border-top: 1px solid var(--border-soft); padding: 10px 12px 12px; }
 .side-user-row { border-radius: 12px; padding: 5px 6px; transition: background .12s; }
 .side-user-row:hover, .side-user-row.active { background: var(--bg-hover); }

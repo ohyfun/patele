@@ -2,9 +2,8 @@
 //!
 //! These are the network face of the live IM gateway's session lifecycle
 //! (the W5b spine: [`patele_im::gateway::Gateway::session_views`],
-//! [`patele_im::gateway::Gateway::create_session_api`],
-//! [`patele_im::gateway::Gateway::submit_to_sid`] and
-//! [`patele_im::gateway::Gateway::stop_session`]). The web server runs
+//! [`patele_im::gateway::Gateway::create_session_api`] and
+//! [`patele_im::gateway::Gateway::submit_to_sid`]). The web server runs
 //! in the same daemon
 //! process that owns the in-memory `s{n}` session map, so when a gateway
 //! is attached ([`AppState::gateway`] = `Some`) these endpoints drive it
@@ -17,7 +16,6 @@
 //! - `GET    /api/v1/sessions/{sid}`                  → `{sid, events}` history
 //! - `POST   /api/v1/sessions/{sid}/turn`             → submit → 202 `{accepted:true}`
 //! - `GET    /api/v1/sessions/{sid}/events`           → SSE (filtered by `sid`)
-//! - `POST   /api/v1/sessions/{sid}/stop`             → stop → 200 `{stopped:true}`
 //! - `POST   /api/v1/sessions/{sid}/interrupt`        → interrupt running turn → 200 `{interrupted:true}`
 //!
 //! **No-gateway contract (locked W5b)**: the standalone "internal web"
@@ -214,7 +212,7 @@ pub(crate) fn project_not_visible(slug: &str) -> Response {
 /// `is_admin`, which contradicted the very policy it delegates to:
 /// `can_see_owner` deliberately keeps the admin OUT of a tenant's projects
 /// (`/api/v1/projects/<tenant-slug>/…` 404s), yet every by-sid door
-/// (`GET /sessions/{sid}`, `/status`, `/events`, `POST /turn`, `/stop`, …)
+/// (`GET /sessions/{sid}`, `/status`, `/events`, `POST /turn`, …)
 /// stayed wide open on the same resources. One door, one policy.
 pub(super) async fn gate_sid(
     app: &AppState,
@@ -1519,57 +1517,17 @@ pub(crate) async fn handle_session_events(
         .into_response()
 }
 
-/// `POST /api/v1/sessions/{sid}/stop`
-///
-/// Stops (deregisters) the session via the spine. 200 `{stopped:true}`.
-/// 404 for an unknown sid. 503 with no gateway. Never file-purges — the
-/// spine's `stop_session` is deregister-only.
-#[utoipa::path(
-    post,
-    path = "/api/v1/sessions/{sid}/stop",
-    tag = "sessions",
-    params(("sid" = String, Path, description = "Gateway session id (`s{n}`)")),
-    responses(
-        (status = 200, description = "Stopped (deregistered). `{stopped:true}`", body = serde_json::Value),
-        (status = 404, description = "Unknown session"),
-        (status = 503, description = "No live gateway (standalone web)"),
-    ),
-)]
-pub(crate) async fn handle_session_stop(
-    State(app): State<AppState>,
-    Extension(identity): Extension<crate::auth::Identity>,
-    Path(sid): Path<String>,
-) -> Response {
-    if let Some(deny) = gate_sid(&app, &identity, &sid).await {
-        return deny;
-    }
-    let Some(gw) = app.gateway.as_ref() else {
-        return no_gateway();
-    };
-    // The shared door: it takes the child's delegation claim in the right
-    // order and makes the stop's record of what it cut short durable.
-    let result = patele_im::gateway::Gateway::stop_session_shared(gw, &sid).await;
-    match result {
-        Ok(_) => Json(json!({"stopped": true})).into_response(),
-        Err(err) => {
-            tracing::warn!(%sid, %err, "stop_session failed");
-            unknown_session(&sid)
-        }
-    }
-}
-
 /// `POST /api/v1/sessions/{sid}/interrupt`
 ///
-/// Interrupts the session's CURRENTLY-RUNNING turn WITHOUT destroying it — the
-/// non-destructive twin of `/stop`. The session stays live + idle (its context
-/// survives), so the client can immediately `/model` switch or send a
-/// follow-up. The spine's [`Gateway::interrupt_session`] reaches the adapter
+/// Interrupts the session's CURRENTLY-RUNNING turn WITHOUT destroying it. The
+/// session stays live + idle (its context survives), so the client can
+/// immediately `/model` switch or send a follow-up. The spine's [`Gateway::interrupt_session`] reaches the adapter
 /// OUT-OF-BAND (stream-json `interrupt` control_request / TUI ESC / legacy harness
 /// `turn/interrupt`), so the interrupt is NOT queued behind the running turn.
 /// On a `detached` sid (a process left over from before a daemon restart) it
 /// ends that process and the same sid resumes with its queued turns.
 /// 200 `{interrupted:true}`. 404 for an unknown sid. 503 with no gateway. Same
-/// auth + project ACL (`gate_sid`) as the stop route.
+/// auth + project ACL (`gate_sid`) as every session-scoped route.
 #[utoipa::path(
     post,
     path = "/api/v1/sessions/{sid}/interrupt",

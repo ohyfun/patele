@@ -127,7 +127,6 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         ("POST", "/api/v1/sessions/{sid}/turn"),
         ("GET", "/api/v1/sessions/{sid}/steps/{step_id}"),
         ("GET", "/api/v1/sessions/{sid}/events"),
-        ("POST", "/api/v1/sessions/{sid}/stop"),
         ("GET", "/api/v1/sessions/{sid}/scheduled"),
         ("POST", "/api/v1/sessions/{sid}/scheduled"),
         ("DELETE", "/api/v1/sessions/{sid}/scheduled/{id}"),

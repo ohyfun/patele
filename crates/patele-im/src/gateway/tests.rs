@@ -763,31 +763,6 @@ async fn stop_on_a_released_session_is_durable_and_idempotent() {
     // Idempotent; unknown sid still errors so the API can 404.
     guard.stop_session_detached("s1").await.unwrap();
     assert!(guard.stop_session_detached("s404").await.is_err());
-    // …and the IM verb reaches it too: `/stop` on a released sid used to
-    // read as "unknown session for this chat" (its gate only knew resident
-    // + detached), which failed on exactly the sessions whose process the
-    // idle sweeper had just let go. It runs through the SHARED entry point:
-    // the stop has to take the child's delegation claim, which no
-    // `&mut Gateway` may await (issue #197 E).
-    drop(guard);
-    assert_eq!(
-        Gateway::handle_message_shared(
-            Arc::clone(&gateway),
-            "mock",
-            "chat-1",
-            "alice",
-            None,
-            "",
-            "/stop s1",
-            &[],
-            None,
-        )
-        .await
-        .unwrap(),
-        vec!["stopped session s1\n↓ 本项目会话 → /sessions"]
-    );
-    let mut guard = gateway.lock().await;
-
     // A stopped session does not come back on its own: the next message
     // opens a NEW sid rather than resuming the one the user ended.
     let reply = guard
@@ -14639,15 +14614,7 @@ async fn gateway_role_switches_current_session_in_place() {
     // /help is a short, grouped list that still names the everyday
     // commands — and no `<a|b>` hint, which chat would turn into a link.
     let help = render_help();
-    for cmd in [
-        "/new",
-        "/use",
-        "/status",
-        "/role",
-        "/cd",
-        "/stop",
-        "/interrupt",
-    ] {
+    for cmd in ["/new", "/use", "/status", "/role", "/cd", "/interrupt"] {
         assert!(help.contains(cmd), "help names {cmd}: {help}");
     }
     assert!(help.lines().count() <= 8, "help stays short: {help}");
@@ -19289,17 +19256,16 @@ async fn an_in_flight_read_asks_the_adapter_with_the_gateway_lock_free() {
     );
 }
 
-/// GitHub #197 (E) — the IM `/stop` settles the child ON DISK, not only in
-/// memory.
+/// GitHub #197 (E) — the shared stop door settles the child ON DISK, not only
+/// in memory.
 ///
-/// It used to run inside `&mut Gateway`, which cannot take the child's
-/// single-flight claim (claims are taken before the gateway lock), so its
-/// settlement never reached `delegation.json`: after a restart the request
-/// read `executing` on a session whose process had been gone for hours.
-/// The command now resolves under a short lock and stops through the same
-/// door `agent_stop` uses.
+/// It cannot run inside `&mut Gateway` (the child's single-flight claim is
+/// taken before the gateway lock), so its settlement would otherwise never
+/// reach `delegation.json`: after a restart the request read `executing` on a
+/// session whose process had been gone for hours. `agent_stop` still uses this
+/// internal door.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn an_im_stop_settles_the_child_on_disk_not_only_in_memory() {
+async fn shared_stop_settles_the_child_on_disk_not_only_in_memory() {
     let tmp = tempfile::TempDir::new().unwrap();
     let project_dir = tmp.path().to_path_buf();
     let (gateway, request_id, exec_turn) =
@@ -19310,30 +19276,18 @@ async fn an_im_stop_settles_the_child_on_disk_not_only_in_memory() {
         "the fixture starts from an executing request"
     );
 
-    let replies = Gateway::handle_message_shared(
-        Arc::clone(&gateway),
-        "mock",
-        "chat-1",
-        "alice",
-        None,
-        "",
-        "/stop s1",
-        &[],
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(replies[0].starts_with("stopped session s1"), "{replies:?}");
+    let outcome = Gateway::stop_session_shared(&gateway, "s1").await.unwrap();
     assert!(
-        replies[0].contains("cut a turn in flight (stopped)"),
-        "the IM receipt says what the stop cost: {replies:?}"
+        outcome.interrupted.is_some(),
+        "the shared stop reports what it cut short: {outcome:?}"
     );
+    assert_eq!(outcome.settle_error, None, "{outcome:?}");
 
-    // THE point: durable, under the child's claim, before the reply.
+    // THE point: durable, under the child's claim, before the return.
     assert_eq!(
         request_state_on_disk(&project_dir, "s1", &request_id),
         Some(patele_harness::RequestState::Interrupted),
-        "an IM /stop must settle the child on disk"
+        "the shared stop must settle the child on disk"
     );
     let rows = patele_harness::execution::turns_mirror::read_all_turns(&project_dir, "s1").unwrap();
     let record = rows

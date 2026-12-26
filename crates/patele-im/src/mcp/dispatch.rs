@@ -5178,7 +5178,7 @@ async fn run_agent_stop(
         // sessions its previous node hired are nobody's descendants and it
         // could not stop its own work at all (measured 2026-08-31).
         return Err(format!(
-            "agent_stop: permission denied — session {sid} is not a descendant of the caller {caller_sid} (an agent may only stop the sessions it delegated). A reconnected client is a new ledger node, so its earlier hires are not its descendants: stop it from the web console, or POST /api/v1/sessions/{sid}/stop with a web token"
+            "agent_stop: permission denied — session {sid} is not a descendant of the caller {caller_sid} (an agent may only stop the sessions it delegated). A reconnected client is a new ledger node, so its earlier hires are not its descendants: delete it from the web console if you own it"
         ));
     }
     // Capture the delegation event fields BEFORE the stop removes the session
@@ -13295,10 +13295,9 @@ mod tool_face_tests {
             "{refusal}"
         );
         assert!(
-            refusal.contains(&format!("POST /api/v1/sessions/{stranger}/stop")),
+            refusal.contains("delete it from the web console"),
             "the refusal must name the way out: {refusal}"
         );
-        assert!(refusal.contains("web console"), "{refusal}");
     }
 
     /// G2 — the default `status` body, and the beacon that must be the same
