@@ -6,7 +6,7 @@
 
 import { useEffect, useMemo, useRef, type MouseEvent } from "react";
 import { renderMarkdown } from "../lib/markdown";
-import { fileLinkTarget, supportsFilePreview, type FileTarget } from "../lib/filesApi";
+import { fileLinkTarget, fileMediaKind, supportsPreviewPath, type FileTarget } from "../lib/filesApi";
 import { copyText } from "../lib/clipboard";
 
 // Static SVG only; never interpolate message content into button markup.
@@ -76,7 +76,7 @@ export function Markdown({
     let active = true;
     root.querySelectorAll<HTMLAnchorElement>("a[href]").forEach((link) => {
       const target = previewLinks.current.get(link) ?? fileLinkTarget(link.getAttribute("href") ?? "", window.location.origin);
-      if (!target || target.line || !supportsFilePreview(target.path)) return;
+      if (!target || target.line || !supportsPreviewPath(target.path)) return;
       void resolveFilePreview(target).then((url) => {
         if (!active) return;
         if (!url) { ordinaryLinks.current.add(link); return; }
@@ -87,6 +87,35 @@ export function Markdown({
       }).catch(() => {
         // A failed preview keeps the ordinary file-workspace click path.
       });
+    });
+    // Project-relative images/videos referenced from a reply (e.g.
+    // `![chart](charts/flow.svg)`) are resolved through the same preview
+    // capability. Upload URLs are already same-origin and handled by
+    // renderMarkdown, so only local paths are rewritten here.
+    const resolveMediaSource = (
+      el: HTMLImageElement | HTMLVideoElement | HTMLAudioElement | HTMLSourceElement,
+      kind: "image" | "video" | "audio",
+    ) => {
+      const src = el.getAttribute("src") ?? "";
+      if (!src || /^(?:\/api\/v1\/projects\/[^/]+\/uploads\/|[a-z][a-z\d+.-]*:|\/\/)/i.test(src)) return;
+      const target = fileLinkTarget(src, window.location.origin);
+      if (!target || target.line || fileMediaKind(target.path) !== kind) return;
+      void resolveFilePreview(target).then((url) => {
+        if (!active || !url) return;
+        el.setAttribute("src", url);
+        const media = el instanceof HTMLVideoElement || el instanceof HTMLAudioElement
+          ? el
+          : (el.closest("video, audio") as HTMLVideoElement | HTMLAudioElement | null);
+        media?.load?.();
+      }).catch(() => {
+        // Leave the unresolved element alone when no preview can be minted.
+      });
+    };
+    root.querySelectorAll<HTMLImageElement>("img[src]").forEach((img) => resolveMediaSource(img, "image"));
+    root.querySelectorAll<HTMLVideoElement>("video[src]").forEach((video) => resolveMediaSource(video, "video"));
+    root.querySelectorAll<HTMLAudioElement>("audio[src]").forEach((audio) => resolveMediaSource(audio, "audio"));
+    root.querySelectorAll<HTMLSourceElement>("video source[src], audio source[src]").forEach((source) => {
+      resolveMediaSource(source, source.closest("video") ? "video" : "audio");
     });
     return () => { active = false; };
   }, [html, resolveFilePreview]);

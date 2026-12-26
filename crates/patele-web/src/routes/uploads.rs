@@ -427,11 +427,13 @@ mod tests {
 
         let svg = get("2-vector.svg").send().await.unwrap();
         assert_eq!(svg.status(), StatusCode::OK);
-        assert_eq!(
-            svg.headers()[header::CONTENT_TYPE],
-            "application/octet-stream"
-        );
-        assert_eq!(svg.headers()[header::CONTENT_DISPOSITION], "attachment");
+        assert_eq!(svg.headers()[header::CONTENT_TYPE], "image/svg+xml");
+        assert!(svg.headers().get(header::CONTENT_DISPOSITION).is_none());
+        let csp = svg.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("sandbox") && csp.contains("default-src 'none'"));
+        assert!(!csp.contains("allow-scripts"));
 
         let missing = get("missing.bin").send().await.unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);

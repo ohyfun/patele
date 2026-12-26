@@ -3,11 +3,13 @@ import {
   fileLinkTarget,
   createFilePreviewResolver,
   getProjectFiles,
+  fileMediaKind,
   mergeSubdirectoryFiles,
   normalizeDirPath,
   openFileTab,
   projectRelativePath,
   supportsFilePreview,
+  supportsPreviewPath,
   type ProjectFiles,
 } from "./filesApi";
 
@@ -32,6 +34,14 @@ describe("project file navigation", () => {
       expect(supportsFilePreview(path)).toBe(true);
     for (const path of ["lib.rs", "app.mdx", "image.png"])
       expect(supportsFilePreview(path)).toBe(false);
+  });
+  it("classifies inline media previews while keeping documents' source toggle", () => {
+    for (const path of ["assets/diagram.svg", "pics/a.png", "clip.mp4", "voice.MP3"])
+      expect(fileMediaKind(path)).not.toBeNull();
+    expect(supportsPreviewPath("assets/diagram.svg")).toBe(true);
+    expect(supportsPreviewPath("README.md")).toBe(true);
+    expect(fileMediaKind("src/lib.rs")).toBeNull();
+    expect(supportsPreviewPath("src/lib.rs")).toBe(false);
   });
   it("recognizes bare filenames with numeric line suffixes", () => {
     expect(fileLinkTarget("Cargo.toml:12")).toEqual({
@@ -114,6 +124,18 @@ describe("chat document preview links", () => {
     vi.advanceTimersByTime(3600_000);
     expect(await resolve({ path: "/repo/docs/issue.md" })).toContain("/preview/t2/");
     expect(await resolve({ path: "/repo/docs/issue.md" }, true)).toContain("/preview/t3/");
+  });
+
+  it("mints previews for project-relative SVG images in message bodies", async () => {
+    const fetcher = vi.fn(async (_url: string, init?: RequestInit) =>
+      new Response(JSON.stringify(init?.method === "POST"
+        ? { url: "/api/v1/projects/team/files/preview/t1/assets/chart.svg", expires_in: 3600 }
+        : { root: "/repo", paths: [], git_status: {}, truncated: false })),
+    );
+    vi.stubGlobal("fetch", fetcher);
+    const resolve = createFilePreviewResolver("team");
+    expect(await resolve({ path: "assets/chart.svg" })).toContain("/preview/t1/assets/chart.svg");
+    expect(JSON.parse(fetcher.mock.calls[1][1]?.body as string)).toEqual({ path: "assets/chart.svg" });
   });
 
   it("does not mint previews for sources, line links or files outside the project", async () => {

@@ -25,10 +25,12 @@ import {
 import {
   getProjectFile,
   getProjectFiles,
+  fileMediaKind,
   mergeSubdirectoryFiles,
   mintFilePreview,
   normalizeDirPath,
   supportsFilePreview,
+  supportsPreviewPath,
   openFileTab,
   projectRelativePath,
   type FileTab,
@@ -292,7 +294,9 @@ export default function FileWorkspace({
   const inFlightDirsRef = useRef(new Set<string>());
   const failedDirsRef = useRef(new Set<string>());
   const dirAbortRef = useRef<AbortController | null>(null);
-  const canPreview = supportsFilePreview(active ?? "");
+  const docPreview = supportsFilePreview(active ?? "");
+  const mediaKind = fileMediaKind(active ?? "");
+  const canPreview = docPreview || mediaKind !== null;
   const readerExtensions = useMemo(
     () => [...extensions, READER_THEME],
     [extensions],
@@ -303,7 +307,7 @@ export default function FileWorkspace({
       setTabs((old) => openFileTab(old, path, pin));
       setActive(path);
       if (active !== path)
-        setMode(supportsFilePreview(path) ? "preview" : "source");
+        setMode(supportsPreviewPath(path) ? "preview" : "source");
     },
     [active],
   );
@@ -415,7 +419,7 @@ export default function FileWorkspace({
       setTabs((old) => openFileTab(old, relative, true));
       setActive(relative);
       setMode(
-        !target.line && supportsFilePreview(relative) ? "preview" : "source",
+        !target.line && supportsPreviewPath(relative) ? "preview" : "source",
       );
     }
   }
@@ -426,6 +430,9 @@ export default function FileWorkspace({
 
   useEffect(() => {
     if (!active) return;
+    // Images/audio/video are rendered straight from the preview capability;
+    // the source endpoint would reject large binary files as >2 MiB UTF-8.
+    if (fileMediaKind(active)) return;
     const controller = new AbortController();
     getProjectFile(project, active, controller.signal)
       .then((data) => {
@@ -453,7 +460,7 @@ export default function FileWorkspace({
     if (
       !visible ||
       !active ||
-      !supportsFilePreview(active) ||
+      !supportsPreviewPath(active) ||
       mode !== "preview"
     )
       return;
@@ -516,7 +523,7 @@ export default function FileWorkspace({
     if (active === path) {
       const last = next.at(-1);
       setActive(last?.path ?? null);
-      setMode(supportsFilePreview(last?.path ?? "") ? "preview" : "source");
+      setMode(supportsPreviewPath(last?.path ?? "") ? "preview" : "source");
     }
   };
   const freshPreview = preview?.path === active ? preview.url : null;
@@ -683,18 +690,24 @@ export default function FileWorkspace({
                   </div>
                   {canPreview ? (
                     <div className="files-modes">
-                      <button
-                        className={`tab${mode === "preview" ? " active" : ""}`}
-                        onClick={() => setMode("preview")}
-                      >
-                        {t("filesPreview")}
-                      </button>
-                      <button
-                        className={`tab${mode === "source" ? " active" : ""}`}
-                        onClick={() => setMode("source")}
-                      >
-                        {t("filesSource")}
-                      </button>
+                      {docPreview ? (
+                        <>
+                          <button
+                            className={`tab${mode === "preview" ? " active" : ""}`}
+                            onClick={() => setMode("preview")}
+                          >
+                            {t("filesPreview")}
+                          </button>
+                          <button
+                            className={`tab${mode === "source" ? " active" : ""}`}
+                            onClick={() => setMode("source")}
+                          >
+                            {t("filesSource")}
+                          </button>
+                        </>
+                      ) : (
+                        <span className="tab active">{t("filesPreview")}</span>
+                      )}
                       {freshPreview ? (
                         <a
                           className="files-open-external"
@@ -709,7 +722,7 @@ export default function FileWorkspace({
                       ) : null}
                     </div>
                   ) : null}
-                  {mode === "preview" && canPreview ? (
+                  {docPreview && mode === "preview" ? (
                     previewError ? (
                       <div role="alert" className="files-error">
                         {previewError}
@@ -723,6 +736,39 @@ export default function FileWorkspace({
                         sandbox="allow-scripts"
                         referrerPolicy="no-referrer"
                       />
+                    ) : (
+                      <div className="files-empty">{t("filesLoading")}</div>
+                    )
+                  ) : mediaKind ? (
+                    previewError ? (
+                      <div role="alert" className="files-error">
+                        {previewError}
+                      </div>
+                    ) : freshPreview && visible ? (
+                      <div
+                        className={`files-media-preview ${mediaKind}`}
+                        data-testid="file-media-preview"
+                        data-media-kind={mediaKind}
+                      >
+                        {mediaKind === "image" ? (
+                          <img src={freshPreview} alt={active} />
+                        ) : mediaKind === "video" ? (
+                          <video
+                            key={`${freshPreview}:${revision}`}
+                            controls
+                            playsInline
+                            preload="metadata"
+                            src={freshPreview}
+                          />
+                        ) : (
+                          <audio
+                            key={`${freshPreview}:${revision}`}
+                            controls
+                            preload="metadata"
+                            src={freshPreview}
+                          />
+                        )}
+                      </div>
                     ) : (
                       <div className="files-empty">{t("filesLoading")}</div>
                     )

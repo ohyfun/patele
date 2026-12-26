@@ -64,6 +64,19 @@ describe("Markdown file previews", () => {
     expect(links[2].getAttribute("href")).toBe("/repo/README.md:12");
   });
 
+  it("resolves project-relative SVG images in a reply to a preview URL", async () => {
+    const resolve = vi.fn(async (target: { path: string }) =>
+      `/api/v1/projects/team/files/preview/fresh/${target.path}`);
+    await act(() => root.render(<Markdown
+      content={"![chart](assets/chart.svg)\n\n<svg viewBox='0 0 4 4'><rect width='4' height='4'/></svg>"}
+      resolveFilePreview={resolve}
+    />));
+    await act(async () => { await Promise.resolve(); });
+    const img = container.querySelector("img")!;
+    expect(img.getAttribute("src")).toBe("/api/v1/projects/team/files/preview/fresh/assets/chart.svg");
+    expect(container.querySelector("svg rect")).not.toBeNull();
+  });
+
   it("renews normal, modified and middle-click previews after backend tickets are lost", async () => {
     const resolve = vi.fn().mockResolvedValue("/api/v1/projects/team/files/preview/old/README.md");
     const replace = vi.fn();

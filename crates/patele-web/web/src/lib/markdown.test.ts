@@ -118,6 +118,22 @@ describe("chat markdown multimedia", () => {
     expect(rendered).not.toContain(`<img src="${mp4}"`);
   });
 
+  it("renders SVG uploads as images and keeps inline SVG safe", () => {
+    const svgUpload = "/api/v1/projects/demo/uploads/1783-chart.svg";
+    const rendered = renderMarkdown([
+      `![矢量图](${svgUpload})`,
+      '<svg viewBox="0 0 10 10" onload="alert(1)"><script>alert(2)</script><rect width="10" height="10" fill="red"/></svg>',
+      '<svg><foreignObject><div>bad</div></foreignObject></svg>',
+    ].join("\n\n"));
+    expect(rendered).toContain('data-testid="markdown-image"');
+    expect(rendered).toContain(`<img src="${svgUpload}" alt="矢量图"`);
+    expect(rendered).toContain("<svg");
+    expect(rendered).toContain("<rect");
+    expect(rendered).not.toContain("onload");
+    expect(rendered).not.toContain("<script");
+    expect(rendered).not.toContain("foreignObject");
+  });
+
   it("keeps non-upload media links as ordinary links and sanitizes raw players", () => {
     const rendered = renderMarkdown([
       "[external](https://example.test/clip.mp4)",

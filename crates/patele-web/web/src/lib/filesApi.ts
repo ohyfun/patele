@@ -1,4 +1,5 @@
 import { httpError } from "./httpError";
+import { mediaKindFor } from "./media";
 
 export interface ProjectFiles {
   root: string;
@@ -23,6 +24,20 @@ export interface FileTarget {
 
 export function supportsFilePreview(path: string): boolean {
   return /\.(?:html?|md|markdown)$/i.test(path);
+}
+
+/** Media files in the project tree get an inline player/preview instead of a
+ *  source/binary reader. SVG counts as an image (it is served with a sandbox
+ *  CSP by the daemon). */
+export function fileMediaKind(path: string): "image" | "video" | "audio" | null {
+  const kind = mediaKindFor(path, "file");
+  return kind === "image" || kind === "video" || kind === "audio" ? kind : null;
+}
+
+/** Both sandboxed documents and inline media use the same one-hour preview
+ *  capability for same-origin rendering. */
+export function supportsPreviewPath(path: string): boolean {
+  return supportsFilePreview(path) || fileMediaKind(path) !== null;
 }
 const projectUrl = (slug: string) =>
   `/api/v1/projects/${encodeURIComponent(slug)}`;
@@ -177,7 +192,7 @@ export function createFilePreviewResolver(slug: string) {
   let root: Promise<string> | undefined;
   const previews = new Map<string, { expires: number; url: Promise<string> }>();
   return async (target: FileTarget, renew = false): Promise<string | null> => {
-    if (target.line || !supportsFilePreview(target.path)) return null;
+    if (target.line || !supportsPreviewPath(target.path)) return null;
     root ??= getProjectFiles(slug).then((tree) => tree.root).catch((error: unknown) => {
       root = undefined;
       throw error;

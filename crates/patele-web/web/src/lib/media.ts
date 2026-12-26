@@ -8,7 +8,7 @@
 
 export type MediaKind = "image" | "video" | "audio" | "file";
 
-const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp"]);
+const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"]);
 const VIDEO_EXT = new Set(["mp4", "m4v", "webm", "ogv", "mov"]);
 const AUDIO_EXT = new Set(["mp3", "wav", "ogg", "oga", "m4a", "aac", "flac", "opus", "weba"]);
 
@@ -17,7 +17,7 @@ const AUDIO_EXT = new Set(["mp3", "wav", "ogg", "oga", "m4a", "aac", "flac", "op
 export function mediaKindFor(name: string, kind?: string): MediaKind {
   const trimmed = name.trim().toLowerCase();
   const ext = trimmed.includes(".") ? trimmed.slice(trimmed.lastIndexOf(".") + 1) : "";
-  // The server already classified raster images; trust it first.
+  // The server already classified images; trust it first.
   if (kind === "image") return "image";
   if (IMAGE_EXT.has(ext)) return "image";
   if (VIDEO_EXT.has(ext)) return "video";

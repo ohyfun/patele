@@ -666,3 +666,82 @@ async fn legacy_patelebot_project_state_is_adopted_for_files_and_project_listing
         .unwrap_or_else(|| panic!("pitest must be listed after adoption: {rows}"));
     assert_eq!(pitest["broken"], false, "{pitest}");
 }
+
+#[tokio::test]
+async fn media_previews_render_images_svg_and_seekable_audio_video() {
+    let (_tmp, paths, addr, client) = fixture().await;
+    let root = paths.project_dir("demo");
+    std::fs::write(
+        root.join("web/assets/shape.svg"),
+        "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><circle cx='4' cy='4' r='4'/></svg>",
+    )
+    .unwrap();
+    std::fs::write(root.join("web/assets/pic.png"), b"png-bytes").unwrap();
+    std::fs::write(root.join("web/assets/clip.mp4"), b"0123456789").unwrap();
+    std::fs::write(root.join("web/assets/voice.mp3"), b"mp3-bytes").unwrap();
+    let mint = |path: &'static str| {
+        let client = client.clone();
+        async move {
+            let response = client
+                .post(format!("http://{addr}/api/v1/projects/demo/files/preview"))
+                .bearer_auth(format!("patele:{TOKEN}"))
+                .json(&json!({"path": path}))
+                .send()
+                .await
+                .unwrap();
+            (response.status(), response.json::<Value>().await.unwrap())
+        }
+    };
+    for (path, content_type) in [
+        ("web/assets/shape.svg", "image/svg+xml"),
+        ("web/assets/pic.png", "image/png"),
+        ("web/assets/clip.mp4", "video/mp4"),
+        ("web/assets/voice.mp3", "audio/mpeg"),
+    ] {
+        let (status, link) = mint(path).await;
+        assert_eq!(status, 200, "{path}");
+        let url = format!("http://{addr}{}", link["url"].as_str().unwrap());
+        let response = client
+            .get(&url)
+            .bearer_auth(format!("patele:{TOKEN}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert_eq!(
+            response.headers()["content-type"].to_str().unwrap(),
+            content_type,
+            "{path}"
+        );
+        assert!(
+            response.headers().get("content-disposition").is_none(),
+            "{path}"
+        );
+        if path.ends_with(".svg") {
+            let csp = response.headers()["content-security-policy"]
+                .to_str()
+                .unwrap();
+            assert!(
+                csp.contains("sandbox") && csp.contains("default-src 'none'"),
+                "{csp}"
+            );
+            assert!(!csp.contains("allow-scripts"), "{csp}");
+        }
+    }
+
+    let (status, _) = mint("web/private.rs").await;
+    assert_eq!(status, 404, "non-media source never gets a media preview");
+
+    let (_, link) = mint("web/assets/clip.mp4").await;
+    let ranged = client
+        .get(format!("http://{addr}{}", link["url"].as_str().unwrap()))
+        .bearer_auth(format!("patele:{TOKEN}"))
+        .header("range", "bytes=2-5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ranged.status(), 206);
+    assert_eq!(ranged.headers()["content-range"], "bytes 2-5/10");
+    assert_eq!(ranged.headers()["content-length"], "4");
+    assert_eq!(ranged.bytes().await.unwrap().as_ref(), b"2345");
+}

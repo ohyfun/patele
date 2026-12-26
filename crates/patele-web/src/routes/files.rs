@@ -16,7 +16,7 @@ use std::{
 
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     Extension, Json,
 };
@@ -51,12 +51,18 @@ const MARKDOWN_CSP: &str = "sandbox; default-src 'none'; script-src 'none'; styl
 enum PreviewKind {
     Html,
     Markdown,
+    /// Browser-safe image/audio/video (including SVG). Served inline with
+    /// HTTP Range support through `routes::media::serve_file`.
+    Media,
 }
 
 fn preview_kind(path: &FsPath) -> Option<PreviewKind> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "html" | "htm" => Some(PreviewKind::Html),
         "md" | "markdown" => Some(PreviewKind::Markdown),
+        _ if crate::routes::media::inline_media_content_type(path).is_some() => {
+            Some(PreviewKind::Media)
+        }
         _ => None,
     }
 }
@@ -857,6 +863,7 @@ pub(crate) async fn handle_preview(
     State(app): State<AppState>,
     Path((slug, ticket, relative)): Path<(String, String, String)>,
     Extension(identity): Extension<Identity>,
+    headers: HeaderMap,
 ) -> Response {
     let root = match project_root(&app, &slug) {
         Ok(p) => p,
@@ -869,6 +876,24 @@ pub(crate) async fn handle_preview(
     let Some((directory, grant_kind)) = app.file_previews.scope(&slug, &ticket, &identity) else {
         return error(StatusCode::UNAUTHORIZED, "Preview expired");
     };
+    if grant_kind == PreviewKind::Media {
+        let content_type = crate::routes::media::inline_media_content_type(&path);
+        if !path.starts_with(&directory) || content_type.is_none() {
+            return error(
+                StatusCode::FORBIDDEN,
+                "Resource is outside this media preview's scope",
+            );
+        }
+        let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+        let mut response =
+            crate::routes::media::serve_file(&path, content_type, range, "no-store").await;
+        let h = response.headers_mut();
+        h.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        return response;
+    }
     // A page (and any third-party script it includes) can read its ticket.
     // It grants only web assets below that page's directory, never arbitrary
     // Rust, configuration or other project source. Markdown grants additionally

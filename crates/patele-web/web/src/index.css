@@ -1806,6 +1806,7 @@ html.dark .srow.active {
 .md-media audio { display: block; width: min(100%, 440px); }
 .md-media figcaption { font-size: 12px; color: var(--text-muted); word-break: break-word; }
 .cockpit-markdown img { max-width: 100%; height: auto; }
+.cockpit-markdown svg { max-width: 100%; height: auto; }
 .jump-latest { border-color: var(--border); box-shadow: var(--shadow-card); border-radius: 999px; }
 .jump-latest:hover { color: var(--text); background: var(--bg-soft); }
 .reply-footer .turn-status { font-family: var(--font-sans); color: var(--text-faint); }

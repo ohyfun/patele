@@ -7,10 +7,12 @@
 //! safe media types and the same single-range byte serving so audio/video can
 //! play and seek (`Accept-Ranges` / `206 Partial Content`).
 //!
-//! Safety: only an explicit extension allowlist is served inline (raster
-//! images + audio + video). SVG, HTML and every other type stay downloads
+//! Safety: only an explicit extension allowlist is served inline (images
+//! including SVG + audio + video). HTML and every other type stay downloads
 //! (`application/octet-stream` + `Content-Disposition: attachment`), paired
-//! with `X-Content-Type-Options: nosniff`.
+//! with `X-Content-Type-Options: nosniff`. SVG responses additionally carry a
+//! sandbox CSP (`default-src 'none'`) so opening one directly can never run
+//! scripts or navigate the console origin.
 
 use std::io::SeekFrom;
 use std::path::Path;
@@ -30,7 +32,8 @@ pub fn inline_media_content_type(path: &Path) -> Option<&'static str> {
         .unwrap_or_default()
         .to_ascii_lowercase();
     match ext.as_str() {
-        // raster images (SVG deliberately absent)
+        // images (SVG is sandboxed by CSP in `serve_file`)
+        "svg" => Some("image/svg+xml"),
         "png" => Some("image/png"),
         "jpg" | "jpeg" => Some("image/jpeg"),
         "gif" => Some("image/gif"),
@@ -128,7 +131,15 @@ pub async fn serve_file(
         (header::CACHE_CONTROL, cache_control.to_string()),
     ];
     match content_type {
-        Some(content_type) => headers.push((header::CONTENT_TYPE, content_type.to_string())),
+        Some(content_type) => {
+            headers.push((header::CONTENT_TYPE, content_type.to_string()));
+            if content_type == "image/svg+xml" {
+                headers.push((
+                    header::CONTENT_SECURITY_POLICY,
+                    "sandbox; default-src 'none'; style-src 'unsafe-inline'".to_string(),
+                ));
+            }
+        }
         None => {
             headers.push((header::CONTENT_TYPE, "application/octet-stream".to_string()));
             headers.push((header::CONTENT_DISPOSITION, "attachment".to_string()));
@@ -207,8 +218,11 @@ mod tests {
             inline_media_content_type(Path::new("demo.webm")),
             Some("video/webm")
         );
+        assert_eq!(
+            inline_media_content_type(Path::new("x.SVG")),
+            Some("image/svg+xml")
+        );
         // Active / unknown types never render inline.
-        assert_eq!(inline_media_content_type(Path::new("x.svg")), None);
         assert_eq!(inline_media_content_type(Path::new("x.html")), None);
         assert_eq!(inline_media_content_type(Path::new("x.exe")), None);
         assert_eq!(inline_media_content_type(Path::new("noext")), None);
@@ -303,6 +317,27 @@ mod tests {
         .await;
         assert_eq!(bad.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(bad.headers()[header::CONTENT_RANGE], "bytes */10");
+
+        let svg_path = tmp.path().join("vector.svg");
+        std::fs::write(&svg_path, b"<svg onload=\"alert(1)\"></svg>").unwrap();
+        let svg = serve_file(
+            &svg_path,
+            inline_media_content_type(&svg_path),
+            None,
+            "no-store",
+        )
+        .await;
+        assert_eq!(svg.status(), StatusCode::OK);
+        assert_eq!(svg.headers()[header::CONTENT_TYPE], "image/svg+xml");
+        assert!(svg.headers().get(header::CONTENT_DISPOSITION).is_none());
+        let csp = svg.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(
+            csp.contains("sandbox") && csp.contains("default-src 'none'"),
+            "{csp}"
+        );
+        assert!(!csp.contains("allow-scripts"), "{csp}");
 
         // Unknown types stay an opaque download (attachment + octet-stream).
         let plain = tmp.path().join("notes.txt");
