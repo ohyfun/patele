@@ -22,7 +22,6 @@ import {
   Settings,
 } from "lucide-react";
 import { CcLogo } from "./Logo";
-import { VendorChip } from "./VendorChip";
 import { Dialog, Input } from "./ui";
 import { copyText } from "../lib/clipboard";
 import { toastBus } from "../lib/toastBus";
@@ -422,7 +421,6 @@ export function Sidebar({
                                 if (e.key === "Enter") onOpenRow(row);
                               }}
                             >
-                              <VendorChip vendor={row.vendor} />
                               <span className="name">{row.label}</span>
                             </div>
                           ))}

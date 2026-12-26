@@ -1709,7 +1709,7 @@ html.dark .srow.active {
   box-shadow: inset 2px 0 0 var(--green);
 }
 .srow.hist { color: var(--text-muted); }
-.side .vendor-chip, .conv-head .vendor-chip { color: var(--green-text); }
+.conv-head .vendor-chip { color: var(--green-text); }
 .main .dot.pi { background: var(--green); }
 .side-bottom { border-top: 1px solid var(--border-soft); padding: 10px 12px 12px; }
 .side-user-row { border-radius: 12px; padding: 5px 6px; transition: background .12s; }

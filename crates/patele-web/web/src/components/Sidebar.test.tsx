@@ -81,7 +81,7 @@ function renderSidebar(rows: RailRow[], over: Partial<React.ComponentProps<typeo
 }
 
 describe("Sidebar SSR structure", () => {
-  it("renders the pi vendor chip on live and history session rows", () => {
+  it("renders live and history session rows without vendor badges", () => {
     const html = renderSidebar(
       [
         row({ sid: "s1", vendor: "pi" }),
@@ -92,11 +92,10 @@ describe("Sidebar SSR structure", () => {
       ],
       { projects: ["demo", "demo2"] },
     );
-    // pi is the sole vendor: every chip on screen carries the pi class, and
-    // history rows keep the hist marker — the vendor-neutral coverage this
-    // test really guards.
-    expect(html).toContain('data-vendor="pi"');
-    expect(html).toContain("chip pi vendor-chip");
+    // Chat rows show only the session name — no vendor SVG badge; history
+    // rows keep the hist marker.
+    expect(html).not.toContain('data-vendor="pi"');
+    expect(html).not.toContain("vendor-chip");
     const historyRows = html.match(/<div class="srow [^"]*hist[^"]*"[\s\S]*?<\/div>/g) ?? [];
     expect(historyRows).toHaveLength(2);
   });
