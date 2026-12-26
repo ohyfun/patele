@@ -1,7 +1,7 @@
 // v0.8.19 W4a — the shared empty-state shape. The global views each hand-rolled
 // a dashed-box text-only "nothing here" message; this centers a lucide icon +
 // title + optional description and an optional CTA, so Status / Hosts /
-// Marketplace read consistent when empty. Theme tokens only.
+// Theme tokens only.
 
 import type { LucideIcon } from "lucide-react";
 import { cn } from "../../lib/utils";

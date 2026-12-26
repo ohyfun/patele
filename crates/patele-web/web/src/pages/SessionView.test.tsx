@@ -231,7 +231,7 @@ describe("SessionView mount-empty invariant (key={sid} remount)", () => {
     expect(render()).toContain('<span class="eff">default</span>');
   });
 
-  it("renders Pi's vendor identity and current /role state", () => {
+  it("renders Pi's vendor identity without a role chip", () => {
     const html = render({
       ...SESSION,
       vendor: "pi",
@@ -240,12 +240,12 @@ describe("SessionView mount-empty invariant (key={sid} remount)", () => {
     });
     expect(html).toContain('data-testid="session-model"');
     expect(html).toContain('title="pi"');
-    expect(html).toContain('data-testid="session-role"');
-    expect(html).toContain("reviewer");
+    expect(html).not.toContain('data-testid="session-role"');
+    expect(html).not.toContain("reviewer");
     expect(html).not.toContain('data-testid="pi-hitl-tradeoff"');
   });
 
-  it("keeps host and identity details out of the header, and omits an empty role", () => {
+  it("keeps host and identity details out of the header, and never shows a role", () => {
     const strip = (h: string) => h.replace(/<!-- -->/g, "");
     const local = render({ ...SESSION, host: "local" });
     expect(strip(local)).not.toContain("@ local");

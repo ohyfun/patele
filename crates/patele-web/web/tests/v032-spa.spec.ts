@@ -78,8 +78,6 @@ for (const width of [1360, 390, 320]) {
     const head = page.locator(".conv-head");
     await expect(head.locator(".tabs")).toHaveCount(0);
     await expect(head.locator(".cost-pill")).toHaveCount(0);
-    await expect(head.getByTestId("session-role")).toHaveCount(0);
-    await expect(head).not.toContainText("无 role");
     await expect(page.getByTestId("ctx-toggle")).toContainText("8%");
     await expect(page.getByTestId("files-toggle")).toBeVisible();
     await expect(page.getByTestId("ctx-toggle")).toBeVisible();
@@ -499,12 +497,6 @@ async function mockPateleApi(page: Page): Promise<CapturedRequest[]> {
     }
     return route.fulfill({ status: 200, json: dashboardRows });
   });
-  await page.route("**/api/v1/projects/dev-team/roles", (route) =>
-    route.fulfill({
-      status: 200,
-      json: [{ role: "cto", description: "默认管家", model: "" }],
-    }),
-  );
   await page.route("**/api/v1/projects/dev-team/sessions", (route) => {
     if (route.request().method() === "POST") {
       captured.push({
@@ -737,54 +729,6 @@ test("home lazy-create: first message POSTs session without a host override, the
   const turn = captured.find((r) => r.url.endsWith("/api/v1/sessions/s2/turn"));
   expect(turn?.body).toEqual({ text: "修复登录页布局" });
   await expect(page).toHaveURL(/\/app\/chat\/s\/s2$/);
-});
-
-test("Pi picker keeps role, uses provider/model-id, and exposes strict-HITL trade-off", async ({
-  page,
-}) => {
-  const captured = await mockPateleApi(page);
-  await page.goto("/app/");
-
-  await page.getByTestId("ctx-role").getByRole("button").first().click();
-  await page.getByRole("button", { name: /cto/ }).click();
-
-  // Vendor and model are separate dropdowns: pick the harness, then its model.
-  await page.getByTestId("vendor-btn").click();
-  await page.getByTestId("vendor-menu").getByRole("menuitemradio", { name: "Pi" }).click();
-  await expect(page.getByTestId("vendor-btn")).toContainText("Pi");
-  await expect(page.getByTestId("vendor-menu")).toBeHidden();
-  await page.getByTestId("model-btn").click();
-  await expect(page.getByTestId("model-menu")).toContainText("模型(Pi)");
-  await page
-    .getByRole("button", { name: /anthropic\/claude-opus-4-6/ })
-    .click();
-  await expect(page.getByTestId("model-btn")).toContainText("anthropic/claude-opus-4-6");
-  await page.getByTestId("model-btn").click();
-  await page.getByRole("button", { name: "xhigh", exact: true }).click();
-
-  await page.getByTestId("hitl-toggle").click();
-  await expect(page.getByTestId("pi-hitl-tradeoff")).toContainText("用户扩展");
-  await expect(page.getByTestId("pi-hitl-tradeoff")).toContainText(
-    "技能、上下文文件和提示词模板不受影响",
-  );
-
-  await page.getByTestId("composer-textarea").fill("验证 Pi 配方");
-  await page.getByTestId("home-send").click();
-  await expect
-    .poll(
-      () =>
-        captured.find((request) =>
-          request.url.endsWith("/projects/dev-team/sessions"),
-        )?.body,
-    )
-    .toMatchObject({
-      role: "cto",
-      vendor: "pi",
-      protocol: "stream-json",
-      model: "anthropic/claude-opus-4-6",
-      effort: "xhigh",
-      permission_mode: "hitl",
-    });
 });
 
 test("设置 renders as a set-nav view; ops merges Status + Hosts responsively", async ({

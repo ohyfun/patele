@@ -58,7 +58,7 @@ pub async fn resolved_thread_status(
 /// returns `anyhow::Result`, so this is surfaced via `anyhow::Error` and the
 /// web handler recovers it with `downcast_ref::<RoleNotFound>()`.
 #[derive(Debug, Clone, thiserror::Error)]
-#[error("role 不存在:.claude/agents/{role}.md 未找到;先用 /role <已存在的角色> 或 `patele role add {role}` 创建")]
+#[error("role 不存在:.claude/agents/{role}.md 未找到;请使用已存在的角色")]
 pub struct RoleNotFound {
     /// The role stem that was requested but has no persona file.
     pub role: String,

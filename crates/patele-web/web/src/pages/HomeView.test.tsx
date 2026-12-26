@@ -1,8 +1,8 @@
 // v0.8.24 Track A — Home landing page (prototype `#view-home`): SSR smoke.
 // The lazy-create funnel's pure pieces (slugFromPath / wireProtocol /
 // modelSwitchFor) are unit-tested in lib/vendors.test.ts; here we prove the
-// page structure: 开工吧! + ctx-bar (项目/角色; 主机 hidden until real host
-// data resolves; 分支 hidden — no backend data, never mocked) + composer +
+// page structure: 开工吧! + ctx-bar (项目/主机; 分支 hidden until real host
+// data resolves) + composer +
 // the 快速开始 template grid (recents live in the sidebar rail).
 //
 // v0.9.11 TEAM-3: the grid renders the shared 编队起手 formation playbooks
@@ -38,7 +38,6 @@ function render() {
         projects={["patele", "demo"]}
         projectPaths={{ patele: "~/rob/patele" }}
         onLaunched={() => {}}
-        onOpenSettings={() => {}}
       />
     </MemoryRouter>,
   );
@@ -59,10 +58,11 @@ describe("HomeView (landing page)", () => {
     expect(html).toContain("会话在第一条消息发出时创建");
   });
 
-  it("ctx-bar: 项目 + bound 主机 + 角色 render; 分支 hides without data", () => {
+  it("ctx-bar: 项目 + bound 主机 render; role removed; 分支 hides without data", () => {
     const html = render();
     expect(html).toContain('data-testid="ctx-project"');
-    expect(html).toContain('data-testid="ctx-role"');
+    expect(html).not.toContain('data-testid="ctx-role"');
+    expect(html).not.toContain("插件市场");
     // Project identity is available before the shared host probe resolves.
     expect(html).toContain('data-testid="ctx-host"');
     // v0.8.24 Q7 — 分支 renders ONLY from real backend data (current_branch);
@@ -79,8 +79,7 @@ describe("HomeView (landing page)", () => {
           projectPaths={{ patele: "~/rob/patele" }}
           projectBranches={{ patele: "dev" }}
           onLaunched={() => {}}
-          onOpenSettings={() => {}}
-        />
+          />
       </MemoryRouter>,
     );
     expect(html).toContain('data-testid="ctx-branch"');
@@ -88,12 +87,6 @@ describe("HomeView (landing page)", () => {
     expect(seg).toContain("dev");
     // Display-only: a <span>, not a dropdown trigger button.
     expect(seg.slice(0, 200)).not.toContain("<button");
-  });
-
-  it("角色 picker is available to tenants", () => {
-    const tenant = render(false);
-    expect(tenant).toContain('data-testid="ctx-role"');
-    expect(tenant).toContain('data-testid="ctx-project"');
   });
 
   it("composer carries the model button + 随心输入 placeholder", () => {
@@ -122,8 +115,7 @@ describe("HomeView (landing page)", () => {
           projects={["patele"]}
           projectPaths={{ patele: "/srv/patele" }}
           onLaunched={() => {}}
-          onOpenSettings={() => {}}
-        />
+          />
       </MemoryRouter>,
     );
     expect(html).toContain("新建项目路径");
@@ -160,8 +152,7 @@ describe("HomeView (landing page)", () => {
           projectPaths={{ "remote-proj": "/srv/remote-proj" }}
           projectHosts={{ "remote-proj": { host: "sat-2", online: false } }}
           onLaunched={() => {}}
-          onOpenSettings={() => {}}
-        />
+          />
       </MemoryRouter>,
     );
     expect(html.replace(/<!-- -->/g, "")).toContain("@ sat-2");
@@ -218,8 +209,7 @@ describe("HomeView (landing page)", () => {
           projects={["patele"]}
           projectPaths={{ patele: "~/rob/patele" }}
           onLaunched={() => {}}
-          onOpenSettings={() => {}}
-        />
+          />
       </MemoryRouter>,
     );
     expect(html).toContain("Quick start");
@@ -240,8 +230,7 @@ describe("HomeView (landing page)", () => {
           projects={["patele"]}
           projectPaths={{ patele: "~/rob/patele" }}
           onLaunched={() => {}}
-          onOpenSettings={() => {}}
-        />
+          />
       </MemoryRouter>,
     );
     expect(html).toContain('data-testid="home-view"');

@@ -111,7 +111,7 @@ async fn serve_scalar_js() -> impl IntoResponse {
 #[openapi(
     info(
         title = "patele resource API",
-        description = "The `/api/v1` resource surface: capabilities, projects, roles, \
+        description = "The `/api/v1` resource surface: capabilities, projects, \
                        sessions (+ turn / events / stop), and workflow panels. \
                        Auth: the same web-token gate as every other `/api/v1` route \
                        (`Authorization: Bearer patele:<hex>` or the `patele_token` cookie) — \
@@ -129,7 +129,6 @@ async fn serve_scalar_js() -> impl IntoResponse {
         (name = "hosts", description = "Host registry + pi report (local + satellites: join-token/join; reverse control channel + exec dial-back ride WS at /hosts/channel and /hosts/exec/{nonce})"),
         (name = "users", description = "Per-user web account management (admin-gated; list, create, reset password, delete)"),
         (name = "projects", description = "Project lifecycle + detail"),
-        (name = "roles", description = "Project-scoped agent roles (`.claude/agents/<role>.md`)"),
         (name = "skills", description = "User-level global skill library"),
         (name = "sessions", description = "Live gateway sessions (spawn / turn / events / stop)"),
         (name = "workflow", description = "Project progress/cost dashboard panels (artifacts / cost / jobs)"),
@@ -199,12 +198,6 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
         .routes(routes!(super::api_v1::handle_cost_history))
         .routes(routes!(super::api_v1::handle_active_sessions))
         .routes(routes!(super::api_v1::handle_active_sessions_aggregate))
-        // roles
-        .routes(routes!(super::roles::handle_list_roles))
-        .routes(routes!(
-            super::roles::handle_get_role,
-            super::roles::handle_put_role
-        ))
         // composer attachments — project uploads + installed-skill picker
         .routes(routes!(super::uploads::handle_project_upload))
         .routes(routes!(super::uploads::handle_get_project_upload))

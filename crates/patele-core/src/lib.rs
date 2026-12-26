@@ -37,19 +37,11 @@ pub mod handoff;
 pub mod host;
 // v0.8.24 Track D — multi-host registry (join-token / heartbeat / online gate).
 pub mod host_registry;
-// v0.8.9 Phase 2 — patele-hub (curated plugin marketplace) raw-content base
-// URL + the pure path/filename utils the installer reuses. Leaf-crate part
-// only: the async fetch + sha256-verify + install backend lives in
-// `patele-im::hub` so this primitives leaf stays free of an async HTTP + sha2
-// dependency.
-pub mod hub;
 // v0.9.7 (PRD F3.1/F3.4) — install-channel detection + lazy latest-version
 // check backing `patele update` / `patele status` / `doctor`.
 pub mod install_channel;
-pub mod version_check;
-// Delegated vendor-plugin install (marketplace pointer → settings.local.json).
-pub mod marketplace_plugin;
 pub mod model_catalog;
+pub mod version_check;
 // v0.8.18 柱1 — patele's own MCP-server registration into the agent
 // runtime's config. The CLI's `mcp_serve` re-exports these seams and the
 // web host page calls them for `register-mcp`.
@@ -79,9 +71,10 @@ pub mod preferences;
 pub mod progress;
 pub mod projects;
 pub mod queries;
-// v0.8.6 W5b ResDisk — read-side reader for project-scoped agent roles
-// (`.claude/agents/<role>.md`). Write side lives in `admin_actions`.
+// Read-side helper for `.claude/agents/<role>.md` used by the session runtime.
 pub mod roles;
+// Project-local and user-level skill readers.
+pub mod skills;
 // v0.8.7 review-fix (R-M1) — per-session cto-gate secret (mint + ct_eq).
 pub mod session_secret;
 // Enrollment credentials — the "whose is this" pointer a vendor's global MCP
@@ -118,14 +111,11 @@ pub use actions::{
     inject_decision, next_inbox_seq, pause, resume, send_to_session, send_to_session_with,
     DecisionInput, SendOptions, SendResult,
 };
-// V0.6.1 F128 + v0.8.6 W5b — agent .md write primitives. `write_role` is
-// the create-or-replace PUT primitive the resource API uses. v0.8.9 Phase 2
-// adds the skill sibling `write_skill` (`.claude/skills/<id>/SKILL.md`) used
-// by the hub installer.
+// Skill file write primitives (project skill face + user-level library).
 pub use admin_actions::{
-    agent_md_path, change_persona, sanitize_skill_library_id, skill_dir_path, skill_md_path,
-    validate_skill_library_file_relpath, validate_skill_library_id, write_library_skill,
-    write_library_skill_file, write_role, write_skill, write_skill_file, AddToolResult,
+    sanitize_skill_library_id, skill_dir_path, skill_md_path, validate_skill_library_file_relpath,
+    validate_skill_library_id, write_library_skill, write_library_skill_file, write_skill,
+    write_skill_file,
 };
 // Ledger-only re-exports (product vote/parallel APIs deleted in v0.8.24 C2).
 pub use advise::{
@@ -180,14 +170,6 @@ pub use handoff::{
     handoff_path, handoffs_dir, list_handoffs, read_concat as read_handoffs_concat, write_handoff,
     WriteHandoffOptions, DEFAULT_INCLUDE_LAST_N as DEFAULT_HANDOFF_INCLUDE_LAST_N,
     HANDOFFS_DIRNAME, HANDOFF_TEMPLATE,
-};
-// v0.8.9 Phase 2 — patele-hub raw-content base (curated marketplace) + the two
-// pure path/filename utilities the `patele_im::hub` installer reuses:
-// `raw_url` (joins base + repo-relative path; re-exported as `catalog_raw_url`)
-// and `sanitize_role_stem` (normalizes an install stem to `[a-z0-9_-]`).
-pub use hub::{raw_url as catalog_raw_url, sanitize_role_stem, HUB_RAW_BASE};
-pub use marketplace_plugin::{
-    enable_marketplace_plugin, enabled_plugin_key, marketplace_plugin_enabled,
 };
 // v0.8.6 — generic config hot-reload wrapper (used by the IM gateway for
 // config.yaml; reusable for any future config file).
@@ -251,9 +233,10 @@ pub use queries::{
     workflow_summary_from_events, ActiveSessionInfo, AgentStatus, ArtifactQueueEntry,
     ArtifactStatusGroup, CostHistoryBucket, CostSummary, ProjectSummary, WorkflowSummary,
 };
-pub use roles::{
-    agents_dir, list_default_library_skills, list_default_library_skills_in, list_library_skills,
-    list_roles, list_skills, read_role, LibrarySkillSummary, RoleDetail, RoleSummary, SkillSummary,
+pub use roles::{agents_dir, read_role, RoleDetail};
+pub use skills::{
+    list_default_library_skills, list_default_library_skills_in, list_library_skills, list_skills,
+    LibrarySkillSummary, SkillSummary,
 };
 // v0.8.24 Track D — multi-host registry.
 pub use host::read_hostname;

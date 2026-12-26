@@ -8,11 +8,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createSession,
   getHistory,
-  getRoleDetail,
   getSessionStatus,
   interruptSession,
   listHistorySessions,
-  listProjectRoles,
   listSessions,
   projectUploadUrl,
   resumeSession,
@@ -26,8 +24,6 @@ import {
   setSessionShare,
   submitTurn,
   type HistorySessionView,
-  type RoleDetail,
-  type RoleSummary,
   type SessionStatus,
   type SessionView,
 } from "./sessionsApi";
@@ -350,18 +346,17 @@ describe("sessionsApi", () => {
     expect(got.removed).toBe(true);
   });
 
-  it("createSession POSTs role+vendor to the project list", async () => {
+  it("createSession POSTs vendor without any role field", async () => {
     const fetchMock = vi.mocked(globalThis.fetch);
     fetchMock.mockResolvedValueOnce(jsonResponse(201, { sid: "s4" }));
     const got = await createSession("dex-ui", {
-      role: "cto",
-      vendor: "claude",
+      vendor: "pi",
     });
     expect(fetchMock).toHaveBeenCalledWith("/api/v1/projects/dex-ui/sessions", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ role: "cto", vendor: "claude" }),
+      body: JSON.stringify({ vendor: "pi" }),
     });
     expect(got.sid).toBe("s4");
   });
@@ -370,21 +365,20 @@ describe("sessionsApi", () => {
     const fetchMock = vi.mocked(globalThis.fetch);
     fetchMock.mockResolvedValueOnce(jsonResponse(201, { sid: "s6" }));
     await createSession("dex-ui", {
-      role: "",
       vendor: "codex",
       model: "gpt-5.1",
       effort: "xhigh",
     });
     const body = JSON.parse(vi.mocked(globalThis.fetch).mock.calls[0][1]!.body as string);
-    expect(body).toEqual({ role: "", vendor: "codex", model: "gpt-5.1", effort: "xhigh" });
+    expect(body).toEqual({ vendor: "codex", model: "gpt-5.1", effort: "xhigh" });
   });
 
   it("createSession omits optional fields when not given", async () => {
     const fetchMock = vi.mocked(globalThis.fetch);
     fetchMock.mockResolvedValueOnce(jsonResponse(201, { sid: "s5" }));
-    await createSession("dex-ui", { role: "cto" });
+    await createSession("dex-ui", {});
     const body = JSON.parse(vi.mocked(globalThis.fetch).mock.calls[0][1]!.body as string);
-    expect(body).toEqual({ role: "cto" });
+    expect(body).toEqual({});
   });
 
   it("createSession lifts the server human error body", async () => {
@@ -394,7 +388,7 @@ describe("sessionsApi", () => {
         error: "会话启动失败: simulated start failure。下一步: 请检查项目和角色后重试。",
       }),
     );
-    await expect(createSession("dex-ui", { role: "cto" })).rejects.toThrow(
+    await expect(createSession("dex-ui", { vendor: "pi" })).rejects.toThrow(
       "会话启动失败: simulated start failure",
     );
   });
@@ -426,78 +420,6 @@ describe("sessionsApi", () => {
   });
 });
 
-describe("listProjectRoles", () => {
-  beforeEach(() => {
-    globalThis.fetch = vi.fn();
-  });
-  afterEach(() => {
-    globalThis.fetch = realFetch;
-    vi.restoreAllMocks();
-  });
-
-  it("GETs /api/v1/projects/{slug}/roles with same-origin creds + encoded slug", async () => {
-    const roles: RoleSummary[] = [
-      { role: "cto", description: "chat-first manager", model: "" },
-      { role: "reviewer", description: "", model: "sonnet" },
-    ];
-    const fetchMock = vi.mocked(globalThis.fetch);
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, roles));
-    const got = await listProjectRoles("a b");
-    expect(fetchMock).toHaveBeenCalledWith("/api/v1/projects/a%20b/roles", {
-      headers: { Accept: "application/json" },
-      credentials: "same-origin",
-    });
-    expect(got).toEqual(roles);
-  });
-
-  it("returns [] for a project with no agents/", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValueOnce(jsonResponse(200, []));
-    expect(await listProjectRoles("empty")).toEqual([]);
-  });
-
-  it("maps 404 (unknown project) → NOT_FOUND and 401 → UNAUTHENTICATED", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValueOnce(jsonResponse(404, { error: "no project" }));
-    await expect(listProjectRoles("ghost")).rejects.toThrow("NOT_FOUND");
-    vi.mocked(globalThis.fetch).mockResolvedValueOnce(jsonResponse(401, { error: "auth" }));
-    await expect(listProjectRoles("x")).rejects.toThrow("UNAUTHENTICATED");
-  });
-});
-
-describe("getRoleDetail", () => {
-  beforeEach(() => {
-    globalThis.fetch = vi.fn();
-  });
-  afterEach(() => {
-    globalThis.fetch = realFetch;
-    vi.restoreAllMocks();
-  });
-
-  it("GETs /api/v1/projects/{slug}/roles/{role} with encoded slug + role", async () => {
-    const detail: RoleDetail = {
-      role: "code-reviewer",
-      frontmatter: { description: "reviews diffs", model: "sonnet" },
-      body: "# Reviewer\nYou review code.",
-    };
-    const fetchMock = vi.mocked(globalThis.fetch);
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, detail));
-    const got = await getRoleDetail("a b", "code-reviewer");
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/v1/projects/a%20b/roles/code-reviewer",
-      { headers: { Accept: "application/json" }, credentials: "same-origin" },
-    );
-    expect(got).toEqual(detail);
-    expect(got.frontmatter.model).toBe("sonnet");
-  });
-
-  it("maps 404 (unknown role) → NOT_FOUND and 401 → UNAUTHENTICATED", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValueOnce(jsonResponse(404, { error: "no role" }));
-    await expect(getRoleDetail("p", "ghost")).rejects.toThrow("NOT_FOUND");
-    vi.mocked(globalThis.fetch).mockResolvedValueOnce(jsonResponse(401, { error: "auth" }));
-    await expect(getRoleDetail("p", "x")).rejects.toThrow("UNAUTHENTICATED");
-  });
-});
-
-// ── v0.8.21 history / resume / external-import ───────────────────────────────
 describe("sessionsApi history / resume / external-import (v0.8.21)", () => {
   beforeEach(() => {
     globalThis.fetch = vi.fn();

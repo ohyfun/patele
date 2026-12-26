@@ -1,5 +1,5 @@
 //! Command handlers for `patele {init, new, ls, show, attach, peek,
-//! progress, doctor, config, role, skill, ...}`. Pure where possible (`run_ls` /
+//! progress, doctor, config, skill, ...}`. Pure where possible (`run_ls` /
 //! `run_show` return the formatted string instead of printing) so unit
 //! tests don't need a real terminal or running daemon.
 
@@ -248,9 +248,8 @@ pub fn run_init(paths: &PatelePaths, opts: InitOptions) -> Result<String> {
     );
     out.push_str("  4. start: run `patele start` to boot the gateway + web console\n");
     out.push_str(
-        "  5. cd: send `/cd <project>`; the first message starts a roleless session (reads the project CLAUDE.md/AGENTS.md)\n",
+        "  5. cd: send `/cd <project>`; the first message starts a session that reads the project CLAUDE.md/AGENTS.md\n",
     );
-    out.push_str("  role tip: sessions are roleless by default (read project CLAUDE.md/AGENTS.md); install or author work-roles in .claude/agents/<role>.md\n");
     out.push_str("  guide: docs/quickstart.md\n");
     Ok(out)
 }
@@ -2010,8 +2009,8 @@ pub fn run_config_menu(paths: &PatelePaths) -> Result<String> {
 }
 
 /// Resolve a `--project <slug>` (or, when `None`, the current working
-/// directory canonicalized) to an existing project dir. Used by role
-/// commands and project-local skill face commands. A `slug` that isn't a
+/// directory canonicalized) to an existing project dir. Used by
+/// project-local skill face commands. A `slug` that isn't a
 /// registered project (or a cwd that doesn't exist) is a loud error.
 fn resolve_project_dir(paths: &PatelePaths, slug: Option<&str>) -> Result<std::path::PathBuf> {
     let dir = match slug {
@@ -2028,242 +2027,6 @@ fn resolve_project_dir(paths: &PatelePaths, slug: Option<&str>) -> Result<std::p
         .with_context(|| format!("canonicalize project dir `{}`", dir.display()))
 }
 
-/// `patele role search <q>`. Substring search over the
-/// curated patele-hub marketplace `index.json` (loaded via the
-/// `~/.patele/hub-cache/` cache; first run fetches it). Matches the
-/// (case-insensitive) query against each plugin's id / name / description /
-/// tags. An empty query lists everything; official patele plugins
-/// (`source == "patele"`) are featured first, then sorted by id. Text output prints
-/// `id` + type + description so the user can copy an `id` into
-/// `patele role add`. The async load is driven on a throwaway current-thread
-/// runtime ([`block_on_async`]) since `main()` is sync.
-pub fn run_role_search(paths: &PatelePaths, query: &str, format: OutputFormat) -> Result<String> {
-    let hits = search_hub_catalog(paths, query, None)?;
-    render_hub_search(&hits, query, format, "plugin", "patele role add <id>")
-}
-
-fn search_hub_catalog(
-    paths: &PatelePaths,
-    query: &str,
-    type_filter: Option<&str>,
-) -> Result<Vec<patele_im::hub::HubPlugin>> {
-    let index = block_on_async(patele_im::hub::load_catalog(
-        &patele_im::hub::hub_base(),
-        paths,
-        false,
-    ))??;
-    let q = query.trim().to_lowercase();
-    let mut hits: Vec<patele_im::hub::HubPlugin> = index
-        .plugins
-        .into_iter()
-        .filter(|p| {
-            type_filter.is_none_or(|expected| p.type_ == expected)
-                && (q.is_empty()
-                    || p.id.to_lowercase().contains(&q)
-                    || p.name.to_lowercase().contains(&q)
-                    || p.description.to_lowercase().contains(&q)
-                    || p.tags.iter().any(|t| t.to_lowercase().contains(&q)))
-        })
-        .collect();
-    // Feature official patele plugins (`source == "patele"`) first, then by id —
-    // mirrors the web marketplace browse order (see `HubIndex::sort_patele_first`).
-    hits.sort_by(|a, b| {
-        (a.source != "patele")
-            .cmp(&(b.source != "patele"))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    Ok(hits)
-}
-
-fn render_hub_search(
-    hits: &[patele_im::hub::HubPlugin],
-    query: &str,
-    format: OutputFormat,
-    noun: &str,
-    install_hint: &str,
-) -> Result<String> {
-    Ok(match format {
-        OutputFormat::Json => serde_json::to_string_pretty(&hits)?,
-        OutputFormat::Text => {
-            if hits.is_empty() {
-                format!("no {noun}s match `{query}` in the patele-hub marketplace.\n")
-            } else {
-                let mut out = format!(
-                    "{} {noun}(s) in the patele-hub marketplace{}:\n\n",
-                    hits.len(),
-                    if query.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!(" matching `{query}`")
-                    }
-                );
-                for p in hits {
-                    out.push_str(&format!("  {}  [{}]\n", p.id, p.type_));
-                    if !p.description.is_empty() {
-                        // One-line, truncated description for the list view.
-                        let desc: String = p.description.chars().take(96).collect();
-                        out.push_str(&format!("      {desc}\n"));
-                    }
-                }
-                out.push_str(&format!("\nInstall one: {install_hint}\n"));
-                out
-            }
-        }
-    })
-}
-
-/// `patele role add` installs agent/vendor-plugin entries into a project and
-/// refuses skill entries with a pointer to `patele skill add`.
-pub fn run_role_add(
-    paths: &PatelePaths,
-    id: &str,
-    as_role: Option<&str>,
-    project: Option<&str>,
-    force: bool,
-) -> Result<String> {
-    let base = patele_im::hub::hub_base();
-    let index = block_on_async(patele_im::hub::load_catalog(&base, paths, false))??;
-    let plugin = index.find(id).ok_or_else(|| {
-        anyhow::anyhow!(
-            "no plugin `{id}` in the patele-hub marketplace — try `patele role search <q>`"
-        )
-    })?;
-    if plugin.type_ == "skill" {
-        bail!("hub entry `{id}` is a skill; use: patele skill add {id}");
-    }
-    let project_dir = resolve_project_dir(paths, project)?;
-    let library_root = paths.skills_dir();
-    let result = block_on_async(patele_im::hub::install_plugin(
-        &project_dir,
-        &library_root,
-        plugin,
-        as_role,
-        force,
-    ))?
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
-    // The installed file stem (the `/role` name) is the sanitized override or
-    // the plugin id — the same derivation `install_plugin` used. Recovered here
-    // for the hint (the path is `.../skills/<stem>/SKILL.md` for a skill, so a
-    // raw `file_stem()` would be `SKILL`).
-    let stem = patele_core::sanitize_role_stem(as_role.unwrap_or(&result.id))
-        .unwrap_or_else(|_| result.id.clone());
-    let mut out = format!(
-        "Installed {} `{}` from the patele-hub marketplace{}.\n  {}\n",
-        result.type_,
-        result.id,
-        if result.overwrote {
-            " (overwrote existing)"
-        } else {
-            ""
-        },
-        result.path.display(),
-    );
-    out.push_str(&format!(
-        "\nSwitch to it in a chat with `/role {stem}` (or spawn a session with that role).\n",
-    ));
-    // The body is third-party content fetched verbatim. Persona text steers an
-    // agent that runs with `--dangerously-skip-permissions`, so prompt the
-    // operator to read it before use rather than trusting it blind.
-    out.push_str(&format!(
-        "\nNote: this plugin is third-party content fetched verbatim — review {} before use.\n",
-        result.path.display()
-    ));
-    Ok(out)
-}
-
-/// `patele role list [--project <slug>]`. Wraps
-/// [`patele_core::list_roles`] to show the roles already installed in the
-/// project's `.claude/agents/`. An uninitialized project (no `agents/` dir)
-/// is a normal "no roles yet" result, not an error.
-pub fn run_role_list(
-    paths: &PatelePaths,
-    project: Option<&str>,
-    format: OutputFormat,
-) -> Result<String> {
-    let project_dir = resolve_project_dir(paths, project)?;
-    let roles = patele_core::list_roles(&project_dir)?;
-    Ok(match format {
-        OutputFormat::Json => serde_json::to_string_pretty(&roles)?,
-        OutputFormat::Text => {
-            if roles.is_empty() {
-                format!(
-                    "no roles installed in {} (.claude/agents/ is empty or absent).\n\
-                     Browse the catalog: patele role search <q>\n",
-                    project_dir.display()
-                )
-            } else {
-                let mut out = format!("{} role(s) in {}:\n\n", roles.len(), project_dir.display());
-                for r in &roles {
-                    out.push_str(&format!("  {}", r.role));
-                    if !r.description.is_empty() {
-                        let desc: String = r.description.chars().take(80).collect();
-                        out.push_str(&format!("  — {desc}"));
-                    }
-                    out.push('\n');
-                }
-                out
-            }
-        }
-    })
-}
-
-/// Search only `type=skill` entries in the curated hub catalog.
-pub fn run_skill_search(paths: &PatelePaths, query: &str, format: OutputFormat) -> Result<String> {
-    let hits = search_hub_catalog(paths, query, Some("skill"))?;
-    render_hub_search(
-        &hits,
-        query,
-        format,
-        "skill",
-        "patele skill add <id> [--as <stem>]",
-    )
-}
-
-/// Install one hub skill into the user-level global library.
-pub fn run_skill_add(
-    paths: &PatelePaths,
-    id: &str,
-    as_stem: Option<&str>,
-    force: bool,
-) -> Result<String> {
-    let index = block_on_async(patele_im::hub::load_catalog(
-        &patele_im::hub::hub_base(),
-        paths,
-        false,
-    ))??;
-    let plugin = index.find(id).ok_or_else(|| {
-        anyhow::anyhow!(
-            "no skill `{id}` in the patele-hub marketplace — try `patele skill search <q>`"
-        )
-    })?;
-    if plugin.type_ != "skill" {
-        bail!(
-            "hub entry `{id}` is type `{}`; use: patele role add {id}",
-            plugin.type_
-        );
-    }
-    let project_dir = std::env::current_dir().context("read cwd for hub install context")?;
-    let library_root = paths.skills_dir();
-    let result = block_on_async(patele_im::hub::install_plugin(
-        &project_dir,
-        &library_root,
-        plugin,
-        as_stem,
-        force,
-    ))?
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(format!(
-        "Installed skill `{}` into the user library{}:\n  {}\n",
-        result.id,
-        if result.overwrote {
-            " (overwrote existing)"
-        } else {
-            ""
-        },
-        result.path.display()
-    ))
-}
-
 /// List the user-level library recursively.
 pub fn run_skill_list(paths: &PatelePaths, json: bool) -> Result<String> {
     let skills = patele_core::list_library_skills(&paths.skills_dir());
@@ -2272,7 +2035,7 @@ pub fn run_skill_list(paths: &PatelePaths, json: bool) -> Result<String> {
     }
     if skills.is_empty() {
         return Ok(format!(
-            "no skills in the user library ({}).\nBrowse the catalog: patele skill search <q>\n",
+            "no skills in the user library ({}).\n",
             paths.skills_dir().display()
         ));
     }
@@ -2318,78 +2081,6 @@ pub fn run_skill_remove(paths: &PatelePaths, id: &str, force: bool) -> Result<St
     std::fs::remove_dir_all(&target)
         .with_context(|| format!("remove skill library subtree {}", target.display()))?;
     Ok(format!("Removed `{id}` from the user skill library.\n"))
-}
-
-/// Refresh one hub-pinned skill, or every installed hub skill whose catalog
-/// sha differs from the library copy.
-pub fn run_skill_update(paths: &PatelePaths, id: Option<&str>, all: bool) -> Result<String> {
-    if id.is_some() == all {
-        bail!("choose exactly one of <hub-id> or --all");
-    }
-    let index = block_on_async(patele_im::hub::load_catalog(
-        &patele_im::hub::hub_base(),
-        paths,
-        false,
-    ))??;
-    let library_root = paths.skills_dir();
-    let project_dir = std::env::current_dir().context("read cwd for hub status context")?;
-
-    let candidates: Vec<&patele_im::hub::HubPlugin> = if let Some(id) = id {
-        let plugin = index
-            .find(id)
-            .ok_or_else(|| anyhow::anyhow!("no skill `{id}` in the patele-hub marketplace"))?;
-        if plugin.type_ != "skill" {
-            bail!(
-                "hub entry `{id}` is type `{}`; use: patele role add {id}",
-                plugin.type_
-            );
-        }
-        vec![plugin]
-    } else {
-        index
-            .plugins
-            .iter()
-            .filter(|plugin| plugin.type_ == "skill")
-            .collect()
-    };
-
-    let mut updated = Vec::new();
-    let mut current = Vec::new();
-    for plugin in candidates {
-        match patele_im::hub::installed_status(&project_dir, &library_root, plugin) {
-            patele_im::hub::InstalledStatus::UpdateAvailable => {
-                block_on_async(patele_im::hub::install_plugin(
-                    &project_dir,
-                    &library_root,
-                    plugin,
-                    None,
-                    true,
-                ))?
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-                updated.push(plugin.id.clone());
-            }
-            patele_im::hub::InstalledStatus::Installed => current.push(plugin.id.clone()),
-            patele_im::hub::InstalledStatus::NotInstalled => {}
-        }
-    }
-
-    if let Some(id) = id {
-        if updated.iter().any(|updated| updated == id) {
-            return Ok(format!("Updated hub skill `{id}` in the user library.\n"));
-        }
-        if current.iter().any(|current| current == id) {
-            return Ok(format!("Hub skill `{id}` is already current.\n"));
-        }
-        return Ok(format!(
-            "Hub skill `{id}` is not installed; use `patele skill add {id}`.\n"
-        ));
-    }
-
-    Ok(format!(
-        "Hub skill update complete: {} updated, {} already current.\n",
-        updated.len(),
-        current.len()
-    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4214,8 +3905,7 @@ mod tests {
             "3. config:",
             "4. start:",
             "5. cd:",
-            "sessions are roleless by default",
-            "install or author work-roles in .claude/agents/<role>.md",
+            "starts a session that reads the project CLAUDE.md/AGENTS.md",
             "docs/quickstart.md",
         ] {
             assert!(

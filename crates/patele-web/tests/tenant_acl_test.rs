@@ -141,12 +141,11 @@ async fn tenant_token_keeps_only_user_management() {
     );
 
     // The admin-owned project: the tenant 404s on EVERY project-scoped route —
-    // the `project_acl_layer` middleware covers them all (detail, marketplace,
-    // roles, …), not just the handlers with a per-handler gate.
+    // the `project_acl_layer` middleware covers them all (detail, files, …),
+    // not just the handlers with a per-handler gate.
     for path in [
         "/api/v1/projects/adminproj",
-        "/api/v1/projects/adminproj/marketplace",
-        "/api/v1/projects/adminproj/roles",
+        "/api/v1/projects/adminproj/files",
     ] {
         let r = c
             .get(format!("http://{addr}{path}"))

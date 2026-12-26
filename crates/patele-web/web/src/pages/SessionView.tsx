@@ -881,7 +881,7 @@ export default function SessionView({
   // red connection dot next to the status dot.
   const connLost = gatewayUnavailable || lastError !== null;
 
-  const serverTitle = session?.title || session?.role || sid;
+  const serverTitle = session?.title || sid;
   const title = pendingTitle ?? serverTitle;
   const vendor = session?.vendor ?? "pi";
 
@@ -921,7 +921,6 @@ export default function SessionView({
         <span className="title" data-testid="conv-title" title={title}>
           {title}
         </span>
-        {session?.role ? <span className="chip session-role" data-testid="session-role" title={session.role}>{session.role}</span> : null}
         <span className="session-model" data-testid="session-model" title={displayStatusModel ?? vendor}>
           {displayStatusModel ?? vendor}
         </span>

@@ -73,7 +73,6 @@ async fn every_private_resource_requires_login_while_share_and_shell_stay_public
         "/api/v1/projects/demo/uploads/pic.png",
         "/api/v1/projects/demo/files/preview/abc123/web/index.html",
         "/api/v1/projects/demo/flow-runs",
-        "/api/v1/projects/demo/roles",
         "/api/v1/sessions",
         "/api/v1/sessions/s1/events",
         "/api/v1/models",

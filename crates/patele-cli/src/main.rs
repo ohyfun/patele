@@ -188,11 +188,6 @@ enum Command {
         #[command(subcommand)]
         cmd: SessionCommand,
     },
-    /// Browse and install agent plugins from the patele-hub marketplace.
-    Role {
-        #[command(subcommand)]
-        cmd: RoleCommand,
-    },
     /// Manage the user-level skill library and project skill links.
     Skill {
         #[command(subcommand)]
@@ -428,60 +423,8 @@ enum ProjectCommand {
     },
 }
 
-/// `patele role` marketplace verbs. Distinct from a live session's role
-/// switch: these are one-shot project-file install operations.
-#[derive(Subcommand)]
-enum RoleCommand {
-    /// Search the patele-hub marketplace (empty query lists everything).
-    Search {
-        /// Substring query. Omit (or pass "") to list everything.
-        #[arg(default_value = "")]
-        query: String,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
-    },
-    /// Install a hub agent/plugin into a project's `.claude/`.
-    Add {
-        /// Plugin id (as shown by `patele role search`).
-        id: String,
-        /// Rename the installed plugin (file stem). Default: the plugin
-        /// `id`. Sanitized to `[a-z0-9_-]`.
-        #[arg(long = "as", value_name = "ROLE")]
-        as_role: Option<String>,
-        /// Target project slug (default: current directory).
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
-        /// Overwrite an existing role file of the same name.
-        #[arg(long, default_value_t = false)]
-        force: bool,
-    },
-    /// List roles installed in a project's `.claude/agents/`.
-    List {
-        /// Target project slug. Default: the current working directory.
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
-    },
-}
-
 #[derive(Subcommand)]
 enum SkillCommand {
-    /// Search skill entries in the curated patele-hub catalog.
-    Search {
-        #[arg(default_value = "")]
-        query: String,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
-    },
-    /// Install one hub skill into the user-level patele skill library.
-    Add {
-        id: String,
-        #[arg(long = "as", value_name = "STEM")]
-        as_stem: Option<String>,
-        #[arg(long, default_value_t = false)]
-        force: bool,
-    },
     /// List the user-level skill library recursively.
     Ls {
         #[arg(long, default_value_t = false)]
@@ -492,13 +435,6 @@ enum SkillCommand {
         id: String,
         #[arg(long, default_value_t = false)]
         force: bool,
-    },
-    /// Refresh a hub-pinned skill whose catalog sha differs from disk.
-    Update {
-        #[arg(required_unless_present = "all", conflicts_with = "all")]
-        id: Option<String>,
-        #[arg(long, default_value_t = false)]
-        all: bool,
     },
     /// Register, update, list, or remove external skill sources.
     Source {
@@ -857,8 +793,6 @@ fn main() -> Result<()> {
         },
         // v0.8.6 W4a — `patele session <...>` group.
         Command::Session { cmd } => run_session(cmd),
-        // v0.8.7 W3 — `patele role <search|add|list>` group.
-        Command::Role { cmd } => run_role(cmd),
         Command::Skill { cmd } => run_skill(cmd),
         Command::Host { cmd } => run_host(cmd),
         Command::Doctor {
@@ -1146,50 +1080,11 @@ fn host_ls(paths: &PatelePaths) -> Result<()> {
     Ok(())
 }
 
-/// `patele role <search|add|list>` dispatcher. `search` is offline (no
-/// project / no network); `add` / `list` resolve a project dir from
-/// `--project <slug>` (or the cwd) and call into the commands layer.
-fn run_role(cmd: RoleCommand) -> Result<()> {
-    match cmd {
-        RoleCommand::Search { query, format } => {
-            let paths = PatelePaths::from_env()?;
-            let out = commands::run_role_search(&paths, &query, format)?;
-            print!("{out}");
-            Ok(())
-        }
-        RoleCommand::Add {
-            id,
-            as_role,
-            project,
-            force,
-        } => {
-            let paths = PatelePaths::from_env()?;
-            let out =
-                commands::run_role_add(&paths, &id, as_role.as_deref(), project.as_deref(), force)?;
-            print!("{out}");
-            Ok(())
-        }
-        RoleCommand::List { project, format } => {
-            let paths = PatelePaths::from_env()?;
-            let out = commands::run_role_list(&paths, project.as_deref(), format)?;
-            print!("{out}");
-            Ok(())
-        }
-    }
-}
-
 fn run_skill(cmd: SkillCommand) -> Result<()> {
     let paths = PatelePaths::from_env()?;
     let out = match cmd {
-        SkillCommand::Search { query, format } => {
-            commands::run_skill_search(&paths, &query, format)?
-        }
-        SkillCommand::Add { id, as_stem, force } => {
-            commands::run_skill_add(&paths, &id, as_stem.as_deref(), force)?
-        }
         SkillCommand::Ls { json } => commands::run_skill_list(&paths, json)?,
         SkillCommand::Rm { id, force } => commands::run_skill_remove(&paths, &id, force)?,
-        SkillCommand::Update { id, all } => commands::run_skill_update(&paths, id.as_deref(), all)?,
         SkillCommand::Source { cmd } => match cmd {
             SkillSourceCommand::Add {
                 origin,

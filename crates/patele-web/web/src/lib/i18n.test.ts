@@ -13,8 +13,6 @@ describe("i18n", () => {
   it("navLabel returns the per-language nav label", () => {
     expect(navLabel("hosts", "zh")).toBe("主机");
     expect(navLabel("hosts", "en")).toBe("Hosts");
-    expect(navLabel("marketplace", "zh")).toBe("插件市场");
-    expect(navLabel("marketplace", "en")).toBe("Plugins");
     expect(navLabel("status", "zh")).toBe("Status");
     expect(navLabel("settings", "en")).toBe("Settings");
     expect(navLabel("settings", "zh")).toBe("设置");
@@ -60,5 +58,13 @@ describe("I18N dictionary", () => {
   it("no longer exposes retired HITL permission-mode copy", () => {
     expect(t("zh", "hitlOn")).toBe("hitlOn");
     expect(t("en", "hitlOff")).toBe("hitlOff");
+  });
+
+  it("no longer exposes role or marketplace copy", () => {
+    for (const key of ["role", "noRole", "installFromMarket", "ctoSub"]) {
+      expect(t("zh", key)).toBe(key);
+      expect(t("en", key)).toBe(key);
+    }
+    expect(navLabel("marketplace", "zh")).toBe("marketplace");
   });
 });

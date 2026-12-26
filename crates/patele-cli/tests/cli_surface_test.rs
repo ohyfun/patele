@@ -46,9 +46,10 @@ fn t01_help_user_facing_only() {
     // live under `project`; `attach` / `pause` / `resume` (and the chat
     // bot register / persona / add-tool ops) under `session`; `web` and
     // `probe-project` under the hidden `internal` group.
-    // v0.8.7 W3 added `role`; v0.9.9 adds the global `skill` library group.
+    // v0.9.9 adds the global `skill` library group; `role` and marketplace
+    // install commands were removed.
     for required in [
-        "init", "start", "stop", "status", "project", "session", "role", "skill", "host", "doctor",
+        "init", "start", "stop", "status", "project", "session", "skill", "host", "doctor",
         "config",
     ] {
         assert!(
@@ -56,6 +57,13 @@ fn t01_help_user_facing_only() {
             "patele --help should advertise `{required}`; got: {stdout}",
         );
     }
+
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.trim_start().starts_with("role ")),
+        "patele --help must not advertise the removed `role` command; got: {stdout}",
+    );
 
     // The `internal` group is `#[command(hide = true)]`, so it must NOT
     // appear in the top-level command column.

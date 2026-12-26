@@ -160,28 +160,6 @@ export interface ScheduledItem {
   fail_reason?: string | null;
 }
 
-/** One role summary from `GET /api/v1/projects/{slug}/roles`
- *  (`crates/patele-core` `RoleSummary` → `crates/patele-web/src/routes/roles.rs`).
- *  `description`/`model` default to `""` server-side when absent. Drives the
- *  new-session modal's role dropdown (real project roles, not static hints). */
-export interface RoleSummary {
-  role: string;
-  description: string;
-  model: string;
-}
-
-/** Full single-role payload from `GET /api/v1/projects/{slug}/roles/{role}`
- *  (`patele_core::RoleDetail` → `crates/patele-web/src/routes/roles.rs`).
- *  `frontmatter` is a free-form JSON object (empty object when the `.md` has
- *  no frontmatter fence; values may be non-string, so render them
- *  defensively); `body` is the markdown after the closing fence. Drives the
- *  read-only Roles page detail view. */
-export interface RoleDetail {
-  role: string;
-  frontmatter: Record<string, unknown>;
-  body: string;
-}
-
 /** Build the per-project sessions URL (gateway `s{n}` list). */
 export function sessionsUrl(slug: string): string {
   return `/api/v1/projects/${encodeURIComponent(slug)}/sessions`;
@@ -323,26 +301,6 @@ export function getStep(
  *  caller catches any failure and simply hides the bar. */
 export function getSessionStatus(sid: string): Promise<SessionStatus> {
   return getJson<SessionStatus>(`${sessionUrl(sid)}/status`);
-}
-
-/** `GET /api/v1/projects/{slug}/roles` — the project's real roles
- *  (`.claude/agents/<role>.md`), used to populate the new-session role
- *  dropdown. Empty array for a project with no agents/. 404 (unknown
- *  project) maps to NOT_FOUND, 401 to UNAUTHENTICATED. */
-export function listProjectRoles(slug: string): Promise<RoleSummary[]> {
-  return getJson<RoleSummary[]>(
-    `/api/v1/projects/${encodeURIComponent(slug)}/roles`,
-  );
-}
-
-/** `GET /api/v1/projects/{slug}/roles/{role}` — one role's frontmatter + body
- *  (`.claude/agents/<role>.md`), for the read-only Roles page detail view.
- *  404 (unknown project or role) maps to NOT_FOUND, 401 to UNAUTHENTICATED,
- *  a bad role name to `HTTP 400`. */
-export function getRoleDetail(slug: string, role: string): Promise<RoleDetail> {
-  return getJson<RoleDetail>(
-    `/api/v1/projects/${encodeURIComponent(slug)}/roles/${encodeURIComponent(role)}`,
-  );
 }
 
 /** `POST /api/v1/sessions/{sid}/turn` — submit a user turn. 202
@@ -522,14 +480,12 @@ export async function deleteSessionShare(
 
 /** Options for {@link createSession}. */
 export interface CreateSessionOpts {
-  role: string;
   vendor?: string;
   /** Wire protocol for the new session. Omitted → server defaults to
    *  `"stream-json"` (the薄/default path); pass `"terminal"` for the advanced
    *  pane-backed session (terminal mirror / attach). */
   protocol?: "stream-json" | "terminal" | "acp";
-  /** v0.8.24 A-U3 — explicit model id (overrides the role's `model:`
-   *  frontmatter); omit for the vendor default. */
+  /** v0.8.24 A-U3 — explicit model id, omit for the vendor default. */
   model?: string;
   /** v0.8.24 A-U3 — explicit reasoning-effort token, the agent's own value
    *  verbatim (there is no shared ladder across agents — see `GET
@@ -546,7 +502,7 @@ export function createSession(
   slug: string,
   opts: CreateSessionOpts,
 ): Promise<CreateSessionResult> {
-  const body: Record<string, unknown> = { role: opts.role };
+  const body: Record<string, unknown> = {};
   if (opts.vendor) body.vendor = opts.vendor;
   if (opts.protocol) body.protocol = opts.protocol;
   if (opts.model) body.model = opts.model;

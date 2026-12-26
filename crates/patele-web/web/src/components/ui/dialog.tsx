@@ -4,7 +4,7 @@
 // Why hand-rolled, not @base-ui/react: Base UI's Dialog mounts its body through
 // a client-only Portal — under bare-node `renderToString` (the env our vitest
 // suite runs in: no jsdom) it renders to an EMPTY STRING. Our SSR smoke tests
-// (MarketplaceView.test / ChatConsole.modal.test) assert the dialog body's
+// (ChatConsole.modal tests) assert the dialog body's
 // content is present in the server HTML, so a portal-only overlay is unworkable
 // here. This component renders its panel INLINE on the server (so the body is in
 // the SSR output) and only switches to a `createPortal(document.body)` overlay
@@ -49,7 +49,7 @@ export interface DialogProps {
   /** Hide the default top-right close button (e.g. a custom header owns it). */
   hideCloseButton?: boolean;
   /** Where the dialog sits. `center` = a centered card; `end` = a right-edge
-   *  drawer (the marketplace detail panel). */
+   *  drawer. */
   placement?: "center" | "end";
   /** `aria-label` when `title` isn't a plain string. */
   ariaLabel?: string;

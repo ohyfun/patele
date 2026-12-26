@@ -1,5 +1,5 @@
 // v0.8.19 W3a — a searchable, themeable Combobox. Replaces the raw `<select>`s
-// in the marketplace filter bar + the new-session modal.
+// in filter bars + the new-session modal.
 //
 // Modeled on LAP's model-select (search input · keyboard nav · click-away ·
 // portal-to-body with flip-up when space below is tight) but rebuilt on

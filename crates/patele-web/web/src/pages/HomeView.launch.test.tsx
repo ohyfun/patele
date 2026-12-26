@@ -25,7 +25,7 @@ afterEach(async () => {
   toastBus.handler = null;
 });
 
-/** Route POSTs to queued replies; everything else (catalogs, hosts, roles)
+/** Route POSTs to queued replies; everything else (catalogs, hosts)
  *  never settles, so the page stays on its static defaults. */
 function backend(replies: Record<string, Reply[]>) {
   const posts: { url: string; body: unknown }[] = [];
@@ -67,7 +67,6 @@ async function mountNewProject(path: string, isAdmin = true) {
           isAdmin={isAdmin}
           workspaceUser="alice"
           onLaunched={onLaunched}
-          onOpenSettings={() => {}}
         />
       </MemoryRouter>,
     ),
@@ -130,6 +129,7 @@ describe("Home launch funnel (#239)", () => {
       "/api/v1/sessions/s9/turn",
     ]);
     expect(posts[3].body).toEqual({ text: PROMPT });
+    expect(posts[1].body).not.toHaveProperty("role");
     expect(home.onLaunched).toHaveBeenCalledWith("s9");
     expect(localStorage.getItem(HOME_DRAFT)).toBeNull();
   });

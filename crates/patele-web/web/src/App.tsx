@@ -108,8 +108,6 @@ export default function App() {
         <Route path="/settings" element={<ChatConsole />} />
         <Route path="/settings/:tab" element={<ChatConsole />} />
         {/* legacy flat routes → the new IA */}
-        <Route path="/settings/market" element={<Navigate to="/settings" replace />} />
-        <Route path="/marketplace" element={<Navigate to="/" replace />} />
         <Route path="/status" element={<Navigate to="/settings" replace />} />
         <Route path="/hosts" element={<Navigate to="/settings" replace />} />
         <Route path="/workflow" element={<Navigate to="/" replace />} />

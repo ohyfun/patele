@@ -168,10 +168,8 @@ impl PatelePaths {
         self.state_dir().join("progress")
     }
 
-    /// `~/.patele/hub-cache/` — v0.8.9 Phase 2 local cache of the
-    /// patele-hub catalog. `patele_im::hub::load_catalog` writes
-    /// `index.json` here (atomic tmp + rename) on a refresh and reads it
-    /// back for offline browse. Part of [`canonical_home_dirs`] so the
+    /// `~/.patele/hub-cache/` — local cache of the advisory patele-hub
+    /// `models.json` catalog. Part of [`canonical_home_dirs`] so the
     /// `patele doctor` home-drift check does not flag it. Honours
     /// `PATELE_HOME` via [`PatelePaths::from_env`] like every other
     /// `~/.patele/` subdir.

@@ -99,11 +99,6 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         ("GET", "/api/v1/projects/{slug}/cost_history"),
         ("GET", "/api/v1/projects/{slug}/sessions/active"),
         ("GET", "/api/v1/sessions/active"),
-        // v0.8.24 F1.12 — project third-party MCP servers.
-        // roles
-        ("GET", "/api/v1/projects/{slug}/roles"),
-        ("GET", "/api/v1/projects/{slug}/roles/{role}"),
-        ("PUT", "/api/v1/projects/{slug}/roles/{role}"),
         ("GET", "/api/v1/projects/{slug}/files"),
         ("GET", "/api/v1/projects/{slug}/file"),
         ("POST", "/api/v1/projects/{slug}/files/preview"),
@@ -297,7 +292,6 @@ async fn openapi_json_and_docs_served_under_auth() {
         "CreatedProject",
         "CreateSessionForm",
         "TurnForm",
-        "RoleContentForm",
     ] {
         assert!(
             schemas.contains_key(name),

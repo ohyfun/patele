@@ -1,97 +1,12 @@
 //! Deterministic end-to-end coverage for the user-level `patele skill` CLI.
 
-use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-
-const SKILL_BODY: &str =
-    "---\nname: helper-skill\ndescription: Helps with things\n---\nUse the helper.\n";
-const AGENT_BODY: &str = "---\nname: helper-agent\n---\nYou are a helper.\n";
 
 fn patele_bin() -> &'static str {
     env!("CARGO_BIN_EXE_patele")
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn spawn_fake_hub() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base = format!("http://{addr}");
-    let index = format!(
-        r#"{{
-          "version": 1,
-          "name": "test-hub",
-          "description": "test",
-          "generated_at": "2026-07-24T00:00:00Z",
-          "plugins": [
-            {{
-              "id": "helper-skill",
-              "type": "skill",
-              "name": "Helper Skill",
-              "description": "Helps with things",
-              "upstream": "{base}/skills/helper-skill/SKILL.md",
-              "content_sha": "{}",
-              "source": "patele",
-              "license": "MIT",
-              "tags": ["helper"]
-            }},
-            {{
-              "id": "helper-agent",
-              "type": "agent",
-              "name": "Helper Agent",
-              "description": "An agent, not a skill",
-              "upstream": "{base}/agents/helper-agent.md",
-              "content_sha": "{}",
-              "source": "agency-agents",
-              "license": "MIT",
-              "tags": ["helper"]
-            }}
-          ]
-        }}"#,
-        sha256_hex(SKILL_BODY.as_bytes()),
-        sha256_hex(AGENT_BODY.as_bytes())
-    );
-    std::thread::spawn(move || loop {
-        let Ok((mut stream, _)) = listener.accept() else {
-            break;
-        };
-        let mut request = [0u8; 8192];
-        let n = stream.read(&mut request).unwrap_or(0);
-        let path = String::from_utf8_lossy(&request[..n])
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .unwrap_or("/")
-            .to_string();
-        let body = match path.as_str() {
-            "/index.json" => Some(index.as_str()),
-            "/skills/helper-skill/SKILL.md" => Some(SKILL_BODY),
-            "/agents/helper-agent.md" => Some(AGENT_BODY),
-            _ => None,
-        };
-        let response = match body {
-            Some(body) => format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            ),
-            None => {
-                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    .to_string()
-            }
-        };
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
-    });
-    base
 }
 
 struct Sandbox {
@@ -131,12 +46,6 @@ impl Sandbox {
         command
     }
 
-    fn hub_cmd(&self, hub: &str) -> Command {
-        let mut command = self.cmd();
-        command.env("PATELE_HUB_BASE", hub);
-        command
-    }
-
     fn skills(&self) -> PathBuf {
         self.patele_home.join("skills")
     }
@@ -149,77 +58,6 @@ fn assert_success(output: &std::process::Output, label: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-#[test]
-fn skill_search_filters_catalog_and_role_add_refuses_skills() {
-    let sandbox = Sandbox::new();
-    let hub = spawn_fake_hub();
-    let search = sandbox
-        .hub_cmd(&hub)
-        .args(["skill", "search", "helper"])
-        .output()
-        .unwrap();
-    assert_success(&search, "skill search");
-    let stdout = String::from_utf8_lossy(&search.stdout);
-    assert!(stdout.contains("helper-skill"));
-    assert!(!stdout.contains("helper-agent"));
-    assert!(stdout.contains("patele skill add"));
-
-    let role_add = sandbox
-        .hub_cmd(&hub)
-        .args(["role", "add", "helper-skill"])
-        .output()
-        .unwrap();
-    assert!(!role_add.status.success());
-    assert!(
-        String::from_utf8_lossy(&role_add.stderr).contains("use: patele skill add helper-skill")
-    );
-
-    let wrong_type = sandbox
-        .hub_cmd(&hub)
-        .args(["skill", "add", "helper-agent"])
-        .output()
-        .unwrap();
-    assert!(!wrong_type.status.success());
-    assert!(
-        String::from_utf8_lossy(&wrong_type.stderr).contains("use: patele role add helper-agent")
-    );
-}
-
-#[test]
-fn skill_add_and_update_touch_only_the_library() {
-    let sandbox = Sandbox::new();
-    let hub = spawn_fake_hub();
-    let add = sandbox
-        .hub_cmd(&hub)
-        .args(["skill", "add", "helper-skill"])
-        .output()
-        .unwrap();
-    assert_success(&add, "skill add");
-    let installed = sandbox.skills().join("helper-skill/SKILL.md");
-    assert_eq!(std::fs::read_to_string(&installed).unwrap(), SKILL_BODY);
-    assert!(std::fs::read_dir(&sandbox.repo).unwrap().next().is_none());
-
-    std::fs::write(&installed, "stale\n").unwrap();
-    let update = sandbox
-        .hub_cmd(&hub)
-        .args(["skill", "update", "helper-skill"])
-        .output()
-        .unwrap();
-    assert_success(&update, "skill update");
-    assert_eq!(std::fs::read_to_string(&installed).unwrap(), SKILL_BODY);
-
-    std::fs::write(&installed, "stale again\n").unwrap();
-    let update_all = sandbox
-        .hub_cmd(&hub)
-        .args(["skill", "update", "--all"])
-        .output()
-        .unwrap();
-    assert_success(&update_all, "skill update --all");
-    assert_eq!(std::fs::read_to_string(&installed).unwrap(), SKILL_BODY);
-    assert!(String::from_utf8_lossy(&update_all.stdout).contains("1 updated"));
-    assert!(std::fs::read_dir(&sandbox.repo).unwrap().next().is_none());
 }
 
 #[test]

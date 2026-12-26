@@ -78,7 +78,7 @@ pub(crate) struct UploadQuery {
     name: Option<String>,
 }
 
-/// Reject an unknown project with a 404 JSON body (mirrors `roles.rs`).
+/// Reject an unknown project with a 404 JSON body.
 fn reject_unknown_project(app: &AppState, slug: &str) -> Option<Response> {
     if app.paths.project_state(slug).exists() {
         return None;
@@ -314,12 +314,11 @@ pub(crate) async fn handle_get_project_upload(
 ///
 /// The project's installed skills (`.claude/skills/<id>/SKILL.md`), for the
 /// composer's attach-skill picker. `[{skill, description}]`, sorted by id;
-/// empty for a project with no skills dir. Read-only; the hub marketplace
-/// remains the install face.
+/// empty for a project with no skills dir. Read-only.
 #[utoipa::path(
     get,
     path = "/api/v1/projects/{slug}/skills",
-    tag = "roles",
+    tag = "skills",
     params(("slug" = String, Path, description = "Project slug")),
     responses(
         (status = 200, description = "`[{skill, description}]` sorted by id", body = serde_json::Value),

@@ -18,14 +18,11 @@ describe("railSessionLabel", () => {
     );
   });
 
-  it("falls back to the role when untitled", () => {
-    expect(railSessionLabel({ title: null, role: "reviewer" })).toBe("reviewer");
-    expect(railSessionLabel({ role: "reviewer" })).toBe("reviewer");
-  });
-
-  it("falls back to the roleless placeholder when neither is set", () => {
-    expect(railSessionLabel({ title: null, role: "" })).toBe("(无 role)");
-    expect(railSessionLabel({ title: "", role: "" })).toBe("(无 role)");
+  it("ignores role and falls back to the untitled placeholder", () => {
+    expect(railSessionLabel({ title: null, role: "reviewer" })).toBe("(未命名)");
+    expect(railSessionLabel({ role: "reviewer" })).toBe("(未命名)");
+    expect(railSessionLabel({ title: null, role: "" })).toBe("(未命名)");
+    expect(railSessionLabel({ title: "", role: "" })).toBe("(未命名)");
   });
 });
 

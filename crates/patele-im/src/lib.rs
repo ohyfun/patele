@@ -35,12 +35,7 @@ pub mod gateway;
 // v0.8.22 P0-2 — the shared "ask the user to approve/deny a tool call" HITL
 // core. Both Pi HITL surfaces (terminal `permission/ask` over mcp.sock,
 // stream-json's in-process `can_use_tool` resolver) funnel through this so
-// v0.8.9 Phase 2 — patele-hub (curated plugin marketplace) read + install
-// backend. Reads the hub `index.json` over HTTPS + a `~/.patele/hub-cache/`
-// local cache, verifies each plugin body's sha256 against the index, and
-// installs into a project's `.claude/agents|skills/`. Lives here (not core)
-// so the primitives leaf stays free of an async HTTP + sha2 dependency (the
-// `core` half is just the base-URL constant + path utils in `patele_core::hub`).
+// Advisory patele-hub model catalog reader (`models.json`) for the status panel.
 pub mod hub;
 pub mod latency;
 // v0.9 T3 — shared MCP protocol core + daemon-side `McpDispatch` so

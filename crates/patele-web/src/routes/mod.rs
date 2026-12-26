@@ -42,9 +42,6 @@ pub mod hosts;
 // Inline media allowlist + Range file serving (uploads route + public share media).
 pub mod internal_hook;
 pub mod media;
-// v0.8.9 Phase 2 — patele-hub plugin marketplace REST surface (global +
-// per-project catalog, body preview, install). The network face of
-// `patele_im::hub`; merged into the `/api/v1` OpenApiRouter (auto auth-gated).
 // Spawn-tuning discovery (`GET /api/v1/models`): per-vendor observed model
 // ids + reasoning-effort ladders, so a caller of `POST .../sessions` can see
 // what `model` / `effort` a vendor takes. Advisory, never a spawn gate.
@@ -55,12 +52,11 @@ pub mod models;
 pub mod openapi;
 pub mod pane_snapshot;
 pub mod project;
-// v0.8.6 W5b ResDisk — resource API: project lifecycle (POST/DELETE) +
-// project-scoped roles (GET/PUT). `project` (singular) is the legacy
-// redirect handler; `projects` / `roles` are the new resource routers.
+// v0.8.6 W5b ResDisk — resource API: project lifecycle (POST/DELETE).
+// `project` (singular) is the legacy redirect handler; `projects` is the
+// resource router.
 pub mod projects;
 pub mod pty_ws;
-pub mod roles;
 // v0.9.11 TEAM-2 — per-project division-of-labor charter (`routing.md`):
 // GET (project → global fallback → none) + PUT (project file only).
 // Web composer attachments: project-scoped uploads + skill picker (the turn
@@ -100,7 +96,7 @@ pub fn stateful_router() -> Router<AppState> {
         .merge(actions::router())
         .merge(internal_hook::router())
         // v0.8.7 W5 (Item E) — the ENTIRE `/api/v1` resource surface
-        // (capabilities · projects GET/POST/DELETE · roles GET/PUT ·
+        // (capabilities · projects GET/POST/DELETE ·
         // sessions GET/POST + {sid}/{turn,events,stop} · workflow panels ·
         // teams + SSE) is now aggregated by `openapi::api_v1_router()` into
         // one `OpenApiRouter` so the spec is generated from the same route

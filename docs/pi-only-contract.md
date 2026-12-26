@@ -4,7 +4,7 @@ This document describes the user-visible contract of the slimmed `patele`:
 
 - **Agent**: Pi only (`AgentVendor::Pi`, `patele_cost::Vendor::Pi`).
 - **IM**: Telegram only (Telegram provider; `mock`/`ws` are internal/test transports).
-- **Web Console**: stripped to Home, Conversation, and Settings. The Workflow page (skills/roles/plugins/MCP/self-evolve) and Team page (graph/charter/flow-runs) and their REST APIs were removed; `GET /api/v1/agents/events` remains as the session-rail lifecycle SSE feed.
+- **Web Console**: stripped to Home, Conversation, and Settings. The Workflow page (skills/roles/plugins/MCP/self-evolve) and Team page (graph/charter/flow-runs) and their REST APIs were removed; the role picker/chip, project role API and plugin marketplace entry are also removed. `GET /api/v1/agents/events` remains as the session-rail lifecycle SSE feed.
 - **Single binary**: `patele` (Rust workspace, 8 crates).
 
 ## 1. CLI and daemon
@@ -13,7 +13,7 @@ This document describes the user-visible contract of the slimmed `patele`:
 |---|---|
 | `patele daemon start\|stop\|restart\|status\|logs` | Self-managed local daemon, setsid pid-detach, no systemd/launchd. |
 | `patele start` / `stop` / `status` | Project-scoped lifecycle commands. |
-| `patele config` / `init` / `spawn` / `project` / `session` / `role` / `skill` / `host` / `doctor` / `flow` / `web` / `update` / `internal` | Retained with Pi-only behaviour. |
+| `patele config` / `init` / `spawn` / `project` / `session` / `skill` / `host` / `doctor` / `flow` / `web` / `update` / `internal` | Retained with Pi-only behaviour. `patele role` and the hub marketplace install verbs were removed; `patele skill` manages the local skill library and sources. |
 | `LauncherFlags` | `--no-web`, `--no-im`, `--web-bind`, `--no-auth`, `--token-file`, `--no-clipboard`. No `--dsh-web-bind` and no relay flags. |
 | `patele doctor` | Checks Pi (`PATELE_PI_BIN` or `pi` on PATH), daemon, version, pricing/home. Exit 0 when READY. |
 | `internal register-mcp` | Kept as an honest Pi-only no-op (no vendor MCP installation). |
@@ -31,7 +31,7 @@ Removed: all non-Pi `*_BIN` variables, Claude/Codex/DSH variables (`CLAUDE_CONFI
 ## 3. Pi integration
 
 - Protocol: `pi --mode rpc` (JSON-RPC over stdio), spawn/resume by durable session id.
-- Session properties: `role`, `harness` (only `pi`), model/provider, protocol.
+- Session properties: `harness` (only `pi`), model/provider, protocol, optional title.
 - Streaming: canonical events projected from Pi RPC; progress persisted to `progress.jsonl`.
 - Cancel/timeout/error: cancellation and timeouts return structured errors; missing binary or empty `PATH` returns an actionable `Err` (never panic) mentioning `PATELE_PI_BIN`.
 - Permissions: managed sessions run with per-tool approval prompting disabled.

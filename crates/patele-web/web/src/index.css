@@ -163,7 +163,7 @@ html.dark {
   color-scheme: dark;
 }
 
-/* Remap the legacy Tailwind tokens (used by the embedded Marketplace / Status
+/* Remap the legacy Tailwind tokens (kept for shared UI primitives
    / Hosts / IM-settings panels) onto the prototype tokens so every surface
    follows one theme. */
 :root, html.dark {
@@ -703,7 +703,6 @@ html.dark .dot.off { background: #4b4e57; }
 }
 .conv-head .title { font-size: 15px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40%; }
 .conv-head .session-model { font-size: 12px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 30%; }
-.conv-head .session-role { flex: none; max-width: 20%; overflow: hidden; text-overflow: ellipsis; }
 /* The rename pencil stays out of the way until the header is hovered (it is
    still keyboard-reachable and announced — only the paint is conditional). */
 .conv-head .rename-title { transition: opacity .12s; margin-left: -6px; }

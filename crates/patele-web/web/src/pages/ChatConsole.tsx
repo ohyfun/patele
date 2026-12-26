@@ -496,7 +496,6 @@ export default function ChatConsole() {
               void refreshSessions();
               navigate(`/chat/s/${encodeURIComponent(newSid)}`);
             }}
-            onOpenSettings={(t) => navigate(`/settings/${t}`)}
           />
         )}
       </main>

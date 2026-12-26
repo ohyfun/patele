@@ -311,10 +311,13 @@ fn apply_progress_activity_status(
     }
 }
 
-/// POST body for session creation — `role` (required), `vendor` (optional,
-/// defaults `pi`). Accepts form or JSON via [`FormOrJson`].
+/// POST body for session creation — `vendor` (optional, defaults `pi`).
+/// The deprecated `role` field is still accepted for older API callers and
+/// defaults to empty (bare session reading the project instructions).
+/// Accepts form or JSON via [`FormOrJson`].
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateSessionForm {
+    #[serde(default)]
     pub role: String,
     #[serde(default)]
     pub vendor: Option<String>,

@@ -2,7 +2,7 @@
 // the retired NewSessionModal.
 //
 // 「开工吧!」 + ctx-bar (项目 · 主机 · 分支(只读, v0.8.24 Q7 — hidden for
-// non-git projects, never mocked) · 角色) sitting flush on the composer, and
+// non-git projects, never mocked)) sitting flush on the composer, and
 // the 快速开始 two-column template grid (picking a card prefills the
 // composer — recents live in the sidebar rail, not here).
 //
@@ -12,7 +12,7 @@
 //
 // LAZY-CREATE: the session is created when the FIRST message is sent —
 // POST /projects (only for an inline 「＋ 新建项目…」 path) → POST
-// /projects/{slug}/sessions (vendor/protocol/host/role + v0.8.24 A-U3
+// /projects/{slug}/sessions (vendor/protocol/host + v0.8.24 A-U3
 // model/effort — the create form now carries them vendor-natively, replacing
 // the old post-spawn `/model` control turn) → POST the user's text as the
 // first turn → navigate to the Conversation view.
@@ -41,7 +41,6 @@ import {
 import { createProject as apiCreateProject } from "../lib/dashboardApi";
 import {
   createSession as apiCreateSession,
-  listProjectRoles,
   submitTurn,
 } from "../lib/sessionsApi";
 import { getHostDetail, getHosts, type HostDetail, type HostSummary } from "../lib/hostsApi";
@@ -76,14 +75,12 @@ function CtxSelect({
   icon,
   value,
   title,
-  right,
   children,
   testId,
 }: {
   icon?: React.ReactNode;
   value: React.ReactNode;
   title: string;
-  right?: boolean;
   children: (close: () => void) => React.ReactNode;
   testId?: string;
 }) {
@@ -98,7 +95,7 @@ function CtxSelect({
     document.addEventListener("click", close);
     return () => document.removeEventListener("click", close);
   }, [open]);
-  const body = (
+  return (
     <div className={`sel ${open ? "open" : ""}`} ref={ref} data-testid={testId}>
       <button
         type="button"
@@ -115,7 +112,6 @@ function CtxSelect({
       <div className="sel-menu">{children(() => setOpen(false))}</div>
     </div>
   );
-  return right ? <div className="right">{body}</div> : body;
 }
 
 /** SSR-safe new-project path + host controls. Host options are already
@@ -204,7 +200,6 @@ export default function HomeView({
   isAdmin = false,
   workspaceUser,
   onLaunched,
-  onOpenSettings,
 }: {
   lang: Lang;
   projects: string[];
@@ -219,7 +214,6 @@ export default function HomeView({
   /** Regular user's username (their folder under the workspace root). */
   workspaceUser?: string;
   onLaunched: (sid: string) => void;
-  onOpenSettings: (tab: string) => void;
 }) {
   const t = makeT(lang);
   // The picked project is DERIVED against the (async-resolving) project list:
@@ -239,10 +233,6 @@ export default function HomeView({
   const [newProjectPath, setNewProjectPath] = useState<string | null>(null);
   const [newProjOpen, setNewProjOpen] = useState(false);
   const newProjRef = useRef<HTMLInputElement | null>(null);
-  const [role, setRole] = useState<string>("");
-  // Roles keyed by project so a project switch needs no synchronous reset.
-  const [rolesByProject, setRolesByProject] = useState<Record<string, string[]>>({});
-  const roles = (project && !newProjectPath ? rolesByProject[project] : undefined) ?? [];
   const [hosts, setHosts] = useState<HostSummary[] | null>(null);
   const [hostDetails, setHostDetails] = useState<Record<string, HostDetail | null>>({});
   const [host, setHost] = useState<string>("local");
@@ -272,23 +262,6 @@ export default function HomeView({
       /* ignore */
     }
   }, [draft]);
-
-  // Roles of the selected (existing) project — the ctx-bar 角色 menu.
-  useEffect(() => {
-    if (!project) return;
-    let cancelled = false;
-    listProjectRoles(project)
-      .then((rs) => {
-        if (!cancelled)
-          setRolesByProject((cur) => ({ ...cur, [project]: rs.map((r) => r.role) }));
-      })
-      .catch(() => {
-        /* best-effort — the 角色 menu just shows 无 role + market entry */
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [project]);
 
   // Hosts: load shared operational data; errors gracefully HIDE the dimension. Details
   // (per-host agent probe + registered projects) drive the project→host and
@@ -355,7 +328,6 @@ export default function HomeView({
 
   const openNewProject = () => {
     setHost("local");
-    setRole("");
     setNewProjOpen(true);
     window.setTimeout(() => newProjRef.current?.focus(), 30);
   };
@@ -414,7 +386,6 @@ export default function HomeView({
       // picker but never suppresses an explicit value; the adapter verifies
       // the vendor's effective state and rejects clamps.
       const { sid } = await apiCreateSession(slug, {
-        role,
         vendor: effectiveDraft.vendor,
         protocol: wireProtocol(effectiveDraft),
         model: modelSwitchFor(effectiveDraft, catalog) ?? undefined,
@@ -576,63 +547,6 @@ export default function HomeView({
               </span>
             ) : null}
 
-            {/* 角色 — v0.8.20 F4 graduated to stable. Remote new-project
-                creation still cannot inspect roles before the project exists. */}
-            {!(isNewProject && effectiveHost !== "local") ? (
-            <CtxSelect
-              value={
-                <>
-                  {role || t("noRole")}
-                  <span className="dot on" style={{ marginLeft: 7 }} />
-                </>
-              }
-              title={t("role")}
-              right
-              testId="ctx-role"
-            >
-              {(close) => (
-                <>
-                  <button
-                    type="button"
-                    className={`sel-item ${role === "" ? "selected" : ""}`}
-                    onClick={() => {
-                      setRole("");
-                      close();
-                    }}
-                  >
-                    {t("noRole")}
-                    <span className="check">✓</span>
-                  </button>
-                  {roles.map((r) => (
-                    <button
-                      key={r}
-                      type="button"
-                      className={`sel-item ${role === r ? "selected" : ""}`}
-                      onClick={() => {
-                        setRole(r);
-                        close();
-                      }}
-                    >
-                      {r}
-                      {r === "cto" ? <span className="sub">{t("ctoSub")}</span> : null}
-                      <span className="check">✓</span>
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    className="sel-item new"
-                    onClick={() => {
-                      onOpenSettings("general");
-                      close();
-                    }}
-                  >
-                    {t("installFromMarket")}
-                    <span className="check">✓</span>
-                  </button>
-                </>
-              )}
-            </CtxSelect>
-            ) : null}
           </div>
 
           <ChatComposer
