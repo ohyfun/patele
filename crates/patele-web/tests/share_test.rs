@@ -196,6 +196,114 @@ fn seed_attachment_turn(project_dir: &std::path::Path, sid: &str, attachments: V
     .unwrap();
 }
 
+fn seed_text_turn(project_dir: &std::path::Path, sid: &str, user: &str, assistant: &str) {
+    append_turn(
+        project_dir,
+        sid,
+        &TurnRecord {
+            turn_id: format!("{sid}-text-media"),
+            exec_turn_id: None,
+            continues_exec_turn: None,
+            ts: chrono::Utc::now(),
+            vendor: "pi".into(),
+            role: String::new(),
+            user: user.into(),
+            assistant: assistant.into(),
+            conclusion: None,
+            usage: serde_json::Value::Null,
+            status: None,
+            tool_calls: Vec::new(),
+            attachments: Vec::new(),
+            outcome: None,
+            error_kind: None,
+            error: None,
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn shared_page_serves_media_embedded_in_turn_text() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let factory = Arc::new(|vendor, _protocol| {
+        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
+    });
+    let gateway =
+        patele_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
+    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+    let sid = new_session(&client, &base).await;
+
+    let uploads = patele_im::transport::project_uploads_dir(&project_dir);
+    std::fs::create_dir_all(&uploads).unwrap();
+    std::fs::write(uploads.join("1780-clip.mp4"), b"0123456789").unwrap();
+    std::fs::write(uploads.join("1781-voice.mp3"), b"ID3-audio").unwrap();
+    std::fs::write(uploads.join("1782-photo.png"), b"\x89PNG").unwrap();
+    std::fs::write(uploads.join("secret.mp4"), b"SECRET").unwrap();
+    seed_text_turn(
+        &project_dir,
+        &sid,
+        &format!(
+            "看看视频\n\n[attachment file_path=\"{}/1780-clip.mp4\"]",
+            uploads.display()
+        ),
+        "![图](/api/v1/projects/demo/uploads/1782-photo.png)\n\n[语音](/api/v1/projects/demo/uploads/1781-voice.mp3)",
+    );
+    let shared: Value = client
+        .post(format!("{base}/sessions/{sid}/share"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = shared["share_id"].as_str().unwrap().to_string();
+    let html = client
+        .get(format!("http://{addr}/share/{id}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains(&format!("<video controls playsinline preload=\"metadata\" src=\"/share/{id}/media/1780-clip.mp4\">")), "{html}");
+    assert!(
+        html.contains(&format!(
+            "<audio controls preload=\"metadata\" src=\"/share/{id}/media/1781-voice.mp3\">"
+        )),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(
+            "<img loading=\"lazy\" src=\"/share/{id}/media/1782-photo.png\""
+        )),
+        "{html}"
+    );
+    assert!(!html.contains("[attachment"), "{html}");
+    assert!(!html.contains("secret.mp4"), "{html}");
+
+    let video = client
+        .get(format!("http://{addr}/share/{id}/media/1780-clip.mp4"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(video.status(), 200);
+    assert_eq!(video.headers().get("content-type").unwrap(), "video/mp4");
+    assert_eq!(video.headers().get("accept-ranges").unwrap(), "bytes");
+    assert_eq!(video.bytes().await.unwrap().as_ref(), b"0123456789");
+    let secret = client
+        .get(format!("http://{addr}/share/{id}/media/secret.mp4"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(secret.status(), 404);
+}
+
 #[tokio::test]
 async fn shared_page_serves_media_with_range_and_only_referenced_files() {
     let tmp = TempDir::new().unwrap();

@@ -41,6 +41,7 @@ import { copyText } from "../lib/clipboard";
 import { toastBus } from "../lib/toastBus";
 import type { TurnAttachment } from "../lib/attachmentsApi";
 import { mediaKindFor } from "../lib/media";
+import { parseMessageMedia } from "../lib/messageMedia";
 import { Markdown } from "../components/Markdown";
 import { StepInspector } from "../components/StepInspector";
 import {
@@ -260,7 +261,8 @@ function OutboundAttachments({
                 aria-label={attachment.name}
               />
               <span>
-                {attachment.name} · {formatAttachmentSize(attachment.size)}
+                {attachment.name}
+                {attachment.size > 0 ? ` · ${formatAttachmentSize(attachment.size)}` : ""}
               </span>
             </div>
           );
@@ -279,7 +281,8 @@ function OutboundAttachments({
                 aria-label={attachment.name}
               />
               <span>
-                {attachment.name} · {formatAttachmentSize(attachment.size)}
+                {attachment.name}
+                {attachment.size > 0 ? ` · ${formatAttachmentSize(attachment.size)}` : ""}
               </span>
             </div>
           );
@@ -292,7 +295,7 @@ function OutboundAttachments({
             download={attachment.name}
           >
             <span>📎 {attachment.name}</span>
-            <small>{formatAttachmentSize(attachment.size)}</small>
+            {attachment.size > 0 ? <small>{formatAttachmentSize(attachment.size)}</small> : null}
           </a>
         );
       })}
@@ -1113,10 +1116,15 @@ export default function SessionView({
                         );
                       }
                       if (row.kind === "user") {
+                        const message = parseMessageMedia(row.content);
                         return (
                           <div key={row.id} className="msg user fade-in">
                             <span className="who">you</span>
-                            <div className="bubble">{row.content}</div>
+                            {message.text ? <div className="bubble">{message.text}</div> : null}
+                            <OutboundAttachments
+                              project={session?.project}
+                              attachments={message.attachments}
+                            />
                             <RowTime ts={row.ts} lang={lang} />
                           </div>
                         );

@@ -11,6 +11,7 @@ import { marked } from "marked";
 import DOMPurify from "dompurify";
 import type { UponSanitizeAttributeHook } from "dompurify";
 import { fileLinkTarget } from "./filesApi";
+import { mediaKindFor } from "./media";
 
 /** Chat links may use ordinary relative URLs or a small set of explicit
  * schemes. `data:`/`blob:` and script-like schemes never qualify. */
@@ -82,6 +83,87 @@ function wrapTables(html: string): string {
   return tpl.innerHTML;
 }
 
+/** Classify a same-origin project-upload URL as inline media, if it is one.
+ *  Only the fixed `/api/v1/projects/<slug>/uploads/<id>` shape is upgraded:
+ *  arbitrary external/relative URLs remain ordinary links. */
+export function localUploadMediaKind(url: string): "image" | "video" | "audio" | null {
+  const trimmed = url.trim();
+  if (!trimmed || /^(?:data|blob|javascript):/i.test(trimmed)) return null;
+  let pathname: string;
+  try {
+    pathname = new URL(trimmed, window.location.origin).pathname;
+  } catch {
+    return null;
+  }
+  if (!/^\/api\/v1\/projects\/[^/]+\/uploads\/[^/]+$/.test(pathname)) return null;
+  let id: string;
+  try {
+    id = decodeURIComponent(pathname.slice(pathname.lastIndexOf("/") + 1));
+  } catch {
+    return null;
+  }
+  const kind = mediaKindFor(id, "file");
+  return kind === "image" || kind === "video" || kind === "audio" ? kind : null;
+}
+
+function mediaFigure(kind: "image" | "video" | "audio", src: string, label?: string): HTMLElement {
+  const fig = document.createElement("figure");
+  fig.className = "md-media";
+  fig.dataset.testid =
+    kind === "video" ? "markdown-video" : kind === "audio" ? "markdown-audio" : "markdown-image";
+  const el = document.createElement(kind === "image" ? "img" : kind);
+  el.setAttribute("src", src);
+  if (kind === "image") {
+    el.setAttribute("alt", label?.trim() || "image");
+    el.setAttribute("loading", "lazy");
+  } else {
+    el.setAttribute("controls", "");
+    el.setAttribute("preload", "metadata");
+    if (kind === "video") el.setAttribute("playsinline", "");
+  }
+  fig.appendChild(el);
+  const caption = label?.trim();
+  if (caption && kind !== "image") {
+    const cap = document.createElement("figcaption");
+    cap.textContent = caption;
+    fig.appendChild(cap);
+  }
+  return fig;
+}
+
+/** Upgrade Markdown media links/images to native players and ensure raw
+ *  `<audio>/<video>` tags (if an agent emits them) are controllable. Runs on
+ *  sanitized HTML only; all values are copied as attributes/text nodes. */
+function upgradeMedia(html: string): string {
+  if (!/<(?:a|img|video|audio)\b/i.test(html)) return html;
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  tpl.content.querySelectorAll("a[href]").forEach((a) => {
+    const href = a.getAttribute("href");
+    if (!href) return;
+    const kind = localUploadMediaKind(href);
+    if (!kind) return;
+    a.replaceWith(mediaFigure(kind, href, a.textContent ?? ""));
+  });
+  tpl.content.querySelectorAll<HTMLImageElement>("img[src]").forEach((img) => {
+    const src = img.getAttribute("src");
+    if (!src) return;
+    const kind = localUploadMediaKind(src);
+    if (!kind) return;
+    img.replaceWith(mediaFigure(kind, src, img.getAttribute("alt") ?? ""));
+  });
+  tpl.content.querySelectorAll("video").forEach((v) => {
+    v.setAttribute("controls", "");
+    v.setAttribute("playsinline", "");
+    v.setAttribute("preload", "metadata");
+  });
+  tpl.content.querySelectorAll("audio").forEach((a) => {
+    a.setAttribute("controls", "");
+    a.setAttribute("preload", "metadata");
+  });
+  return tpl.innerHTML;
+}
+
 /** Render chat Markdown → sanitized HTML (synchronous). Safe to feed to
  *  dangerouslySetInnerHTML. */
 export function renderMarkdown(md: string): string {
@@ -103,9 +185,12 @@ export function renderMarkdown(md: string): string {
   if (typeof DOMPurify.sanitize !== "function") return escapeHtml(md ?? "");
   DOMPurify.addHook("uponSanitizeAttribute", stripUnsafeUri);
   try {
-    return wrapTables(
-      DOMPurify.sanitize(html, { ALLOWED_URI_REGEXP: CHAT_ALLOWED_URI_REGEXP }),
-    );
+    const sanitized = DOMPurify.sanitize(html, {
+      ALLOWED_URI_REGEXP: CHAT_ALLOWED_URI_REGEXP,
+      ADD_TAGS: ["video", "audio", "source", "track"],
+      ADD_ATTR: ["controls", "preload", "playsinline", "muted", "loop", "poster", "kind", "srclang", "default"],
+    });
+    return upgradeMedia(wrapTables(sanitized));
   } finally {
     DOMPurify.removeHook("uponSanitizeAttribute", stripUnsafeUri);
   }

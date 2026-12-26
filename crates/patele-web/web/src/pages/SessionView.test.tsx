@@ -179,6 +179,38 @@ describe("SessionView mount-empty invariant (key={sid} remount)", () => {
     expect(html).not.toContain('src="data:');
   });
 
+  it("renders user-uploaded video/audio/image attachments inline from marker lines", () => {
+    vi.spyOn(globalThis.localStorage, "getItem").mockImplementation((k) =>
+      k === rowsKeyFor("s9")
+        ? JSON.stringify([
+            {
+              id: "user-media",
+              kind: "user",
+              content: [
+                "看下这个视频和图片",
+                "",
+                '[attachment file_path="/home/u/project/.patele/uploads/1780000000000-clip.mp4"]',
+                '[attachment file_path="/home/u/project/.patele/uploads/1780000000001-voice.mp3"]',
+                '[attachment image_path="/home/u/project/.patele/uploads/1780000000002-shot.png"]',
+              ].join("\n"),
+            },
+          ])
+        : null,
+    );
+    const html = render();
+    expect(html).toContain("看下这个视频和图片");
+    expect(html).not.toContain("[attachment");
+    expect(html).not.toContain("/home/u/project");
+    expect(html).toContain('data-testid="outbound-video"');
+    expect(html).toMatch(/<video[^>]*controls/);
+    expect(html).toContain("/api/v1/projects/demo/uploads/1780000000000-clip.mp4");
+    expect(html).toContain('data-testid="outbound-audio"');
+    expect(html).toMatch(/<audio[^>]*controls/);
+    expect(html).toContain("/api/v1/projects/demo/uploads/1780000000001-voice.mp3");
+    expect(html).toContain('/api/v1/projects/demo/uploads/1780000000002-shot.png');
+    expect(html).not.toContain('src="data:');
+  });
+
   it("never offers the retired chat/terminal switch for any protocol", () => {
     const streamJson = render({ ...SESSION, protocol: "stream-json" });
     expect(streamJson).not.toContain('data-testid="terminal-tab"');

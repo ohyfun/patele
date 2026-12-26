@@ -21,7 +21,7 @@
 //!   by people without an account) and leaks nothing beyond the shared text:
 //!   no project path, no sid, no secrets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -557,11 +557,7 @@ async fn handle_public_share_media(
         return missing();
     }
     let turns = read_all_turns(&project_dir, &record.sid).unwrap_or_default();
-    let referenced = turns
-        .iter()
-        .flat_map(|turn| turn.attachments.iter())
-        .any(|attachment| attachment.id == name);
-    if !referenced {
+    if !collect_share_media_ids(&turns).contains(&name) {
         return missing();
     }
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
@@ -624,7 +620,10 @@ body{font:16px/1.7 -apple-system,BlinkMacSystemFont,\"Segoe UI\",\"PingFang SC\"
 .att-image{display:inline-block;max-width:100%}\
 .att-image img{display:block;max-width:100%;max-height:520px;border:1px solid var(--border);border-radius:10px;background:var(--card);object-fit:contain}\
 .att-file{display:inline-flex;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--card);color:var(--text);text-decoration:none;font-size:14px;word-break:break-all}\
-.att-file span{color:var(--muted);font-size:12px;white-space:nowrap}";
+.att-file span{color:var(--muted);font-size:12px;white-space:nowrap}\
+.msg .body .att.inline{margin:10px 0}\
+.msg .body .att.inline:first-child{margin-top:0}\
+.msg .body .att-image img{max-width:100%;max-height:520px;border:1px solid var(--border);border-radius:10px;background:var(--card);object-fit:contain}";
 
 /// Percent-encode one path segment for a same-origin media URL.
 fn percent_encode_segment(input: &str) -> String {
@@ -653,6 +652,348 @@ fn human_size(size: u64) -> String {
 /// video as native players (same-origin `/share/{id}/media/...`), anything
 /// else as a download link. Only the attachment id is ever put into the URL —
 /// never a filesystem path or external host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineMediaKind {
+    Image,
+    Video,
+    Audio,
+}
+
+fn inline_media_kind(content_type: &str) -> Option<InlineMediaKind> {
+    if content_type.starts_with("image/") {
+        Some(InlineMediaKind::Image)
+    } else if content_type.starts_with("video/") {
+        Some(InlineMediaKind::Video)
+    } else if content_type.starts_with("audio/") {
+        Some(InlineMediaKind::Audio)
+    } else {
+        None
+    }
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Extract the staged upload basename from an absolute path, a project-upload
+/// API URL, or a relative `.patele/uploads/...` reference. Only that fixed
+/// project upload directory is shareable via the public media route.
+fn upload_id_from_reference(raw: &str) -> Option<String> {
+    let mut value = raw.trim();
+    if let Some(stripped) = value.strip_prefix('<').and_then(|v| v.split_once('>')) {
+        value = stripped.0;
+    }
+    let without_fragment = value.split(['?', '#']).next().unwrap_or(value);
+    let decoded = percent_decode(without_fragment).replace('\\', "/");
+    let tail = if let Some(idx) = decoded.rfind("/.patele/uploads/") {
+        &decoded[idx + "/.patele/uploads/".len()..]
+    } else if let Some(rest) = decoded.strip_prefix(".patele/uploads/") {
+        rest
+    } else {
+        // Accept `/api/v1/projects/<slug>/uploads/<id>` and same-host absolute
+        // forms of it; arbitrary paths containing `/uploads/` are rejected
+        // unless the prefix is a project-upload URL.
+        let idx = decoded.rfind("/uploads/")?;
+        let before = &decoded[..idx];
+        if before.contains("/api/v1/projects/") || before.starts_with("api/v1/projects/") {
+            &decoded[idx + "/uploads/".len()..]
+        } else {
+            return None;
+        }
+    };
+    let id = tail.split('/').next()?;
+    if id.is_empty() || id == "." || id == ".." || id.contains('/') {
+        return None;
+    }
+    Some(id.to_string())
+}
+
+/// `1780000000000-chart.png` → `chart.png` (same display convention as chat
+/// attachment refs).
+fn upload_display_name(id: &str) -> String {
+    let bytes = id.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && bytes.get(i) == Some(&b'-') {
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > i + 1 && bytes.get(j) == Some(&b'-') && j + 1 < bytes.len() {
+            return id[j + 1..].to_string();
+        }
+        if i + 1 < bytes.len() {
+            return id[i + 1..].to_string();
+        }
+    }
+    id.to_string()
+}
+
+fn attachment_kind_from_key(key: &str) -> AttachmentRefKind {
+    if key == "image_path" {
+        AttachmentRefKind::Image
+    } else {
+        AttachmentRefKind::File
+    }
+}
+
+/// Remove `[attachment image_path|file_path="…"]` lines from a message and
+/// return them as share attachment refs. Only project-upload paths qualify;
+/// anything else stays visible text (never an arbitrary filesystem path).
+fn extract_attachment_lines(text: &str) -> (String, Vec<AttachmentRef>) {
+    let mut kept = Vec::new();
+    let mut attachments = Vec::new();
+    let mut seen = HashSet::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let parsed = trimmed
+            .strip_prefix("[attachment ")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .and_then(|inner| inner.split_once("=\""))
+            .and_then(|(key, rest)| rest.strip_suffix('"').map(|path| (key.trim(), path)))
+            .and_then(|(key, path)| {
+                if key != "image_path" && key != "file_path" {
+                    return None;
+                }
+                upload_id_from_reference(path).map(|id| (key, id))
+            });
+        if let Some((key, id)) = parsed {
+            if seen.insert(id.clone()) {
+                attachments.push(AttachmentRef {
+                    id: id.clone(),
+                    name: upload_display_name(&id),
+                    kind: attachment_kind_from_key(key),
+                    size: 0,
+                });
+            }
+            continue;
+        }
+        kept.push(line);
+    }
+    (kept.join("\n").trim_end().to_string(), attachments)
+}
+
+fn media_markup_for_upload(
+    share_id: &str,
+    id: &str,
+    label: &str,
+) -> Option<(InlineMediaKind, String)> {
+    let content_type = crate::routes::media::inline_media_content_type(Path::new(id))?;
+    let kind = inline_media_kind(content_type)?;
+    let url = format!("/share/{}/media/{}", share_id, percent_encode_segment(id));
+    let alt = if label.trim().is_empty() {
+        upload_display_name(id)
+    } else {
+        label.trim().to_string()
+    };
+    let caption = escape_html(&alt);
+    let html = match kind {
+        InlineMediaKind::Image => format!(
+            "<figure class=\"att inline\"><a class=\"att-image\" href=\"{url}\" target=\"_blank\" rel=\"noopener\">\
+             <img loading=\"lazy\" src=\"{url}\" alt=\"{caption}\"></a></figure>"
+        ),
+        InlineMediaKind::Video => format!(
+            "<figure class=\"att inline\"><video controls playsinline preload=\"metadata\" src=\"{url}\"></video>\
+             <figcaption>{caption}</figcaption></figure>"
+        ),
+        InlineMediaKind::Audio => format!(
+            "<figure class=\"att inline\"><audio controls preload=\"metadata\" src=\"{url}\"></audio>\
+             <figcaption>{caption}</figcaption></figure>"
+        ),
+    };
+    Some((kind, html))
+}
+
+fn try_parse_markdown_media(text: &str, start: usize) -> Option<(usize, String, String, String)> {
+    let rest = &text[start..];
+    let (open_len, _is_image) = if rest.starts_with("![") {
+        (2, true)
+    } else if rest.starts_with('[') {
+        (1, false)
+    } else {
+        return None;
+    };
+    let close_rel = rest[open_len..].find(']')?;
+    let close = start + open_len + close_rel;
+    if text.as_bytes().get(close + 1) != Some(&b'(') {
+        return None;
+    }
+    let end_rel = text[close + 2..].find(')')?;
+    let end = close + 2 + end_rel;
+    let label = text[start + open_len..close].to_string();
+    let raw_url = text[close + 2..end].trim();
+    let url = if let Some(inner) = raw_url.strip_prefix('<') {
+        inner.split_once('>').map(|(u, _)| u).unwrap_or(raw_url)
+    } else {
+        raw_url.split_whitespace().next().unwrap_or("")
+    };
+    let id = upload_id_from_reference(url)?;
+    let content_type = crate::routes::media::inline_media_content_type(Path::new(&id))?;
+    inline_media_kind(content_type)?;
+    Some((end + 1 - start, id, label, url.to_string()))
+}
+
+fn try_parse_raw_media_tag(text: &str, start: usize) -> Option<(usize, String, String, String)> {
+    let rest = &text[start..];
+    if !rest.starts_with('<') {
+        return None;
+    }
+    let lower = rest.to_ascii_lowercase();
+    let (tag, close_tag) = if lower.starts_with("<video")
+        && lower
+            .as_bytes()
+            .get(6)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+    {
+        ("video", "</video>")
+    } else if lower.starts_with("<audio")
+        && lower
+            .as_bytes()
+            .get(6)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+    {
+        ("audio", "</audio>")
+    } else if lower.starts_with("<img")
+        && lower
+            .as_bytes()
+            .get(4)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+    {
+        ("img", "")
+    } else {
+        return None;
+    };
+    let open_end = rest.find('>')?;
+    let open_tag = &rest[..=open_end];
+    let src_idx = open_tag.find("src=")?;
+    let after_src = &open_tag[src_idx + 4..];
+    let (quote, raw_src) = if let Some(rest) = after_src.strip_prefix('"') {
+        ('"', rest.split_once('"').map(|(v, _)| v)?)
+    } else if let Some(rest) = after_src.strip_prefix('\'') {
+        ('\'', rest.split_once('\'').map(|(v, _)| v)?)
+    } else {
+        (' ', after_src.split_whitespace().next().unwrap_or(""))
+    };
+    let _ = quote;
+    let id = upload_id_from_reference(raw_src)?;
+    let content_type = crate::routes::media::inline_media_content_type(Path::new(&id))?;
+    inline_media_kind(content_type)?;
+    let consumed = if !close_tag.is_empty() {
+        lower[open_end + 1..]
+            .find(close_tag)
+            .map(|idx| open_end + 1 + idx + close_tag.len())
+            .unwrap_or(open_end + 1)
+    } else {
+        open_end + 1
+    };
+    let alt = if tag == "img" {
+        // Keep a simple alt="..." attribute when present.
+        open_tag
+            .find("alt=")
+            .and_then(|idx| {
+                let rest = open_tag[idx + 4..].trim_start_matches([' ', '\t']);
+                rest.strip_prefix('"')
+                    .and_then(|r| r.split_once('"').map(|(v, _)| v.to_string()))
+                    .or_else(|| {
+                        rest.strip_prefix('\'')
+                            .and_then(|r| r.split_once('\'').map(|(v, _)| v.to_string()))
+                    })
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    Some((consumed, id, alt, raw_src.to_string()))
+}
+
+/// Render one message body for the public share page: attachment markers become
+/// media players, Markdown image/link syntax and simple `<img>/<video>/<audio>`
+/// tags pointing at project uploads become native players, and everything else
+/// stays escaped plain text. Returns the rendered HTML and every media id the
+/// text referenced (the media route allows exactly that set).
+fn render_share_text(share_id: &str, text: &str) -> (String, Vec<String>) {
+    let (clean, _) = extract_attachment_lines(text);
+    let mut out = String::with_capacity(clean.len());
+    let mut ids = Vec::new();
+    let mut plain_start = 0usize;
+    let mut i = 0usize;
+    while i < clean.len() {
+        let parsed = if clean[i..].starts_with("![") || clean[i..].starts_with('[') {
+            try_parse_markdown_media(&clean, i)
+        } else if clean[i..].starts_with('<') {
+            try_parse_raw_media_tag(&clean, i).or_else(|| try_parse_markdown_media(&clean, i))
+        } else {
+            None
+        };
+        if let Some((consumed, id, label, _)) = parsed {
+            if let Some((_kind, markup)) = media_markup_for_upload(share_id, &id, &label) {
+                out.push_str(&escape_html(&clean[plain_start..i]));
+                out.push_str(&markup);
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+                i += consumed;
+                plain_start = i;
+                continue;
+            }
+        }
+        i += clean[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    out.push_str(&escape_html(&clean[plain_start..]));
+    (out, ids)
+}
+
+/// Every project-upload id referenced by a shared transcript (turn attachments,
+/// attachment marker lines, or Markdown/HTML media links in either message).
+fn collect_share_media_ids(turns: &[TurnRecord]) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for turn in turns {
+        for attachment in &turn.attachments {
+            ids.insert(attachment.id.clone());
+        }
+        for text in [&turn.user, &turn.assistant] {
+            let (clean, attachments) = extract_attachment_lines(text);
+            for attachment in attachments {
+                ids.insert(attachment.id);
+            }
+            let (_html, media_ids) = render_share_text("000000", &clean);
+            ids.extend(media_ids);
+        }
+    }
+    ids
+}
+
+fn share_upload_size(project_dir: &Path, id: &str) -> u64 {
+    std::fs::metadata(patele_im::transport::project_uploads_dir(project_dir).join(id))
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+}
+
 fn render_share_attachments(share_id: &str, attachments: &[AttachmentRef]) -> String {
     if attachments.is_empty() {
         return String::new();
@@ -665,7 +1006,12 @@ fn render_share_attachments(share_id: &str, attachments: &[AttachmentRef]) -> St
             percent_encode_segment(&attachment.id)
         );
         let name = escape_html(&attachment.name);
-        let size = human_size(attachment.size);
+        let size_bare = human_size(attachment.size);
+        let size = if attachment.size > 0 {
+            format!(" · {size_bare}")
+        } else {
+            String::new()
+        };
         let is_image_ref = attachment.kind == AttachmentRefKind::Image;
         let content_type = crate::routes::media::inline_media_content_type(Path::new(
             &attachment.id,
@@ -674,32 +1020,57 @@ fn render_share_attachments(share_id: &str, attachments: &[AttachmentRef]) -> St
         match content_type {
             Some(ct) if ct.starts_with("image/") || is_image_ref => {
                 out.push_str(&format!(
-                    "<figure class=\"att\"><figcaption>{name} · {size}</figcaption>\
+                    "<figure class=\"att\"><figcaption>{name}{size}</figcaption>\
                      <a class=\"att-image\" href=\"{url}\" target=\"_blank\" rel=\"noopener\">\
                      <img loading=\"lazy\" src=\"{url}\" alt=\"{name}\"></a></figure>"
                 ));
             }
             Some(ct) if ct.starts_with("audio/") => {
                 out.push_str(&format!(
-                    "<figure class=\"att\"><figcaption>{name} · {size}</figcaption>\
+                    "<figure class=\"att\"><figcaption>{name}{size}</figcaption>\
                      <audio controls preload=\"metadata\" src=\"{url}\"></audio></figure>"
                 ));
             }
             Some(ct) if ct.starts_with("video/") => {
                 out.push_str(&format!(
-                    "<figure class=\"att\"><figcaption>{name} · {size}</figcaption>\
+                    "<figure class=\"att\"><figcaption>{name}{size}</figcaption>\
                      <video controls playsinline preload=\"metadata\" src=\"{url}\"></video></figure>"
                 ));
             }
             _ => {
                 out.push_str(&format!(
-                    "<a class=\"att-file\" href=\"{url}\" download=\"{name}\">📎 {name} <span>{size}</span></a>"
+                    "<a class=\"att-file\" href=\"{url}\" download=\"{name}\">📎 {name} <span>{size_bare}</span></a>"
                 ));
             }
         }
     }
     out.push_str("</div>");
     out
+}
+
+struct RenderedShareMessage {
+    html: String,
+    attachments: Vec<AttachmentRef>,
+}
+
+fn render_share_message(record: &ShareRecord, text: &str) -> RenderedShareMessage {
+    let (clean, mut attachments) = extract_attachment_lines(text);
+    for attachment in &mut attachments {
+        attachment.size = share_upload_size(Path::new(&record.project_dir), &attachment.id);
+    }
+    let (html, _media_ids) = render_share_text(&record.id, &clean);
+    RenderedShareMessage { html, attachments }
+}
+
+fn merge_share_attachments(
+    base: Vec<AttachmentRef>,
+    extra: Vec<AttachmentRef>,
+) -> Vec<AttachmentRef> {
+    let mut seen = HashSet::new();
+    base.into_iter()
+        .chain(extra)
+        .filter(|attachment| seen.insert(attachment.id.clone()))
+        .collect()
 }
 
 /// Render the shared page for one chat. Pure (registry record + turns in,
@@ -710,24 +1081,28 @@ pub fn render_share_page(record: &ShareRecord, turns: &[TurnRecord]) -> String {
     let mut messages = String::new();
     let mut count = 0usize;
     for turn in turns {
-        let user = turn.user.trim();
-        if !user.is_empty() {
-            messages.push_str(
-                "<article class=\"msg user\"><div class=\"who\">你</div><div class=\"body\">",
-            );
-            messages.push_str(&escape_html(user));
-            messages.push_str("</div></article>\n");
-            count += 1;
-        }
-        let assistant = turn.assistant.trim();
-        if !assistant.is_empty() || !turn.attachments.is_empty() {
-            messages.push_str("<article class=\"msg assistant\"><div class=\"who\">助手</div>");
-            if !assistant.is_empty() {
+        let user = render_share_message(record, turn.user.trim());
+        if !user.html.is_empty() || !user.attachments.is_empty() {
+            messages.push_str("<article class=\"msg user\"><div class=\"who\">你</div>");
+            if !user.html.is_empty() {
                 messages.push_str("<div class=\"body\">");
-                messages.push_str(&escape_html(assistant));
+                messages.push_str(&user.html);
                 messages.push_str("</div>");
             }
-            messages.push_str(&render_share_attachments(&record.id, &turn.attachments));
+            messages.push_str(&render_share_attachments(&record.id, &user.attachments));
+            messages.push_str("</article>\n");
+            count += 1;
+        }
+        let assistant = render_share_message(record, turn.assistant.trim());
+        let attachments = merge_share_attachments(turn.attachments.clone(), assistant.attachments);
+        if !assistant.html.is_empty() || !attachments.is_empty() {
+            messages.push_str("<article class=\"msg assistant\"><div class=\"who\">助手</div>");
+            if !assistant.html.is_empty() {
+                messages.push_str("<div class=\"body\">");
+                messages.push_str(&assistant.html);
+                messages.push_str("</div>");
+            }
+            messages.push_str(&render_share_attachments(&record.id, &attachments));
             messages.push_str("</article>\n");
             count += 1;
         }
@@ -953,6 +1328,56 @@ mod tests {
         assert!(html.contains("1 条消息"));
         assert!(html.contains("src=\"/share/ab23cd/media/clip%20a%26b.mp4\""));
         assert!(!html.contains("clip a&b.mp4\"></video>"));
+    }
+
+    #[test]
+    fn rendered_page_inlines_user_attachments_markdown_and_raw_media() {
+        let mut t = turn(
+            "看看这个视频和图片\n\n[attachment file_path=\"/home/u/project/.patele/uploads/1780-clip.mp4\"]\n[attachment image_path=\"/home/u/project/.patele/uploads/1781-photo.png\"]",
+            "视频：[演示](/api/v1/projects/demo/uploads/1780-clip.mp4)\n\n语音：[语音](/api/v1/projects/demo/uploads/1782-voice.mp3)\n\n![配图](/api/v1/projects/demo/uploads/1781-photo.png)\n\n<video src=\"/api/v1/projects/demo/uploads/1783-raw.webm\"></video>",
+        );
+        t.attachments = Vec::new();
+        let turns = [t];
+        let html = render_share_page(&record(), &turns);
+        assert!(html.contains("看看这个视频和图片"));
+        assert!(html.contains("<video controls playsinline preload=\"metadata\" src=\"/share/ab23cd/media/1780-clip.mp4\">"));
+        assert!(html.contains(
+            "<img loading=\"lazy\" src=\"/share/ab23cd/media/1781-photo.png\" alt=\"配图\">"
+        ));
+        assert!(html.contains(
+            "<audio controls preload=\"metadata\" src=\"/share/ab23cd/media/1782-voice.mp3\">"
+        ));
+        assert!(html.contains("<video controls playsinline preload=\"metadata\" src=\"/share/ab23cd/media/1783-raw.webm\">"));
+        assert!(html.contains("演示") && html.contains("语音"));
+        assert!(!html.contains("[attachment "));
+        assert!(!html.contains("/home/u/project"));
+        assert!(!html.contains("/api/v1/projects/demo/uploads"));
+        let ids = collect_share_media_ids(&turns);
+        for id in [
+            "1780-clip.mp4",
+            "1781-photo.png",
+            "1782-voice.mp3",
+            "1783-raw.webm",
+        ] {
+            assert!(
+                ids.contains(id),
+                "missing referenced media id {id}: {ids:?}"
+            );
+        }
+        assert!(!ids.contains("secret.png"));
+    }
+
+    #[test]
+    fn unsafe_or_external_media_markup_stays_text() {
+        let t = turn(
+            "",
+            "[external](https://evil.example/clip.mp4) [js](javascript:alert(1))\n\n<video src=\"javascript:alert(1)\"></video>",
+        );
+        let html = render_share_page(&record(), &[t]);
+        assert!(!html.contains("<video "));
+        assert!(!html.contains("src=\"javascript"));
+        assert!(html.contains("https://evil.example/clip.mp4"));
+        assert!(collect_share_media_ids(&[turn("", "")]).is_empty());
     }
 
     #[test]

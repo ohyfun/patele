@@ -92,3 +92,42 @@ describe("chat markdown tables", () => {
     expect(rendered.match(/cockpit-table-wrap/g)).toHaveLength(1);
   });
 });
+
+// @vitest-environment jsdom
+
+describe("chat markdown multimedia", () => {
+  const mp4 = "/api/v1/projects/demo/uploads/1780-clip.mp4";
+  const mp3 = "/api/v1/projects/demo/uploads/1781-voice.mp3";
+  const png = "/api/v1/projects/demo/uploads/1782-shot.png";
+
+  it("turns project-upload links and markdown images into native players", () => {
+    const rendered = renderMarkdown([
+      `[演示视频](${mp4})`,
+      `[语音](${mp3})`,
+      `![配图](${png})`,
+      `![误当图片的视频](${mp4})`,
+    ].join("\n\n"));
+    expect(rendered).toContain('data-testid="markdown-video"');
+    expect(rendered).toMatch(/<video[^>]*controls/);
+    expect(rendered).toContain(`src="${mp4}"`);
+    expect(rendered).toContain('data-testid="markdown-audio"');
+    expect(rendered).toMatch(/<audio[^>]*controls/);
+    expect(rendered).toContain(`src="${mp3}"`);
+    expect(rendered).toContain('data-testid="markdown-image"');
+    expect(rendered).toContain(`<img src="${png}" alt="配图"`);
+    expect(rendered).not.toContain(`<img src="${mp4}"`);
+  });
+
+  it("keeps non-upload media links as ordinary links and sanitizes raw players", () => {
+    const rendered = renderMarkdown([
+      "[external](https://example.test/clip.mp4)",
+      `<video src="${mp4}" onerror="alert(1)"></video>`,
+      `<audio src="javascript:alert(1)"></audio>`,
+    ].join("\n\n"));
+    expect(rendered).toContain('href="https://example.test/clip.mp4"');
+    expect(rendered).toContain(`<video src="${mp4}"`);
+    expect(rendered).toContain("controls");
+    expect(rendered).not.toContain("onerror");
+    expect(rendered).not.toContain("javascript:");
+  });
+});
