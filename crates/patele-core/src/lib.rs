@@ -201,7 +201,8 @@ pub use inbox::{
     LATEST_SCHEMA_VERSION,
 };
 pub use migration::{
-    detect_legacy_home, migrate_legacy_home, migrate_v041_to_v042, migrate_workflow_to_patele_dir,
+    adopt_legacy_project_state, detect_legacy_home, migrate_legacy_home,
+    migrate_legacy_project_states, migrate_v041_to_v042, migrate_workflow_to_patele_dir,
     render_migration_report, render_workflow_migration_report, scan_removed_config_fields,
     LegacyHomeMigrationReport, MigrationReport as V042MigrationReport, RemovedFieldHit,
     WorkflowMigrationAction, WorkflowMigrationReport,

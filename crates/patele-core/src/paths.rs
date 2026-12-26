@@ -264,7 +264,15 @@ impl PatelePaths {
     }
 
     pub fn project_state(&self, slug: &str) -> PathBuf {
-        self.project_patele_dir(slug).join("state.json")
+        let state = self.project_patele_dir(slug).join("state.json");
+        if !state.exists() {
+            // Pre-rename projects kept state in `<project>/.patelebot/`.
+            // Adopt it lazily so every existing caller (project list, ACL,
+            // files API, uploads) sees the canonical state without requiring
+            // an explicit migration step. No-op when no legacy file exists.
+            let _ = crate::migration::adopt_legacy_project_state(&self.project_dir(slug));
+        }
+        state
     }
 
     pub fn progress_jsonl_for_context(&self, context: &ProjectSessionContext) -> PathBuf {

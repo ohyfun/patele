@@ -584,3 +584,85 @@ async fn files_dir_query_lists_subdirectories_and_enforces_containment() {
         assert_eq!(resp.status(), 403);
     }
 }
+
+/// Regression: a project created before the patele rename only has
+/// `.patelebot/state.json`. Project listing/ACL/files read `.patele/state.json`,
+/// so the Files view used to 404 with "Project not found". The canonical path
+/// resolver adopts the legacy state lazily (and daemon start migrates all).
+#[tokio::test]
+async fn legacy_patelebot_project_state_is_adopted_for_files_and_project_listing() {
+    let tmp = TempDir::new().unwrap();
+    let paths = PatelePaths {
+        root: tmp.path().join("home"),
+        projects_root: tmp.path().join("projects"),
+    };
+    let project_dir = tmp.path().join("workspace").join("pitest");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(project_dir.join("hello.txt"), "hello").unwrap();
+    let legacy_state = project_dir.join(".patelebot").join("state.json");
+    ProjectState::initial("pitest".to_string())
+        .save(&legacy_state)
+        .unwrap();
+    patele_core::config::upsert_project(
+        &paths.root,
+        patele_core::config::ProjectEntry {
+            slug: "pitest".into(),
+            path: project_dir.clone(),
+            host: patele_core::LOCAL_HOST.to_string(),
+            remote_slug: None,
+            remote_path: None,
+            team: "dev".into(),
+            installed_at: chrono::Utc::now(),
+        },
+    )
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router_with_state(AppState::with_auth(paths.clone(), AuthState::disabled()));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let files = client
+        .get(format!("http://{addr}/api/v1/projects/pitest/files"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        files.status(),
+        200,
+        "Files endpoint must work after adoption"
+    );
+    let body: Value = files.json().await.unwrap();
+    assert!(
+        body["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "hello.txt"),
+        "{body}"
+    );
+    assert!(
+        project_dir.join(".patele").join("state.json").is_file(),
+        "canonical state.json is materialized"
+    );
+    assert!(legacy_state.is_file(), "legacy state is left untouched");
+
+    let rows: Value = client
+        .get(format!("http://{addr}/api/v1/projects"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pitest = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "pitest")
+        .unwrap_or_else(|| panic!("pitest must be listed after adoption: {rows}"));
+    assert_eq!(pitest["broken"], false, "{pitest}");
+}

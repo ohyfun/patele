@@ -172,7 +172,7 @@ pub fn collect_projects(paths: &PatelePaths) -> Result<Vec<ProjectSummary>> {
         crate::config::PateleConfig::default()
     });
     for entry in &cfg.projects {
-        let state_path = entry.path.join(".patele").join("state.json");
+        let state_path = paths.project_state(&entry.slug);
         if !state_path.exists() {
             tracing::warn!(
                 slug = %entry.slug,

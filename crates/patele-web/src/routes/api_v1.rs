@@ -342,7 +342,7 @@ fn build_projects(
                 }
                 // Only genuinely-orphaned entries (no state.json) — a healthy
                 // project would already be in `rows` (admin sees all).
-                if entry.path.join(".patele").join("state.json").exists() {
+                if app.paths.project_state(&entry.slug).exists() {
                     continue;
                 }
                 rows.push(DashboardRow {

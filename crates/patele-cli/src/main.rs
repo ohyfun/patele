@@ -1552,6 +1552,18 @@ fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
     if let Err(err) = patele_core::ensure_patele_home(&paths) {
         tracing::warn!(error = %err, "could not ensure ~/.patele/ home at daemon start; sessions may hit a missing hook.sh until `patele doctor --install-hooks`");
     }
+    match patele_core::migrate_legacy_project_states(&paths) {
+        Ok(migrated) if !migrated.is_empty() => {
+            tracing::info!(
+                count = migrated.len(),
+                "adopted legacy .patelebot state.json for pre-rename projects"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "could not adopt legacy project state at daemon start");
+        }
+    }
 
     // Record the MCP URL this daemon's own web bind implies so every client
     // that dials the daemon's HTTP `/mcp` surface targets the port we actually

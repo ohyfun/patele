@@ -20,7 +20,8 @@
 //! Returns a [`MigrationReport`] describing what was changed so the
 //! `patele doctor` callsite can print a human-readable summary.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -455,6 +456,80 @@ mod tests {
         // No config.yaml should have been written (nothing to write).
         assert!(!config::config_path(&p.root).exists());
     }
+}
+
+// -- Legacy per-project `.patelebot` directory -----------------------------
+
+/// Directory name of the pre-rename per-project metadata dir.
+pub const LEGACY_PROJECT_DIR: &str = ".patelebot";
+
+/// Adopt a pre-rename `<project>/.patelebot/state.json` into the canonical
+/// `<project>/.patele/state.json` when the canonical state is missing.
+///
+/// The project rename moved new writes to `.patele/`, but existing project
+/// directories created by the old binary only have `.patelebot/state.json`.
+/// Project listing, ACL checks and `/api/v1/projects/{slug}/files` all read the
+/// canonical path, so an unmigrated project showed up as broken and its Files
+/// view returned 404 "Project not found". Idempotent and non-destructive: the
+/// legacy file is left in place, an existing canonical file is never touched,
+/// and a missing legacy file is a no-op.
+pub fn adopt_legacy_project_state(project_dir: &Path) -> Result<bool> {
+    let legacy = project_dir.join(LEGACY_PROJECT_DIR).join("state.json");
+    let target = project_dir.join(".patele").join("state.json");
+    if target.exists() || !legacy.is_file() {
+        return Ok(false);
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = target.with_file_name(format!(".state.json.migrate-{}-{seq}", std::process::id()));
+    std::fs::copy(&legacy, &tmp)
+        .with_context(|| format!("copy {} -> {}", legacy.display(), tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        // A concurrent caller may have won the race; an existing canonical
+        // state is a successful adoption.
+        if target.is_file() {
+            return Ok(false);
+        }
+        return Err(err)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), target.display()));
+    }
+    Ok(true)
+}
+
+/// Adopt legacy project state for every registered project and every direct
+/// child of `projects_root`. Called at daemon startup; returns the migrated
+/// project directories so the caller can log/count them.
+pub fn migrate_legacy_project_states(paths: &PatelePaths) -> Result<Vec<PathBuf>> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    if let Ok(cfg) = config::load(&paths.root) {
+        for entry in cfg.projects {
+            if seen.insert(entry.path.clone()) {
+                dirs.push(entry.path);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&paths.projects_root) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                let path = entry.path();
+                if seen.insert(path.clone()) {
+                    dirs.push(path);
+                }
+            }
+        }
+    }
+    let mut migrated = Vec::new();
+    for dir in dirs {
+        if adopt_legacy_project_state(&dir)? {
+            migrated.push(dir);
+        }
+    }
+    Ok(migrated)
 }
 
 // -- Legacy home (`~/.ccteam`) detection and migration --------------------
