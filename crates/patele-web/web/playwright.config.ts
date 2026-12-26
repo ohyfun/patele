@@ -17,6 +17,10 @@ export default defineConfig({
     baseURL: `http://127.0.0.1:${previewPort}`,
     headless: true,
     screenshot: "only-on-failure",
+    // Local/system browser escape hatch (CI keeps Playwright's managed build).
+    launchOptions: process.env.PATELE_PLAYWRIGHT_CHROMIUM
+      ? { executablePath: process.env.PATELE_PLAYWRIGHT_CHROMIUM }
+      : undefined,
   },
   webServer: {
     // Direct binary path (not `npx vite preview`) — portable to hosts with no

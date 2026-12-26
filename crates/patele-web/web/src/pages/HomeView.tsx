@@ -24,6 +24,7 @@ import { useVendorCatalog, vendorCatalogStore } from "../hooks/useVendorCatalog"
 import { projectsStore } from "../hooks/useProjectsStore";
 import type { TurnAttachment } from "../lib/attachmentsApi";
 import { VendorChip } from "../components/VendorChip";
+import { CcLogo } from "../components/Logo";
 import { toastBus } from "../lib/toastBus";
 import { makeT, tNewWorkspaceLabel, tRemoteProjectPath, type Lang } from "../lib/i18n";
 import {
@@ -489,7 +490,12 @@ export default function HomeView({
     <section className="view active home-view" data-testid="home-view">
       <div className="home-inner fade-in">
         <div className="home-title">
-          <h1>{t("homeTitle")}</h1>
+          <div className="home-greeting">
+            <span className="home-logo" aria-hidden="true">
+              <CcLogo className="home-logo-mark" />
+            </span>
+            <h1>{t("homeTitle")}</h1>
+          </div>
           <p>{t("homeSub")}</p>
         </div>
 
