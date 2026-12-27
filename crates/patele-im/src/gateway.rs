@@ -19732,7 +19732,19 @@ impl Gateway {
         vendor: AgentVendor,
         deadline: GatewayDeadline,
     ) -> Result<VendorSwitch> {
-        if !patele_harness::vendor_available(vendor) {
+        // Honor a gateway-local availability snapshot when present (tests /
+        // embedded callers); otherwise probe the host PATH.
+        let availability_override = {
+            let guard = deadline.lock(&gateway).await?;
+            guard.local_vendor_availability_override().and_then(|rows| {
+                rows.into_iter()
+                    .find(|row| row.vendor == vendor.wire_name())
+                    .map(|row| row.installed)
+            })
+        };
+        let available =
+            availability_override.unwrap_or_else(|| patele_harness::vendor_available(vendor));
+        if !available {
             anyhow::bail!(
                 "backend `{}` is not installed on this machine",
                 vendor.wire_name()

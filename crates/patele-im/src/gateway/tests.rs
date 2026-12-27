@@ -22622,6 +22622,19 @@ async fn web_default_model_and_existing_session_backend_switch() {
     );
 
     // Live session switches backend Pi → PiBolt, preserving sid + model.
+    // Stub vendor availability so the test does not depend on pi-bolt being
+    // installed on the host running the suite.
+    gateway.set_local_vendor_availability_for_tests(
+        patele_core::AGENT_PROBE_SPECS
+            .iter()
+            .map(|spec| patele_core::VendorAvailability {
+                vendor: spec.vendor,
+                harness_id: spec.harness_id,
+                installed: true,
+                version: Some("test stub".into()),
+            })
+            .collect(),
+    );
     let gateway = Arc::new(tokio::sync::Mutex::new(gateway));
     let switched = Gateway::set_session_vendor_shared(
         Arc::clone(&gateway),
