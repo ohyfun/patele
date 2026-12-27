@@ -51,9 +51,23 @@ jobs:
       - name: Pre-install and build web SPA
         working-directory: crates/patele-web/web
         run: npm ci --no-audit --no-fund --include=optional && npm run build
-      - run: cargo test --workspace --exclude patele-web --lib --bins --locked
+      - name: Run deterministic baseline tests
+        shell: bash
         env:
           PATELE_WEB_PREBUILT: "1"
+          RUST_BACKTRACE: "1"
+        run: |
+          set +e
+          cargo test --workspace --exclude patele-web --lib --bins --locked --no-fail-fast > test.log 2>&1
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            grep -nE "FAILED|panicked at|^error|test result: FAILED" test.log | tail -40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -120 test.log
+            exit "$rc"
+          fi
+          tail -40 test.log
 
   # The rmux real-daemon smoke (ubuntu + macOS matrix) used to run here.
   # The `terminal` protocol (tmux/rmux/PTY) is in maintenance-only mode and
