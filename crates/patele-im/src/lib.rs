@@ -62,6 +62,7 @@ pub mod progress;
 pub mod progress_projection;
 pub mod rate_limit;
 // v0.8.24 Track D — multi-host remote spawn gate + satellite proxy seam.
+pub mod cron;
 pub mod remote_host;
 pub mod router;
 pub mod sanitize;

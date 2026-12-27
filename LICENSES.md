@@ -62,42 +62,18 @@ software, including binary forms; it forbids sale of the font as a
 standalone product. Derivative works of the font (which patele does
 not produce) must use a Reserved Font Name distinct from the original.
 
-## JavaScript
+## JavaScript / Web assets
 
-### htmx
+### Scalar API Reference standalone bundle
 
-- **Vendored at**: `crates/patele-web/assets/htmx.min.js`
-- **Used by**: V0.3 M5.1 — read-only web dashboard. Baked into the
-  `patele` binary via `include_bytes!`; served by `GET /assets/htmx.min.js`
-  so the web UI is self-contained (no npm / Vite / external CDN).
-- **Upstream**: <https://htmx.org>
-- **Version vendored**: 2.0.4
-- **License**: [BSD 2-Clause "Simplified" License](https://github.com/bigskysoftware/htmx/blob/master/LICENSE)
-- **Copyright**: Copyright (c) 2020, Big Sky Software
+- **Vendored at**: `crates/patele-web/assets/scalar-standalone.js`
+- **Used by**: `/api/docs` interactive OpenAPI reference (served by the embedded web layer).
+- **Upstream**: <https://github.com/scalar/scalar>
+- **License**: MIT License (see the header notice inside the vendored file).
 
-### htmx-ext-sse
+### Web fonts (self-hosted)
 
-- **Vendored at**: `crates/patele-web/assets/htmx-ext-sse.js`
-- **Used by**: V0.3 M5.2 — Server-Sent Events extension for htmx.
-  Loaded by `GET /assets/htmx-ext-sse.js` after the htmx core lib so
-  the SSE extension can register its handlers. Powers the live event
-  feed on the dashboard / project detail pages.
-- **Upstream**: <https://github.com/bigskysoftware/htmx-extensions/tree/main/src/sse>
-- **Version vendored**: 2.2.2
-- **License**: [BSD 2-Clause "Simplified" License](https://github.com/bigskysoftware/htmx-extensions/blob/main/LICENSE)
-- **Copyright**: Copyright (c) 2020, Big Sky Software
+- **Vendored at**: `crates/patele-web/web/public/fonts/` (`Outfit-Variable.woff2`, `IBMPlexMono-*.woff2`)
+- **Upstream**: Outfit (Google Fonts / Rodrigo Fuenzalida) and IBM Plex Mono (IBM), both under the SIL Open Font License 1.1.
 
-### @xterm/xterm
-
-- **Vendored at**: `crates/patele-web/assets/xterm.js` and
-  `crates/patele-web/assets/xterm.css`
-- **Used by**: V0.3 pane snapshot rendering. The web UI fetches raw
-  ANSI bytes from `GET /api/<slug>/pane-snapshot.ansi` and renders them
-  client-side with xterm.js, while keeping the legacy PNG screenshot
-  endpoint as a fallback.
-- **Upstream**: <https://xtermjs.org/>
-- **Version vendored**: 6.0.0
-- **License**: [MIT License](https://github.com/xtermjs/xterm.js/blob/master/LICENSE)
-- **Copyright**: Copyright (c) 2017-2019, The xterm.js authors;
-  Copyright (c) 2014-2016, SourceLair Private Company;
-  Copyright (c) 2012-2013, Christopher Jeffrey
+Portions of the web console are derived from Agent of Empires (MIT) — see `crates/patele-web/web/LICENSE.aoe-mit` and `crates/patele-web/web/NOTICE`.

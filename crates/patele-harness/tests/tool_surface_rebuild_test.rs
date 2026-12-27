@@ -49,7 +49,10 @@ fn assert_states_a_reason(outcome: ToolSurfaceRebuild, vendor: &str) {
 
 #[tokio::test]
 async fn pi_states_that_its_bridge_env_is_fixed_at_spawn() {
-    let adapter = PiRpcAdapter::new(Arc::new(|_: &std::path::Path, _: &str| Ok(None)));
+    let adapter = PiRpcAdapter::new(
+        AgentVendor::Pi,
+        Arc::new(|_: &std::path::Path, _: &str| Ok(None)),
+    );
     let outcome = adapter
         .rebuild_tool_surface(&handle(AgentVendor::Pi))
         .await

@@ -69,10 +69,26 @@ fn preview_kind(path: &FsPath) -> Option<PreviewKind> {
 
 struct PreviewGrant {
     slug: String,
+    /// The browsable root the preview path is resolved against (project dir,
+    /// or the console cwd at mint time).
+    root: PathBuf,
     directory: PathBuf,
     kind: PreviewKind,
     identity: Identity,
     expires: Instant,
+}
+
+/// Registry namespace for a preview scope: project slugs and the Settings
+/// console can never share a key (a project literally named `console` would
+/// otherwise collide with the admin console's grants and orphans).
+pub(crate) const CONSOLE_PREVIEW_SCOPE: &str = "console";
+
+fn registry_scope_key(scope: &str) -> String {
+    if scope == CONSOLE_PREVIEW_SCOPE {
+        "console:".to_string()
+    } else {
+        format!("project:{scope}")
+    }
 }
 
 #[derive(Default)]
@@ -83,6 +99,7 @@ impl PreviewRegistry {
         &self,
         slug: String,
         identity: Identity,
+        root: PathBuf,
         directory: PathBuf,
         kind: PreviewKind,
     ) -> Result<String, StatusCode> {
@@ -94,10 +111,12 @@ impl PreviewRegistry {
         let mut random = [0u8; 24];
         rand::thread_rng().fill_bytes(&mut random);
         let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let scope_key = registry_scope_key(&slug);
         grants.insert(
             token.clone(),
             PreviewGrant {
-                slug,
+                slug: scope_key,
+                root,
                 directory,
                 kind,
                 identity,
@@ -108,9 +127,10 @@ impl PreviewRegistry {
     }
 
     pub(crate) fn principal(&self, slug: &str, token: &str) -> Option<Identity> {
+        let key = registry_scope_key(slug);
         let grants = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let grant = grants.get(token)?;
-        (grant.slug == slug && grant.expires > Instant::now()).then(|| grant.identity.clone())
+        (grant.slug == key && grant.expires > Instant::now()).then(|| grant.identity.clone())
     }
 
     /// Resolve a preview ticket, requiring the caller to be the account that
@@ -121,11 +141,12 @@ impl PreviewRegistry {
         slug: &str,
         token: &str,
         identity: &Identity,
-    ) -> Option<(PathBuf, PreviewKind)> {
+    ) -> Option<(PathBuf, PathBuf, PreviewKind)> {
+        let key = registry_scope_key(slug);
         let grants = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let grant = grants.get(token)?;
-        (grant.slug == slug && grant.identity == *identity && grant.expires > Instant::now())
-            .then(|| (grant.directory.clone(), grant.kind))
+        (grant.slug == key && grant.identity == *identity && grant.expires > Instant::now())
+            .then(|| (grant.root.clone(), grant.directory.clone(), grant.kind))
     }
 }
 
@@ -136,14 +157,18 @@ pub(crate) fn preview_ticket_path(method: &Method, path: &str) -> Option<(String
     if !matches!(*method, Method::GET | Method::HEAD) {
         return None;
     }
-    let rest = path.strip_prefix("/api/v1/projects/")?;
-    let (slug, rest) = rest.split_once('/')?;
-    let rest = rest.strip_prefix("files/preview/")?;
+    let (slug, rest) = if let Some(rest) = path.strip_prefix("/api/v1/projects/") {
+        let (slug, rest) = rest.split_once('/')?;
+        (slug.to_string(), rest.strip_prefix("files/preview/")?)
+    } else {
+        let rest = path.strip_prefix("/api/v1/console/files/preview/")?;
+        ("console".to_string(), rest)
+    };
     let (ticket, tail) = rest.split_once('/')?;
     if slug.is_empty() || ticket.is_empty() || tail.is_empty() {
         return None;
     }
-    Some((slug.to_string(), ticket.to_string()))
+    Some((slug, ticket.to_string()))
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -161,12 +186,12 @@ pub struct FileTree {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct FilesQuery {
     #[serde(default)]
-    dir: Option<String>,
+    pub(crate) dir: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct FileQuery {
-    path: String,
+    pub(crate) path: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -193,6 +218,9 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
 }
 
 fn private_component(name: &str) -> bool {
+    if name.starts_with(".patele-upload-") {
+        return true;
+    }
     let name = name.to_ascii_lowercase();
     matches!(
         name.as_str(),
@@ -543,7 +571,9 @@ fn walk_bounded(
 /// set for non-git repos or timeouts so browsing never stalls.
 async fn git_ignored_top_dirs(root: &FsPath, dir_names: &[String]) -> HashSet<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    if dir_names.is_empty() {
+    if dir_names.is_empty() || !root.join(".git").exists() {
+        // Outside a repository `git` would still be spawned and exit non-zero:
+        // skip the process entirely for plain directories.
         return HashSet::new();
     }
     let mut input = Vec::new();
@@ -593,6 +623,9 @@ async fn git_ignored_top_dirs(root: &FsPath, dir_names: &[String]) -> HashSet<St
 
 async fn git_status(root: &FsPath) -> HashMap<String, String> {
     use tokio::io::AsyncReadExt;
+    if !root.join(".git").exists() {
+        return HashMap::new();
+    }
     let mut command = tokio::process::Command::new("git");
     command
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
@@ -690,45 +723,51 @@ pub(crate) async fn handle_files(
         Ok(p) => p,
         Err((s, message)) => return error(s, message),
     };
-    let requested_dir = match normalize_dir_query(query.dir.as_deref()) {
-        Ok(dir) => dir,
-        Err(status) => return error(status, "Directory is outside the browsable project"),
-    };
+    match file_tree_for(&root, query.dir.as_deref()).await {
+        Ok(tree) => Json(tree).into_response(),
+        Err((status, message)) => error(status, message),
+    }
+}
+
+/// Generic bounded file tree for any canonical browsable root (project dir or
+/// the console's current working directory).
+pub(crate) async fn file_tree_for(
+    root: &FsPath,
+    requested_dir: Option<&str>,
+) -> Result<FileTree, (StatusCode, &'static str)> {
+    let requested_dir = normalize_dir_query(requested_dir)
+        .map_err(|status| (status, "Directory is outside the browsable project"))?;
     if let Some(dir) = requested_dir {
-        let resolved = match resolve(&root, &dir) {
-            Ok(p) => p,
-            Err(status) => {
-                return error(
-                    status,
-                    "Directory is unavailable or outside the browsable project",
-                );
-            }
-        };
+        let resolved = resolve(root, &dir).map_err(|status| {
+            (
+                status,
+                "Directory is unavailable or outside the browsable project",
+            )
+        })?;
         if !std::fs::metadata(&resolved).is_ok_and(|meta| meta.is_dir()) {
-            return error(StatusCode::NOT_FOUND, "Directory not found");
+            return Err((StatusCode::NOT_FOUND, "Directory not found"));
         }
-        let walk_root = root.clone();
+        let walk_root = root.to_path_buf();
         let result = tokio::task::spawn_blocking(move || {
             walk_bounded(&walk_root, &resolved, &HashSet::new(), WalkBudget::SUBDIR)
         })
         .await;
         return match result {
-            Ok(Ok(walked)) => Json(FileTree {
+            Ok(Ok(walked)) => Ok(FileTree {
                 root: root.to_string_lossy().into_owned(),
                 paths: walked.paths,
                 truncated: walked.truncated,
                 unloaded_dirs: walked.unloaded_dirs,
                 git_status: HashMap::new(),
-            })
-            .into_response(),
-            _ => error(
+            }),
+            _ => Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Could not list project files",
-            ),
+            )),
         };
     }
 
-    let root_for_walk = root.clone();
+    let root_for_walk = root.to_path_buf();
     let walk_task = async move {
         let top_root = root_for_walk.clone();
         let top_dirs = tokio::task::spawn_blocking(move || {
@@ -751,20 +790,19 @@ pub(crate) async fn handle_files(
         })
         .await
     };
-    let (walk_res, status) = tokio::join!(walk_task, git_status(&root));
+    let (walk_res, status) = tokio::join!(walk_task, git_status(root));
     match walk_res {
-        Ok(Ok(walked)) => Json(FileTree {
+        Ok(Ok(walked)) => Ok(FileTree {
             root: root.to_string_lossy().into_owned(),
             paths: walked.paths,
             truncated: walked.truncated,
             unloaded_dirs: walked.unloaded_dirs,
             git_status: status,
-        })
-        .into_response(),
-        _ => error(
+        }),
+        _ => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             "Could not list project files",
-        ),
+        )),
     }
 }
 
@@ -779,10 +817,19 @@ pub(crate) async fn handle_file(
         Ok(p) => p,
         Err((s, message)) => return error(s, message),
     };
-    let path = match resolve(&root, &query.path) {
-        Ok(p) => p,
-        Err(s) => return error(s, "File is unavailable or outside the browsable project"),
-    };
+    match file_content_for(&root, &query.path).await {
+        Ok(content) => Json(content).into_response(),
+        Err((s, message)) => error(s, message),
+    }
+}
+
+/// Read one bounded UTF-8/binary file relative to a browsable root.
+pub(crate) async fn file_content_for(
+    root: &FsPath,
+    query_path: &str,
+) -> Result<FileContent, (StatusCode, &'static str)> {
+    let path = resolve(root, query_path)
+        .map_err(|s| (s, "File is unavailable or outside the browsable project"))?;
     let result = tokio::task::spawn_blocking(move || read_bounded(&path, MAX_TEXT)).await;
     match result {
         Ok(Ok(bytes)) => {
@@ -792,16 +839,15 @@ pub(crate) async fn handle_file(
             } else {
                 String::from_utf8(bytes).ok()
             };
-            Json(FileContent {
-                path: query.path,
+            Ok(FileContent {
+                path: query_path.to_string(),
                 size,
                 binary: content.is_none(),
                 content,
             })
-            .into_response()
         }
-        Ok(Err(s)) => error(s, "File is unavailable or exceeds the 2 MiB source limit"),
-        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read file"),
+        Ok(Err(s)) => Err((s, "File is unavailable or exceeds the 2 MiB source limit")),
+        Err(_) => Err((StatusCode::INTERNAL_SERVER_ERROR, "Could not read file")),
     }
 }
 
@@ -818,24 +864,14 @@ pub(crate) async fn handle_mint_preview(
         Ok(p) => p,
         Err((s, message)) => return error(s, message),
     };
-    let path = match resolve(&root, &body.path) {
-        Ok(path) if path.is_file() && preview_kind(&path).is_some() => path,
-        _ => return error(StatusCode::NOT_FOUND, "Preview document not found"),
-    };
-    let kind = preview_kind(&path).expect("preview kind checked above");
-    let directory = path.parent().unwrap_or(&root).to_path_buf();
-    let ticket = match app
-        .file_previews
-        .mint(slug.clone(), identity, directory, kind)
-    {
-        Ok(t) => t,
-        Err(s) => return error(s, "Too many open previews"),
-    };
-    // URL path encoding is required for spaces, #, ?, Unicode, and filenames
-    // that might otherwise escape the capability's project resource route.
-    let encoded = body
-        .path
-        .split('/')
+    match mint_preview_for(&app, &slug, &root, identity, &body.path).await {
+        Ok(link) => Json(link).into_response(),
+        Err((s, message)) => error(s, message),
+    }
+}
+
+fn encode_preview_path(path: &str) -> String {
+    path.split('/')
         .map(|part| {
             part.bytes()
                 .map(|b| {
@@ -848,12 +884,46 @@ pub(crate) async fn handle_mint_preview(
                 .collect::<String>()
         })
         .collect::<Vec<_>>()
-        .join("/");
-    Json(PreviewLink {
-        url: format!("/api/v1/projects/{slug}/files/preview/{ticket}/{encoded}"),
+        .join("/")
+}
+
+/// Mint a one-hour preview capability for a file under a browsable root. The
+/// capability is keyed by `scope_key` (`<slug>` for a project, `"console"`
+/// for the Settings console cwd).
+pub(crate) async fn mint_preview_for(
+    app: &AppState,
+    scope_key: &str,
+    root: &FsPath,
+    identity: Identity,
+    relative: &str,
+) -> Result<PreviewLink, (StatusCode, &'static str)> {
+    let path = resolve(root, relative)
+        .map_err(|_| (StatusCode::NOT_FOUND, "Preview document not found"))?;
+    if !(path.is_file() && preview_kind(&path).is_some()) {
+        return Err((StatusCode::NOT_FOUND, "Preview document not found"));
+    }
+    let kind = preview_kind(&path).expect("preview kind checked above");
+    let directory = path.parent().unwrap_or(root).to_path_buf();
+    let ticket = app
+        .file_previews
+        .mint(
+            scope_key.to_string(),
+            identity,
+            root.to_path_buf(),
+            directory,
+            kind,
+        )
+        .map_err(|s| (s, "Too many open previews"))?;
+    let encoded = encode_preview_path(relative);
+    let prefix = if scope_key == "console" {
+        "/api/v1/console/files/preview".to_string()
+    } else {
+        format!("/api/v1/projects/{scope_key}/files/preview")
+    };
+    Ok(PreviewLink {
+        url: format!("{prefix}/{ticket}/{encoded}"),
         expires_in: PREVIEW_TTL.as_secs(),
     })
-    .into_response()
 }
 
 #[utoipa::path(get, path = "/api/v1/projects/{slug}/files/preview/{ticket}/{*path}", tag = "projects",
@@ -865,16 +935,30 @@ pub(crate) async fn handle_preview(
     Extension(identity): Extension<Identity>,
     headers: HeaderMap,
 ) -> Response {
-    let root = match project_root(&app, &slug) {
-        Ok(p) => p,
-        Err((s, message)) => return error(s, message),
+    // The ticket carries the root it was minted against; resolve against THAT
+    // (not the live project catalog, which could have moved) and let
+    // `serve_preview_for` do the single ticket + path validation.
+    serve_preview_for(&app, &slug, &ticket, &relative, &identity, &headers).await
+}
+
+/// Serve a preview document or one of its sandboxed relative assets from the
+/// root/scope stored in the preview grant.
+pub(crate) async fn serve_preview_for(
+    app: &AppState,
+    scope_key: &str,
+    ticket: &str,
+    relative: &str,
+    identity: &Identity,
+    headers: &HeaderMap,
+) -> Response {
+    let Some((grant_root, directory, grant_kind)) =
+        app.file_previews.scope(scope_key, ticket, identity)
+    else {
+        return error(StatusCode::UNAUTHORIZED, "Preview expired");
     };
-    let path = match resolve(&root, &relative) {
+    let path = match resolve(&grant_root, relative) {
         Ok(p) => p,
         Err(s) => return error(s, "Preview resource unavailable"),
-    };
-    let Some((directory, grant_kind)) = app.file_previews.scope(&slug, &ticket, &identity) else {
-        return error(StatusCode::UNAUTHORIZED, "Preview expired");
     };
     if grant_kind == PreviewKind::Media {
         let content_type = crate::routes::media::inline_media_content_type(&path);
@@ -904,7 +988,7 @@ pub(crate) async fn handle_preview(
         .unwrap_or("")
         .to_ascii_lowercase();
     let markdown = preview_kind(&path) == Some(PreviewKind::Markdown);
-    if !path.starts_with(directory)
+    if !path.starts_with(&directory)
         || (markdown && grant_kind != PreviewKind::Markdown)
         || !(markdown
             || matches!(
@@ -914,7 +998,6 @@ pub(crate) async fn handle_preview(
                     | "css"
                     | "js"
                     | "mjs"
-                    | "json"
                     | "png"
                     | "jpg"
                     | "jpeg"
@@ -995,6 +1078,263 @@ pub(crate) async fn handle_preview(
         HeaderValue::from_static("*"),
     );
     response
+}
+
+/// Upload body cap for file-manager uploads (larger than composer attachments).
+pub(crate) const FILE_UPLOAD_BODY_LIMIT: usize = 100 * 1024 * 1024;
+static FILE_UPLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct UploadNameQuery {
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct UploadedFile {
+    pub name: String,
+    pub path: String,
+    pub size: usize,
+}
+
+fn content_disposition(name: &str) -> String {
+    let ascii: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded: String = name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    format!(
+        "attachment; filename=\"{aci}\"; filename*=UTF-8''{encoded}",
+        aci = if ascii.is_empty() {
+            "download".to_string()
+        } else {
+            ascii
+        }
+    )
+}
+
+/// Stream one safe file from `root` as an attachment download.
+pub(crate) async fn download_file_response(root: &FsPath, relative: &str) -> Response {
+    let path = match resolve(root, relative) {
+        Ok(p) => p,
+        Err(status) => {
+            return error(
+                status,
+                "File is unavailable or outside the browsable directory",
+            )
+        }
+    };
+    let meta = match tokio::fs::metadata(&path).await {
+        Ok(meta) if meta.is_file() => meta,
+        _ => return error(StatusCode::NOT_FOUND, "File not found"),
+    };
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(_) => return error(StatusCode::NOT_FOUND, "File not found"),
+    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download");
+    let stream = tokio_util::io::ReaderStream::new(file);
+    let mut response = Response::new(axum::body::Body::from_stream(stream));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&content_disposition(name))
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+    );
+    if let Ok(value) = HeaderValue::from_str(&meta.len().to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+fn unique_upload_destination(root: &FsPath, base: &str) -> PathBuf {
+    let mut candidate = base.to_string();
+    let mut index = 1usize;
+    loop {
+        let path = root.join(&candidate);
+        if !path.exists() {
+            return path;
+        }
+        let (stem, ext) = match base.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
+                (stem.to_string(), format!(".{ext}"))
+            }
+            _ => (base.to_string(), String::new()),
+        };
+        candidate = format!("{stem}-{index}{ext}");
+        index += 1;
+    }
+}
+
+/// Save an uploaded file into `root` without ever overwriting an existing
+/// file (a collision gets a `-1`/`-2` suffix). Filenames are sanitized and
+/// private/hidden names are rejected, matching what the tree lists.
+pub(crate) async fn save_file_upload(
+    root: &FsPath,
+    requested_name: Option<&str>,
+    body: axum::body::Body,
+) -> Result<UploadedFile, (StatusCode, String)> {
+    let raw = requested_name.unwrap_or("upload.bin");
+    let sanitized = patele_im::transport::sanitize_attachment_name(raw);
+    let base = if sanitized.is_empty() {
+        "upload.bin".to_string()
+    } else {
+        sanitized
+    };
+    if !safe_relative(FsPath::new(&base)) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "file name not allowed (hidden/private or invalid name)".to_string(),
+        ));
+    }
+    let seq = FILE_UPLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = root.join(format!(".patele-upload-{}-{seq}.part", std::process::id()));
+    let size = super::uploads::stream_body_to_file(body, &tmp, FILE_UPLOAD_BODY_LIMIT).await?;
+    // Claim the destination ATOMICALLY: `hard_link` fails with EEXIST instead
+    // of replacing an existing file, so two concurrent uploads of the same
+    // name each land on their own `-1`/`-2` suffix (a bare `exists()` check
+    // followed by `rename` let the second silently clobber the first).
+    let mut candidate = base.clone();
+    let mut index = 1usize;
+    let (dest, name) = loop {
+        let path = root.join(&candidate);
+        match tokio::fs::hard_link(&tmp, &path).await {
+            Ok(()) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("upload.bin")
+                    .to_string();
+                break (path, name);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let (stem, ext) = match base.rsplit_once('.') {
+                    Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
+                        (stem.to_string(), format!(".{ext}"))
+                    }
+                    _ => (base.clone(), String::new()),
+                };
+                candidate = format!("{stem}-{index}{ext}");
+                index += 1;
+                if index > 10_000 {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "too many uploads with the same name".to_string(),
+                    ));
+                }
+            }
+            Err(_) => {
+                // Filesystem without hard links: fall back to the old rename
+                // after a last existence check (best effort).
+                let path = unique_upload_destination(root, &base);
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("upload.bin")
+                    .to_string();
+                if let Err(err) = tokio::fs::rename(&tmp, &path).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("store upload: {err}"),
+                    ));
+                }
+                return Ok(UploadedFile {
+                    name: name.clone(),
+                    path: name,
+                    size: size as usize,
+                });
+            }
+        }
+    };
+    let _ = tokio::fs::remove_file(&tmp).await;
+    let _ = dest;
+    Ok(UploadedFile {
+        name: name.clone(),
+        path: name,
+        size: size as usize,
+    })
+}
+
+/// `GET /api/v1/projects/{slug}/files/download?path=...`
+#[utoipa::path(get, path = "/api/v1/projects/{slug}/files/download", tag = "projects",
+    params(("slug" = String, Path), ("path" = String, Query)),
+    responses(
+        (status = 200, description = "File bytes as an attachment download"),
+        (status = 403, description = "Path is outside the browsable project"),
+        (status = 404, description = "Project or file not found"),
+    ))]
+pub(crate) async fn handle_file_download(
+    State(app): State<AppState>,
+    Path(slug): Path<String>,
+    Query(query): Query<FileQuery>,
+) -> Response {
+    let root = match project_root(&app, &slug) {
+        Ok(p) => p,
+        Err((s, message)) => return error(s, message),
+    };
+    download_file_response(&root, &query.path).await
+}
+
+/// `POST /api/v1/projects/{slug}/files/upload?name=...`
+#[utoipa::path(post, path = "/api/v1/projects/{slug}/files/upload", tag = "projects",
+    params(("slug" = String, Path), ("name" = Option<String>, Query)),
+    request_body(content = String, description = "Raw file bytes (100 MiB cap)"),
+    responses(
+        (status = 201, description = "Stored `{name, path, size}`", body = serde_json::Value),
+        (status = 400, description = "Empty body or invalid file name"),
+        (status = 413, description = "Body exceeds the 100 MiB cap"),
+    ))]
+pub(crate) async fn handle_file_upload(
+    State(app): State<AppState>,
+    Path(slug): Path<String>,
+    Query(query): Query<UploadNameQuery>,
+    req: axum::extract::Request,
+) -> Response {
+    let root = match project_root(&app, &slug) {
+        Ok(p) => p,
+        Err((s, message)) => return error(s, message),
+    };
+    match save_file_upload(&root, query.name.as_deref(), req.into_body()).await {
+        Ok(saved) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "name": saved.name,
+                "path": saved.path,
+                "size": saved.size,
+            })),
+        )
+            .into_response(),
+        Err((status, message)) => error(status, message),
+    }
 }
 
 fn markdown_url_is_safe(url: &str) -> bool {
@@ -1172,6 +1512,7 @@ mod tests {
             .mint(
                 "one".into(),
                 Identity::admin(),
+                PathBuf::from("/project/web"),
                 PathBuf::from("/project/web"),
                 PreviewKind::Html,
             )

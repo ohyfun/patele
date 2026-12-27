@@ -28,7 +28,7 @@ use crate::auth::{deny_non_admin, Identity};
 use crate::state::AppState;
 
 /// One account as the API exposes it — **never** the password hash and
-/// **never** the API token (that one is shown once, by `/auth/token`).
+/// **never** the account credential/token.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct TenantView {
     pub id: String,

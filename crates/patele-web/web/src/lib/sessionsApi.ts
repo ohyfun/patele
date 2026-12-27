@@ -93,6 +93,12 @@ export interface SessionHistory {
   events: SessionHistoryEvent[];
   next_before: string | null;
   has_more: boolean;
+  /** Set by `getHistory` when the server answered `304 Not Modified` for the
+   *  `If-None-Match` ETag we sent: `events` is empty and the caller keeps its
+   *  previous rows. */
+  notModified?: boolean;
+  /** Strong ETag of this history snapshot (`ETag` response header). */
+  etag?: string;
 }
 
 export interface ReadRequestOptions {
@@ -256,16 +262,53 @@ export function listSessions(slug: string, options: ReadRequestOptions = {}): Pr
   return getJson<SessionView[]>(sessionsUrl(slug), options);
 }
 
-/** `GET /api/v1/sessions/{sid}` — mirrored history to seed a reopened page. */
+/** `GET /api/v1/sessions/{sid}` — mirrored history to seed a reopened page.
+ *
+ *  `options.etag` sends `If-None-Match`: the server answers `304 Not
+ *  Modified` (no body) when the snapshot is unchanged, returned as
+ *  `{...empty, notModified: true}` so the caller skips re-rendering. The
+ *  ETag is exposed on `history.etag` for the next poll. */
 export function getHistory(
   sid: string,
   page: { before?: string; limit?: number } = {},
+  options: { etag?: string; background?: boolean } = {},
 ): Promise<SessionHistory> {
   const params = new URLSearchParams();
   if (page.limit !== undefined) params.set("limit", String(page.limit));
   if (page.before) params.set("before", page.before);
   const query = params.toString();
-  return getJson<SessionHistory>(`${sessionUrl(sid)}${query ? `?${query}` : ""}`);
+  const url = `${sessionUrl(sid)}${query ? `?${query}` : ""}`;
+  if (!options.etag && !options.background) {
+    // Keep the plain call shape (headers object, no cache override) for
+    // non-conditioned reads.
+    return getJson<SessionHistory>(url);
+  }
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (options.etag) headers["If-None-Match"] = options.etag;
+  const init: RequestInit = {
+    headers: options.background ? backgroundHeaders(headers) : headers,
+    credentials: "same-origin",
+  };
+  if (options.etag) init.cache = "no-store";
+  return fetch(url, init).then(async (res) => {
+    if (res.status === 401) throw new Error("UNAUTHENTICATED");
+    if (res.status === 404) throw new Error("NOT_FOUND");
+    if (res.status === 304) {
+      return {
+        sid,
+        events: [],
+        next_before: null,
+        has_more: false,
+        notModified: true,
+        etag: res.headers.get("etag") ?? options.etag,
+      };
+    }
+    if (!res.ok) throw new Error(await errorMessage(res));
+    const history = (await res.json()) as SessionHistory;
+    const etag = res.headers.get("etag");
+    if (etag) history.etag = etag;
+    return history;
+  });
 }
 
 /** One finished step in full — `GET /api/v1/sessions/{sid}/steps/{step_id}`.
@@ -305,8 +348,8 @@ export function getSessionStatus(sid: string): Promise<SessionStatus> {
 
 /** `POST /api/v1/sessions/{sid}/turn` — submit a user turn. 202
  *  `{accepted:true}`; the reply + progress arrive over the SSE stream.
- *  `attachments` (optional) names previously-uploaded files / installed
- *  skills; the server weaves them into the turn text (IM-grammar parity). */
+ *  `attachments` (optional) names previously-uploaded files; the server
+ *  weaves them into the turn text (IM-grammar parity). */
 export function submitTurn(
   sid: string,
   text: string,
@@ -331,6 +374,20 @@ export function createScheduled(
   return postJson<ScheduledItem>(`${sessionUrl(sid)}/scheduled`, { text, when });
 }
 
+/** `PATCH /api/v1/sessions/{sid}/scheduled/{id}` — edit a pending scheduled
+ *  message's text and/or fire time (`when` uses the same daemon parser as
+ *  creation; omit it to keep the current time untouched). */
+export function editScheduled(
+  sid: string,
+  id: string,
+  patch: { text?: string; when?: string },
+): Promise<ScheduledItem> {
+  return patchJson<ScheduledItem>(
+    `${sessionUrl(sid)}/scheduled/${encodeURIComponent(id)}`,
+    patch,
+  );
+}
+
 /** Cancel a pending row or dismiss a retained failure. */
 export async function cancelScheduled(
   sid: string,
@@ -347,10 +404,170 @@ export async function cancelScheduled(
   return (await res.json()) as { cancelled: boolean; id: string };
 }
 
+/** One recurring cron task bound to a session (`GET /sessions/{sid}/cron-tasks`). */
+export interface CronTaskItem {
+  id: string;
+  sid: string;
+  project: string;
+  text: string;
+  cron: string;
+  enabled: boolean;
+  created_at: string;
+  created_by?: string | null;
+  last_run_at?: string | null;
+  last_error?: string | null;
+  /** Next fire time in daemon-local cron evaluation (UTC RFC3339). */
+  next_run_at?: string | null;
+  /** Session title (global list only). */
+  title?: string | null;
+  /** True when no session exists yet (created lazily at first run). */
+  deferred?: boolean;
+}
+
+export interface CronPreview {
+  valid: boolean;
+  cron: string;
+  normalized: string;
+  next: string[];
+  timezone: string;
+}
+
+/** Every cron task the caller can see, across all projects/sessions. */
+export function listAllCronTasks(): Promise<{ tasks: CronTaskItem[] }> {
+  return getJson<{ tasks: CronTaskItem[] }>("/api/v1/cron-tasks");
+}
+
+export function listCronTasks(sid: string): Promise<CronTaskItem[]> {
+  return getJson<CronTaskItem[]>(`${sessionUrl(sid)}/cron-tasks`);
+}
+
+export function createCronTask(
+  sid: string,
+  text: string,
+  cron: string,
+): Promise<CronTaskItem> {
+  return postJson<CronTaskItem>(`${sessionUrl(sid)}/cron-tasks`, { text, cron });
+}
+
+/** Create a recurring task for a NEW session in `project`; the session is
+ *  created lazily at the first due run (no empty session before then). */
+export function createProjectCronTask(
+  project: string,
+  body: {
+    text: string;
+    cron: string;
+    vendor?: string;
+    model?: string;
+    effort?: string;
+  },
+): Promise<CronTaskItem> {
+  return postJson<CronTaskItem>(
+    `/api/v1/projects/${encodeURIComponent(project)}/cron-tasks`,
+    body,
+  );
+}
+
+export function updateCronTask(
+  sid: string,
+  id: string,
+  patch: { text?: string; cron?: string; enabled?: boolean },
+): Promise<CronTaskItem> {
+  return patchJson<CronTaskItem>(
+    `${sessionUrl(sid)}/cron-tasks/${encodeURIComponent(id)}`,
+    patch,
+  );
+}
+
+export async function deleteCronTask(
+  sid: string,
+  id: string,
+): Promise<{ deleted: boolean; id: string }> {
+  const res = await fetch(`${sessionUrl(sid)}/cron-tasks/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: { Accept: "application/json" },
+  });
+  if (res.status === 401) throw new Error("UNAUTHENTICATED");
+  if (res.status === 404) throw new Error("NOT_FOUND");
+  if (!res.ok) throw new Error(await errorMessage(res));
+  return (await res.json()) as { deleted: boolean; id: string };
+}
+
+export function updateProjectCronTask(
+  project: string,
+  id: string,
+  patch: { text?: string; cron?: string; enabled?: boolean },
+): Promise<CronTaskItem> {
+  return patchJson<CronTaskItem>(
+    `/api/v1/projects/${encodeURIComponent(project)}/cron-tasks/${encodeURIComponent(id)}`,
+    patch,
+  );
+}
+
+export async function deleteProjectCronTask(
+  project: string,
+  id: string,
+): Promise<{ deleted: boolean; id: string }> {
+  const res = await fetch(
+    `/api/v1/projects/${encodeURIComponent(project)}/cron-tasks/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    },
+  );
+  if (res.status === 401) throw new Error("UNAUTHENTICATED");
+  if (res.status === 404) throw new Error("NOT_FOUND");
+  if (!res.ok) throw new Error(await errorMessage(res));
+  return (await res.json()) as { deleted: boolean; id: string };
+}
+
+/** Update either a session-bound task or a deferred new-session task. */
+export function updateCronTaskItem(
+  task: Pick<CronTaskItem, "sid" | "project" | "id">,
+  patch: { text?: string; cron?: string; enabled?: boolean },
+): Promise<CronTaskItem> {
+  if (!task.sid) return updateProjectCronTask(task.project, task.id, patch);
+  return updateCronTask(task.sid, task.id, patch);
+}
+
+/** Delete either a session-bound task or a deferred new-session task. */
+export function deleteCronTaskItem(
+  task: Pick<CronTaskItem, "sid" | "project" | "id">,
+): Promise<{ deleted: boolean; id: string }> {
+  if (!task.sid) return deleteProjectCronTask(task.project, task.id);
+  return deleteCronTask(task.sid, task.id);
+}
+
+/** Validate a cron expression against the server parser + next runs. */
+export async function previewCron(cron: string): Promise<CronPreview> {
+  const res = await fetch("/api/v1/cron/preview", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ cron }),
+  });
+  if (res.status === 401) throw new Error("UNAUTHENTICATED");
+  if (!res.ok) throw new Error(await errorMessage(res));
+  return (await res.json()) as CronPreview;
+}
+
 /** Daemon-local timezone used by both IM and REST wall-clock parsing. */
+let daemonTimezoneCache: Promise<string> | null = null;
+
+/** The daemon's timezone is a per-machine constant: fetch it once per page
+ *  load (SessionView used to re-request `/capabilities` on every mount). A
+ *  failed fetch is not cached so the next mount retries. */
 export async function getDaemonTimezone(): Promise<string> {
-  const response = await getJson<{ daemon_timezone?: string }>("/api/v1/capabilities");
-  return response.daemon_timezone || "local";
+  if (!daemonTimezoneCache) {
+    daemonTimezoneCache = getJson<{ daemon_timezone?: string }>("/api/v1/capabilities")
+      .then((response) => response.daemon_timezone || "local")
+      .catch((error) => {
+        daemonTimezoneCache = null;
+        throw error;
+      });
+  }
+  return daemonTimezoneCache;
 }
 
 /** What the VENDOR's own title surface did with a rename:
@@ -409,6 +626,19 @@ export function setSessionModel(
   });
 }
 
+/** `POST /api/v1/sessions/{sid}/vendor` — switch an existing session's
+ *  backend between the two Pi-compatible binaries (`pi-bolt` ↔ `pi`). A live
+ *  session is respawned immediately on the new backend; a stopped one records
+ *  the choice for its next resume. */
+export function setSessionVendor(
+  sid: string,
+  vendor: string,
+): Promise<{ vendor: string; applied: boolean }> {
+  return postJson<{ vendor: string; applied: boolean }>(`${sessionUrl(sid)}/vendor`, {
+    vendor,
+  });
+}
+
 /** `POST /api/v1/sessions/{sid}/effort` — switch the session's THINKING LEVEL
  *  in place, using pi's own ladder. The daemon routes it as `/effort <level>`
  *  (the adapter verifies it against the vendor's `get_state`) and PERSISTS the
@@ -461,6 +691,23 @@ export function getSessionShare(sid: string): Promise<SessionShare> {
 export function setSessionShare(sid: string, shareId?: string): Promise<SessionShare> {
   const body = shareId === undefined ? {} : { share_id: shareId };
   return postJson<SessionShare>(`${sessionUrl(sid)}/share`, body);
+}
+
+/** One share row from `GET /api/v1/shares` (Settings → 分享). */
+export interface ShareListEntry {
+  id: string;
+  sid: string;
+  /** Owning project slug; `null` for an orphan share (admin-only). */
+  project: string | null;
+  title: string;
+  path: string;
+  created_at: string;
+  created_by?: string | null;
+}
+
+/** `GET /api/v1/shares` — every share the caller may manage. */
+export function listShares(): Promise<{ shares: ShareListEntry[] }> {
+  return getJson<{ shares: ShareListEntry[] }>("/api/v1/shares");
 }
 
 /** `DELETE /api/v1/sessions/{sid}/share` — revoke the public link (idempotent). */
@@ -550,3 +797,53 @@ export function resumeSession(slug: string, sid: string): Promise<{ sid: string 
   );
 }
 
+// ── rail polling (one request, ETag/304) ─────────────────────────────────────
+
+/** One project's rail entry from `GET /api/v1/rail`: live sessions + stopped
+ *  history rows, the two lists the sidebar renders. */
+export interface RailProject {
+  live: SessionView[];
+  history: HistorySessionView[];
+}
+
+export interface RailSnapshot {
+  projects: Record<string, RailProject>;
+  /** Session ids that carry at least one cron task (sidebar clock icon). */
+  cron_sids?: string[];
+  /** Session ids with a future scheduled occurrence (sidebar badge count). */
+  scheduled_sids?: string[];
+}
+
+export interface RailResponse {
+  /** `true` when the server answered `304 Not Modified` — keep current state. */
+  notModified: boolean;
+  /** Strong ETag of the last full snapshot, for the next `If-None-Match`. */
+  etag?: string;
+  snapshot?: RailSnapshot;
+}
+
+/** `GET /api/v1/rail` — every visible project's live + history rows in ONE
+ *  request (replaces the per-project `listSessions` + `listHistorySessions`
+ *  polling fan-out). Sends `If-None-Match` when `etag` is given: an unchanged
+ *  rail costs one 304 with no body and no re-render. */
+export async function fetchRail(
+  etag?: string,
+  options: ReadRequestOptions = {},
+): Promise<RailResponse> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (etag) headers["If-None-Match"] = etag;
+  const init: RequestInit = {
+    headers: options.background ? backgroundHeaders(headers) : headers,
+    credentials: "same-origin",
+  };
+  if (etag) init.cache = "no-store";
+  const res = await fetch("/api/v1/rail", init);
+  if (res.status === 401) throw new Error("UNAUTHENTICATED");
+  if (res.status === 304) {
+    return { notModified: true, etag: res.headers.get("etag") ?? etag };
+  }
+  if (!res.ok) throw new Error(await errorMessage(res));
+  const snapshot = (await res.json()) as RailSnapshot;
+  const nextEtag = res.headers.get("etag") ?? undefined;
+  return { notModified: false, etag: nextEtag, snapshot };
+}

@@ -880,3 +880,220 @@ async fn shared_adopted_pi_session_upgrades_legacy_import_to_show_images() {
     assert_eq!(media.headers().get("content-type").unwrap(), "image/png");
     assert_eq!(media.bytes().await.unwrap().as_ref(), b"png-bytes");
 }
+
+/// Settings → 分享: the centralized list endpoint returns the shares the
+/// caller can see (id/sid/project/title/path/created_at) and mirrors revoke /
+/// re-key; a duplicate custom id is refused with 409 + a readable error.
+#[tokio::test]
+async fn shares_list_endpoint_tracks_create_rekey_and_revoke() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let factory = Arc::new(|vendor, _protocol| {
+        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
+    });
+    let gateway =
+        patele_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
+    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+    let sid1 = new_session(&client, &base).await;
+    let sid2 = new_session(&client, &base).await;
+
+    let empty: Value = client
+        .get(format!("{base}/shares"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty["shares"].as_array().unwrap().len(), 0);
+
+    let share1: Value = client
+        .post(format!("{base}/sessions/{sid1}/share"))
+        .json(&serde_json::json!({"share_id": "aaa233"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(share1["share_id"], "aaa233");
+    let share2: Value = client
+        .post(format!("{base}/sessions/{sid2}/share"))
+        .json(&serde_json::json!({"share_id": "bbb255"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(share2["share_id"], "bbb255");
+
+    let listed: Value = client
+        .get(format!("{base}/shares"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = listed["shares"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{listed}");
+    let first = rows
+        .iter()
+        .find(|row| row["sid"] == sid1)
+        .expect("share for sid1 listed");
+    assert_eq!(first["id"], "aaa233");
+    assert_eq!(first["project"], "demo");
+    assert_eq!(first["path"], "/share/aaa233");
+    assert!(first["created_at"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(first["title"].as_str().is_some());
+
+    // Editing sid1's link to the id already used by sid2 is refused with a
+    // readable 409 (the Settings panel shows this error inline).
+    let clash = client
+        .post(format!("{base}/sessions/{sid1}/share"))
+        .json(&serde_json::json!({"share_id": "bbb255"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clash.status(), 409);
+    let clash_body: Value = clash.json().await.unwrap();
+    assert!(
+        clash_body["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("bbb255")),
+        "{clash_body}"
+    );
+
+    // A unique new id re-keys the same row.
+    let rekeyed: Value = client
+        .post(format!("{base}/sessions/{sid1}/share"))
+        .json(&serde_json::json!({"share_id": "ccc266"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rekeyed["share_id"], "ccc266");
+    let listed: Value = client
+        .get(format!("{base}/shares"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = listed["shares"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "re-key replaces the id, not adds a row");
+    assert!(rows.iter().any(|row| row["id"] == "ccc266"));
+    assert!(!rows.iter().any(|row| row["id"] == "aaa233"));
+
+    // Revoking removes the share from the list.
+    let revoked = client
+        .delete(format!("{base}/sessions/{sid2}/share"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), 200);
+    let listed: Value = client
+        .get(format!("{base}/shares"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = listed["shares"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["sid"], sid1);
+}
+
+/// A registry left with two ids for one chat (older data / run-time race) is
+/// collapsed to the newest single share on load, and writes keep the
+/// one-share-per-chat invariant.
+#[tokio::test]
+async fn duplicate_share_records_for_one_chat_are_collapsed() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let factory = Arc::new(|vendor, _protocol| {
+        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
+    });
+    let gateway =
+        patele_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
+    let addr = spawn_server(AppState::new(paths.clone()).with_gateway_owned(gateway)).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+    let sid = new_session(&client, &base).await;
+
+    let state_dir = paths.state_dir();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let registry = serde_json::json!({
+        "shares": {
+            "older2": {
+                "id": "older2",
+                "sid": sid,
+                "project_dir": project_dir.to_string_lossy(),
+                "title": "old",
+                "created_at": "2026-12-19T00:00:00Z"
+            },
+            "newer3": {
+                "id": "newer3",
+                "sid": sid,
+                "project_dir": project_dir.to_string_lossy(),
+                "title": "new",
+                "created_at": "2026-12-21T00:00:00Z"
+            }
+        }
+    });
+    std::fs::write(
+        state_dir.join("shares.json"),
+        serde_json::to_vec(&registry).unwrap(),
+    )
+    .unwrap();
+
+    let listed: Value = client
+        .get(format!("{base}/shares"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = listed["shares"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "one share per chat survives: {listed}");
+    assert_eq!(rows[0]["sid"], sid);
+    assert_eq!(rows[0]["id"], "newer3", "the newest record wins");
+
+    // The cleaned registry was persisted.
+    let persisted: Value =
+        serde_json::from_str(&std::fs::read_to_string(state_dir.join("shares.json")).unwrap())
+            .unwrap();
+    assert_eq!(persisted["shares"].as_object().unwrap().len(), 1);
+    assert!(persisted["shares"].get("newer3").is_some());
+
+    // Re-keying still yields exactly one share.
+    let rekeyed = client
+        .post(format!("{base}/sessions/{sid}/share"))
+        .json(&serde_json::json!({"share_id": "aaa233"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rekeyed.status(), 200);
+    let listed: Value = client
+        .get(format!("{base}/shares"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["shares"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["shares"][0]["id"], "aaa233");
+}

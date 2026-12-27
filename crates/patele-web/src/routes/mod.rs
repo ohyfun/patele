@@ -55,16 +55,14 @@ pub mod project;
 // v0.8.6 W5b ResDisk — resource API: project lifecycle (POST/DELETE).
 // `project` (singular) is the legacy redirect handler; `projects` is the
 // resource router.
+pub mod console;
 pub mod projects;
 pub mod pty_ws;
 // v0.9.11 TEAM-2 — per-project division-of-labor charter (`routing.md`):
 // GET (project → global fallback → none) + PUT (project file only).
-// Web composer attachments: project-scoped uploads + skill picker (the turn
-// side lives in `sessions_api::handle_session_turn`'s `attachments[]`).
+// Web composer attachments: project-scoped uploads (the turn side lives in
+// `sessions_api::handle_session_turn`'s `attachments[]`).
 pub mod session;
-// v0.9.9 W3 — user-level global skill library (`GET /api/v1/skills`).
-// Project-local skill listing remains in `uploads`.
-pub mod skills;
 pub mod uploads;
 // v0.8.6 W5b ResSessions — session resource API over the gateway spine.
 pub mod sessions_api;
@@ -86,6 +84,27 @@ pub mod mcp;
 /// `AppState`; the M5.1 / M5.2 / M5.3 routers are stateful and need
 /// the same `AppState` so the call site builds them via
 /// `.with_state(...)` in `lib::router`.
+/// True when the web client asked for English (`X-Patele-Lang: en` from the
+/// SPA's language setting, or an `Accept-Language` whose first entry is
+/// English — used by the public share page which has no JS setting).
+pub(crate) fn request_wants_english(headers: &axum::http::HeaderMap) -> bool {
+    if let Some(lang) = headers.get("x-patele-lang").and_then(|v| v.to_str().ok()) {
+        return lang.trim().eq_ignore_ascii_case("en");
+    }
+    headers
+        .get(axum::http::header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| {
+            raw.split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("en")
+        })
+        .unwrap_or(false)
+}
+
 pub fn stateful_router() -> Router<AppState> {
     Router::new()
         .merge(dashboard::router())

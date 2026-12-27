@@ -26,7 +26,7 @@ use axum::{
 };
 use patele_harness::MuxSessionId;
 
-use super::session_pane::{resolve_session_pane, PaneResolveError};
+use super::session_pane::{resolve_session_pane_in, PaneResolveError};
 use crate::state::AppState;
 
 const SNAPSHOT_LINES: usize = 50;
@@ -54,7 +54,7 @@ async fn handle_session_pane_snapshot(
     // per-session pane 名(pi=patele-chat-{slug}-{sid} /
     // legacy harness=patele-{slug}-{sid}),与 pty_ws 共用同一 helper(无 gateway → 503;
     // sid 未知 → 404)。替换了 W5 忽略 _sid 退回项目级 tmux session 的旧逻辑。
-    let session_name = match resolve_session_pane(&app, &sid).await {
+    let session_name = match resolve_session_pane_in(&app, &slug, &sid).await {
         Ok((name, _resolved)) => name,
         Err(PaneResolveError::NoGateway) => {
             return (

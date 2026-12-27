@@ -151,6 +151,11 @@ pub fn resolve_workspace_dir(
 /// The workspace folder is always `<workspace_root>/<username>/default`; the
 /// project slug is `default` (with a numeric suffix only if that catalog slug
 /// is already taken). Returns `(slug, directory)`.
+///
+/// The catalogue slug is picked and then registered as two steps, so a
+/// concurrent create can take the same slug in between; the registry then
+/// refuses with `ProjectSlugTaken` and we re-pick instead of overwriting the
+/// other project's entry.
 pub fn create_default_workspace(
     paths: &PatelePaths,
     username: &str,
@@ -162,17 +167,29 @@ pub fn create_default_workspace(
     }
     // The default workspace's name is simply `default` (never prefixed with
     // the username). Reuse the catalog's collision helper only as a fallback.
-    let slug = crate::config::pick_unused_project_slug(&paths.root, DEFAULT_WORKSPACE_NAME)?;
-    create_project(
-        paths,
-        &NewProject {
-            slug: &slug,
-            dir: &dir,
-            team: Some("dev"),
-            owner,
-        },
-    )?;
-    Ok((slug, dir))
+    for _ in 0..8 {
+        let slug = crate::config::pick_unused_project_slug(&paths.root, DEFAULT_WORKSPACE_NAME)?;
+        match create_project(
+            paths,
+            &NewProject {
+                slug: &slug,
+                dir: &dir,
+                team: Some("dev"),
+                owner,
+            },
+        ) {
+            Ok(_) => return Ok((slug, dir)),
+            Err(err)
+                if err
+                    .downcast_ref::<crate::projects::ProjectSlugTaken>()
+                    .is_some() =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    anyhow::bail!("could not allocate a default-workspace slug for {username} after 8 attempts")
 }
 
 #[cfg(test)]

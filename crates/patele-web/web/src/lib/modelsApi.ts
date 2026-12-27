@@ -84,6 +84,33 @@ export function fetchModels(options?: { signal?: AbortSignal }): Promise<ModelsR
   return getJson<ModelsResponse>(MODELS_URL, options);
 }
 
+/** `POST /api/v1/reload` — re-probe Pi's own model/provider list (the web peer
+ *  of Pi's `/reload`) and rewrite the daemon-side catalog, so a model added to
+ *  Pi's config after the last spawn shows up in the picker. 200
+ *  `{reloaded, models, observed_at}`; 502 with `{error}` when Pi cannot be
+ *  probed. */
+export const RELOAD_URL = "/api/v1/reload";
+
+export interface ReloadModelsResult {
+  reloaded: boolean;
+  models: number;
+  observed_at: string;
+  /** Default model a new session starts on after this reload (from Pi's
+   *  agent settings, else web/observed fallback); null when unknown. */
+  default_model?: string | null;
+}
+
+export async function reloadModels(): Promise<ReloadModelsResult> {
+  const res = await fetch(RELOAD_URL, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+    credentials: "same-origin",
+  });
+  if (res.status === 401) throw new Error("UNAUTHENTICATED");
+  if (!res.ok) throw await httpError(res);
+  return (await res.json()) as ReloadModelsResult;
+}
+
 /** Dedupe while preserving the vendor's own ordering (its first entry is its
  *  own preferred one — we never re-sort a vendor's list). */
 function cleanTokens(raw: unknown): string[] {

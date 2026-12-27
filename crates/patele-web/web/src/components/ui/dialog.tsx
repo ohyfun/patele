@@ -80,6 +80,7 @@ export function Dialog({
   backdropClassName,
   children,
 }: DialogProps) {
+  const backdropPressedRef = useRef(false);
   const panelRef = useRef<HTMLDivElement>(null);
   // Only portal once mounted in a real DOM — the server render path stays inline
   // so SSR (renderToString, no document) emits the body content.
@@ -176,10 +177,10 @@ export function Dialog({
             <button
               type="button"
               onClick={onClose}
-              aria-label="关闭"
-              className="ml-auto grid h-7 w-7 place-items-center rounded-md text-text-dim transition-colors hover:bg-surface-800 hover:text-text-primary"
+              aria-label="Close"
+              className="dialog-close ml-auto grid size-9 place-items-center rounded-md text-text-dim transition-colors hover:bg-surface-800 hover:text-text-primary"
             >
-              <X className="h-4 w-4" />
+              <X className="size-4" />
             </button>
           ) : null}
         </div>
@@ -191,7 +192,7 @@ export function Dialog({
   const overlay = (
     <div
       className={cn(
-        "fixed inset-0 z-50 flex bg-black/50 backdrop-blur-sm animate-fade-in",
+        "dialog-overlay fixed inset-0 flex bg-black/50 animate-fade-in",
         // Flex centring: `place-items-center` only works in GRID — in a flex
         // container it vertically centres (align-items) but leaves the panel
         // pinned to the left. `justify-center` is what actually centres it.
@@ -200,7 +201,15 @@ export function Dialog({
           : "items-center justify-center p-4",
         backdropClassName,
       )}
-      onClick={onClose}
+      onMouseDown={(event) => {
+        // Only a press that BEGAN on the backdrop closes: dragging a text
+        // selection out of the panel used to dismiss the dialog and lose input.
+        backdropPressedRef.current = event.target === event.currentTarget;
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget && backdropPressedRef.current) onClose();
+        backdropPressedRef.current = false;
+      }}
     >
       {placement === "center" ? panel : null}
       {placement === "end" ? panel : null}

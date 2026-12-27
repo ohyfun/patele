@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use patele_harness::{
-    AgentSpecBrief, HarnessAdapter, PermissionMode, PiRoleDocument, PiRpcAdapter, SpawnCtx,
-    ThreadEvent, ThreadHandle, ThreadItemDetails, TurnInput, TurnRouting,
+    AgentSpecBrief, AgentVendor, HarnessAdapter, PermissionMode, PiRoleDocument, PiRpcAdapter,
+    SpawnCtx, ThreadEvent, ThreadHandle, ThreadItemDetails, TurnInput, TurnRouting,
 };
 use serde_json::Value;
 use serial_test::serial;
@@ -152,7 +152,7 @@ async fn managed_pi_spawn_performs_mcp_handshake_with_session_bearer() {
     let capture = McpCapture::default();
     let (server, url) = start_fake_mcp(capture.clone()).await;
     let env = TestEnv::new(&url);
-    let adapter = PiRpcAdapter::new(role_reader());
+    let adapter = PiRpcAdapter::new(AgentVendor::Pi, role_reader());
     let handle = adapter
         .start_thread(
             &AgentSpecBrief {
@@ -203,7 +203,7 @@ async fn bridge_executes_status_and_agent_read_while_skip_prompts_zero_times() {
     let capture = McpCapture::default();
     let (server, url) = start_fake_mcp(capture.clone()).await;
     let env = TestEnv::new(&url);
-    let adapter = PiRpcAdapter::new(role_reader());
+    let adapter = PiRpcAdapter::new(AgentVendor::Pi, role_reader());
     let handle = adapter
         .start_thread(
             &AgentSpecBrief {
@@ -244,7 +244,7 @@ async fn daemon_unreachable_is_a_readable_spawn_failure() {
     let addr = listener.local_addr().unwrap();
     drop(listener);
     let env = TestEnv::new(&format!("http://{addr}/mcp"));
-    let adapter = PiRpcAdapter::new(role_reader());
+    let adapter = PiRpcAdapter::new(AgentVendor::Pi, role_reader());
     let error = adapter
         .start_thread(
             &AgentSpecBrief {
@@ -267,7 +267,7 @@ async fn missing_pi_binary_is_an_actionable_spawn_error() {
     let (server, url) = start_fake_mcp(McpCapture::default()).await;
     let env = TestEnv::new(&url);
     std::env::set_var("PATELE_PI_BIN", "/nonexistent/patele-missing-pi");
-    let adapter = PiRpcAdapter::new(role_reader());
+    let adapter = PiRpcAdapter::new(AgentVendor::Pi, role_reader());
     let error = adapter
         .start_thread(
             &AgentSpecBrief {
@@ -292,7 +292,7 @@ async fn missing_pi_binary_error_mentions_override_when_resolved_from_path() {
     let (server, url) = start_fake_mcp(McpCapture::default()).await;
     let env = TestEnv::new(&url);
     std::env::remove_var("PATELE_PI_BIN");
-    let adapter = PiRpcAdapter::new(role_reader());
+    let adapter = PiRpcAdapter::new(AgentVendor::Pi, role_reader());
     // With an explicitly empty PATH the resolver cannot find `pi`.
     let prior_path = std::env::var_os("PATH");
     std::env::set_var("PATH", "");

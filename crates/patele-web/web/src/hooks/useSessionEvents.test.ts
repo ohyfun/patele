@@ -21,6 +21,9 @@ import {
   turnInFlight,
   type SessionEvent,
   type SessionTurnState,
+  drainFreshSessionEvents,
+  EMPTY_FOLD_WATERMARK,
+  historyMergeBarrier,
 } from "./useSessionEvents";
 
 class FakeEventSource {
@@ -296,6 +299,19 @@ describe("parseSessionEvent (W2 payload shape)", () => {
     expect(ev).toMatchObject({ kind: "session_lifecycle", content: "session evicted: s4" });
   });
 
+  it("parses a transient delta frame (streaming text, no id)", () => {
+    const ev = parseSessionEvent(
+      JSON.stringify({ kind: "delta", sid: "s1", content: "tok", ts: "2026-08-17T01:02:03Z" }),
+    );
+    expect(ev).toMatchObject({
+      kind: "delta",
+      sid: "s1",
+      content: "tok",
+      ts: "2026-08-17T01:02:03Z",
+    });
+    expect(ev!.id).toBeUndefined();
+  });
+
   it("carries a lifecycle frame's state + machine reason (WEB-STATUS-1)", () => {
     const ev = parseSessionEvent(
       JSON.stringify({
@@ -545,5 +561,58 @@ describe("foldSessionLiveness (WEB-STATUS-1 head-dot state)", () => {
     // finishing its turn — the session exists but cannot be driven yet.
     expect(foldSessionLiveness(true, [lifecycle("detached")])).toBe(false);
     expect(foldSessionLiveness(false, [lifecycle("detached"), lifecycle("resumed")])).toBe(true);
+  });
+});
+
+describe("fold watermark across the capped SSE ring", () => {
+  const ev = (seq: number, content = `e${seq}`): SessionEvent => ({
+    kind: "answer",
+    content,
+    seq,
+  });
+
+  it("keeps folding new frames after the ring dropped its oldest entries", () => {
+    // A full ring whose length no longer grows: a length cursor froze here.
+    const ring: SessionEvent[] = Array.from({ length: 500 }, (_, i) => ev(501 + i));
+    let watermark = { seq: 500, len: 500 };
+    const first = drainFreshSessionEvents(ring, watermark);
+    expect(first.fresh).toHaveLength(500);
+    expect(first.watermark.seq).toBe(1000);
+    watermark = first.watermark;
+
+    // Ring evicts the oldest, appends seq 1001 — length is STILL 500.
+    const next = [...ring.slice(1), ev(1001, "fresh")];
+    const second = drainFreshSessionEvents(next, watermark);
+    expect(second.fresh.map((e) => e.content)).toEqual(["fresh"]);
+    expect(second.watermark.seq).toBe(1001);
+  });
+
+  it("falls back to the length cursor for unsequenced legacy frames", () => {
+    const legacy: SessionEvent[] = [
+      { kind: "answer", content: "a" },
+      { kind: "answer", content: "b" },
+    ];
+    const first = drainFreshSessionEvents(legacy, EMPTY_FOLD_WATERMARK);
+    expect(first.fresh).toHaveLength(2);
+    const second = drainFreshSessionEvents(
+      [...legacy, { kind: "answer", content: "c" }],
+      first.watermark,
+    );
+    expect(second.fresh.map((e) => e.content)).toEqual(["c"]);
+  });
+
+  it("computes the history merge barrier by seq even when the ring is full", () => {
+    const ring: SessionEvent[] = Array.from({ length: 500 }, (_, i) => ev(101 + i));
+    // Request left with 600 folded; ring is full and contains frames 101..600
+    // plus 601 arrived later (simulate by replacing tail).
+    const afterRequest = [...ring.slice(0, 499), ev(601, "late")];
+    const barrier = historyMergeBarrier(afterRequest, 600, 500);
+    expect(barrier).toBe(499);
+    expect(afterRequest.slice(barrier).map((e) => e.content)).toEqual(["late"]);
+    // No frame newer than the watermark → barrier at the end (nothing late).
+    expect(historyMergeBarrier(ring, 600, 500)).toBe(500);
+    // Unsequenced fallback is the recorded length.
+    const legacy = [{ kind: "answer", content: "a" }] as SessionEvent[];
+    expect(historyMergeBarrier(legacy, 0, 0)).toBe(0);
   });
 });

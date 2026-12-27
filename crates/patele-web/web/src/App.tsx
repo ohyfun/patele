@@ -1,6 +1,7 @@
 // v0.8.24 Track A — routes for the prototype shell. ONE shell (ChatConsole)
 // hosts four mutually-exclusive views:
 //   /                → Home (landing; lazy-create on first message)
+//   /schedule        → Home in Schedule-task mode (cron task creation)
 //   /chat/s/:sid     → Conversation
 //   /settings/:tab?  → 设置 (通用/账号/管理员)
 // Legacy flat routes redirect to the current IA so old deep links keep working.
@@ -97,12 +98,21 @@ function AuthGate({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
+function useDocumentLang() {
+  const { settings } = useWebSettings();
+  useEffect(() => {
+    document.documentElement.lang = settings.language === "en" ? "en" : "zh-CN";
+  }, [settings.language]);
+}
+
 export default function App() {
   useThemeClass();
+  useDocumentLang();
   return (
     <AuthGate>
       <Routes>
         <Route path="/" element={<ChatConsole />} />
+        <Route path="/schedule" element={<ChatConsole />} />
         <Route path="/chat" element={<Navigate to="/" replace />} />
         <Route path="/chat/s/:sid" element={<ChatConsole />} />
         <Route path="/settings" element={<ChatConsole />} />

@@ -163,6 +163,21 @@ async fn dispatch(
     body: Option<Value>,
 ) -> Response {
     let t0 = std::time::Instant::now();
+    // This is the host-local hook feed (the hook script authenticates with the
+    // admin web token). Every kind below resolves a project from `cwd` /
+    // `x-patele-slug` / a session id and writes `.patele` markers + ledger
+    // rows, so a non-admin caller must be refused before anything resolves a
+    // path. Loopback / open-mode daemons carry no Identity and stay permitted
+    // (that posture IS the single-user admin).
+    if let Some(identity) = identity {
+        if !identity.is_admin {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "hook feed is admin-only"})),
+            )
+                .into_response();
+        }
+    }
     let stdin = inject_headers(body.unwrap_or(Value::Null), headers);
     // `flow-run` names its target project IN THE BODY, so the URL-shaped ACL
     // choke point (`auth::project_acl_layer`) cannot see it — gate it here

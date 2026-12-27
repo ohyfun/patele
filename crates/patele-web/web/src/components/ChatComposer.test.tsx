@@ -2,7 +2,7 @@
 // IME guard (the owner-reported #1 bug: pressing Enter to confirm a Chinese
 // candidate must NOT send a half-typed message).
 
-import { describe, expect, it, vi, afterEach } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 vi.hoisted(() => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -22,14 +22,11 @@ import {
   buildScheduleWhen,
   ChatComposer,
   datetimeLocalToMs,
-  fetchSkillLists,
   livePickIntent,
   scheduleWhenPreview,
   shouldSubmitOnEnter,
-  SkillMenuSections,
   type ComposerAttachment,
 } from "./ChatComposer";
-import type { LibrarySkillSummary, SkillSummary } from "../lib/attachmentsApi";
 import { defaultDraft } from "../lib/vendors";
 
 const base = { key: "Enter", shiftKey: false, isComposing: false, keyCode: 13 };
@@ -78,8 +75,7 @@ describe("shouldSubmitOnEnter", () => {
 describe("buildScheduleWhen", () => {
   const noon = new Date(2026, 6, 25, 12, 0, 0, 0).getTime(); // local noon
 
-  it("prefers chips, then free-form hours+minutes as a single +Nm delay", () => {
-    expect(buildScheduleWhen({ chip: "+30m", minutes: "5" }, noon)).toBe("+30m");
+  it("turns free-form hours+minutes into a single +Nm delay", () => {
     expect(buildScheduleWhen({ hours: "1", minutes: "15" }, noon)).toBe("+75m");
     expect(buildScheduleWhen({ minutes: "45" }, noon)).toBe("+45m");
     expect(buildScheduleWhen({ hours: "2" }, noon)).toBe("+120m");
@@ -123,14 +119,6 @@ describe("attachmentsPayload", () => {
     ]);
   });
 
-  it("maps a skill chip to {kind, name} — the server resolves the path", () => {
-    expect(
-      attachmentsPayload([
-        fileChip({ id: "att-2", kind: "skill", name: "deep-research", path: undefined }),
-      ]),
-    ).toEqual([{ kind: "skill", name: "deep-research" }]);
-  });
-
   it("drops chips that are still uploading or errored", () => {
     expect(
       attachmentsPayload([
@@ -140,29 +128,7 @@ describe("attachmentsPayload", () => {
     ).toEqual([]);
   });
 
-  // v0.9.9 — global skill library: a library pick carries scope:"global";
-  // a project pick stays byte-compatible with older clients.
-  it("maps a global-library skill chip to {kind, name, scope:'global'}", () => {
-    expect(
-      attachmentsPayload([
-        fileChip({
-          id: "att-g1",
-          kind: "skill",
-          name: "baoyu-skills/baoyu-comic",
-          path: undefined,
-          scope: "global",
-        }),
-      ]),
-    ).toEqual([{ kind: "skill", name: "baoyu-skills/baoyu-comic", scope: "global" }]);
-  });
-
-  it("keeps a project skill chip byte-compatible (no scope key on the wire)", () => {
-    const payload = attachmentsPayload([
-      fileChip({ id: "att-p1", kind: "skill", name: "deep-research", path: undefined }),
-    ]);
-    expect(payload).toEqual([{ kind: "skill", name: "deep-research" }]);
-    expect(Object.keys(payload[0]!)).not.toContain("scope");
-  });
+  // role/skill attachments were removed; only files/images ride the turn.
 });
 
 describe("attachmentsBlockSend", () => {
@@ -191,15 +157,14 @@ describe("model button label", () => {
     );
 
   const vendorBtn = (html: string) =>
-    /data-testid="vendor-btn"[^>]*><span class="dot [a-z]+"><\/span><span>([^<]*)<\/span>/.exec(html)?.[1];
+    /data-testid="vendor-btn"[^>]*><span class="dot [a-z-]+"><\/span><span>([^<]*)<\/span>/.exec(html)?.[1];
   const modelBtn = (html: string) => /<span class="model-label"[^>]*>([^<]*)<\/span>/.exec(html)?.[1];
 
-  it("new-session draft: vendor and model are separate buttons; pi opens on 默认", () => {
+  it("new-session draft: vendor and model are separate buttons; pi-bolt opens on 默认", () => {
     const html = renderBtn();
-    // Pi-only registry: the vendor button carries the sole spec's label and
-    // the model button opens on the default row — pi declares no static
-    // model list, so there is nothing else to open on.
-    expect(vendorBtn(html)).toBe("Pi");
+    // Preferred default is Pi-Bolt; the model button opens on the default
+    // row — neither backend declares a static model list.
+    expect(vendorBtn(html)).toBe("Pi-Bolt");
     expect(modelBtn(html)).toBe("默认");
     // No model selected ⇒ no effort axis: the pill reads `default` and the
     // menu carries no effort group (locked by the model-menu tests below).
@@ -208,7 +173,7 @@ describe("model button label", () => {
 
   it("the vendor-default model names the concrete id the daemon observed", () => {
     const html = renderBtn({
-      catalog: { pi: { models: [], efforts: [], defaultModel: "anthropic/claude-opus-4-6" } },
+      catalog: { "pi-bolt": { models: [], efforts: [], defaultModel: "anthropic/claude-opus-4-6" } },
     });
     expect(modelBtn(html)).toBe("anthropic/claude-opus-4-6");
     // The default row in the menu reads the id too, tagged as the default.
@@ -220,14 +185,14 @@ describe("model button label", () => {
     // report falls back to 默认. Vendor-neutral: every session sits under
     // the pi button now.
     const html = renderBtn({ modelLabel: "gpt-5.5" });
-    expect(vendorBtn(html)).toBe("Pi");
+    expect(vendorBtn(html)).toBe("Pi-Bolt");
     expect(modelBtn(html)).toBe("gpt-5.5");
     expect(modelBtn(renderBtn({ modelLabel: "" }))).toBe("默认");
   });
 
   it("conversation: a live pi session shows vendor, model and effort", () => {
     const html = renderBtn({ modelLabel: "anthropic/claude-opus-4-6" });
-    expect(vendorBtn(html)).toBe("Pi");
+    expect(vendorBtn(html)).toBe("Pi-Bolt");
     expect(modelBtn(html)).toBe("anthropic/claude-opus-4-6");
     // Effort renders as the vendor's own token, never a translated word —
     // identical in zh and en. Nothing reported ⇒ `default`.
@@ -419,106 +384,5 @@ describe("prefill", () => {
 
   it("nonce 0 means no prefill (draft untouched)", () => {
     expect(renderComposer({ text: "不该出现", nonce: 0 })).not.toContain("不该出现");
-  });
-});
-
-// ── v0.9.9 — global skill library: two-section attach menu (admin-gated) ─────
-
-const projectSkills: SkillSummary[] = [
-  { skill: "deep-research", description: "fan-out research harness" },
-];
-const librarySkills: LibrarySkillSummary[] = [
-  {
-    id: "grill-me",
-    description: "decision-tree griller",
-    path: "/home/u/.patele/skills/grill-me/SKILL.md",
-    source: "hub",
-  },
-  {
-    id: "baoyu-skills/baoyu-comic",
-    description: "comic renderer",
-    path: "/home/u/.patele/skills/baoyu-skills/baoyu-comic/SKILL.md",
-  },
-];
-
-describe("SkillMenuSections (two-section attach menu)", () => {
-  const renderSections = (over: Partial<Parameters<typeof SkillMenuSections>[0]> = {}) =>
-    renderToString(
-      <SkillMenuSections
-        lang="zh"
-        skills={projectSkills}
-        globalSkills={librarySkills}
-        attachments={[]}
-        onToggleSkill={() => {}}
-        {...over}
-      />,
-    );
-
-  it("every caller sees BOTH the Project section and the Global library section", () => {
-    const html = renderSections();
-    expect(html).toContain('data-testid="skill-section-project"');
-    expect(html).toContain('data-testid="skill-section-global"');
-    expect(html).toContain("项目");
-    expect(html).toContain("全局库");
-    // project-local rows AND library rows (nested ids render verbatim)
-    expect(html).toContain("deep-research");
-    expect(html).toContain("grill-me");
-    expect(html).toContain("baoyu-skills/baoyu-comic");
-  });
-
-  it("renders the section headers in English when lang=en", () => {
-    const html = renderSections({ lang: "en" });
-    expect(html).toContain("Project");
-    expect(html).toContain("Global library");
-  });
-
-  it("global rows keep their distinct test ids and nested library names", () => {
-    const html = renderSections();
-    expect(html).toContain('data-testid="skill-section-project"');
-    expect(html).toContain('data-testid="skill-section-global"');
-    expect(html).toContain("deep-research");
-    expect(html).toContain('data-testid="skill-global-grill-me"');
-    expect(html).toContain('data-testid="skill-global-baoyu-skills/baoyu-comic"');
-  });
-
-  it("empty library gets the i18n empty hint (admin)", () => {
-    expect(renderSections({ globalSkills: [] })).toContain("全局库为空");
-    expect(renderSections({ globalSkills: [], lang: "en" })).toContain("Global library is empty");
-  });
-});
-
-describe("fetchSkillLists", () => {
-  const realFetch = globalThis.fetch;
-  afterEach(() => {
-    globalThis.fetch = realFetch;
-  });
-
-  it("fetches the project list AND /api/v1/skills", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify([]), { status: 200 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ skills: [] }), { status: 200 }));
-    globalThis.fetch = fetchMock as unknown as typeof fetch;
-    const lists = fetchSkillLists("demo");
-    expect(lists.global).not.toBeNull();
-    await lists.project;
-    await lists.global;
-    const urls = fetchMock.mock.calls.map((c) => String(c[0]));
-    expect(urls).toContain("/api/v1/projects/demo/skills");
-    expect(urls).toContain("/api/v1/skills");
-  });
-
-  it("always returns a real global-library promise", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify([]), { status: 200 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ skills: [] }), { status: 200 }));
-    globalThis.fetch = fetchMock as unknown as typeof fetch;
-    const lists = fetchSkillLists("demo");
-    expect(lists.global).not.toBeNull();
-    await lists.project;
-    await lists.global;
-    const urls = fetchMock.mock.calls.map((c) => String(c[0]));
-    expect(urls).toEqual(["/api/v1/projects/demo/skills", "/api/v1/skills"]);
   });
 });

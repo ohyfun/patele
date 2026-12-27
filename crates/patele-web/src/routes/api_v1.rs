@@ -9,12 +9,9 @@
 //! - `GET /api/v1/projects` → `Vec<DashboardRow>`.
 //! - `GET /api/v1/projects/{slug}` → [`ProjectSummary`].
 //! - `GET /api/v1/projects/{slug}/sessions/{sid}` → [`SessionDetail`].
-//! - `GET /api/v1/auth/token` → `{"wire_token": "patele:<hex>" | null}`.
 //!
-//! The composite DTOs (`ProjectSummary` / `SessionDetail` /
-//! [`AuthToken`]) are defined here. `auth_wire_token` is syntactically
-//! impossible to leak from the project / session JSON (the field does
-//! not exist on the DTOs; auth state lives behind `/api/v1/auth/token`).
+//! The composite DTOs (`ProjectSummary` / `SessionDetail`) are defined
+//! here. Auth token fields never appear on the project / session JSON.
 //!
 //! Auth: this module merges into [`super::stateful_router`] so the
 //! existing `auth_layer` middleware in `lib::router_with_state`
@@ -28,8 +25,8 @@ use axum::{
 };
 use chrono::Utc;
 use patele_core::{
-    cost_history_buckets, ActiveSessionInfo, ArtifactQueueEntry, CostHistoryBucket, ProjectState,
-    TeamKind, WorkflowSummary,
+    cost_history_buckets, ActiveSessionInfo, CostHistoryBucket, ProjectState, TeamKind,
+    WorkflowSummary,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -50,9 +47,8 @@ use crate::views::{DashboardRow, EventRow, HarnessSnapshotView, OutboxRow};
 ///
 /// 1. `state_json_pretty: String` → `state: serde_json::Value` — the
 ///    SPA picks its own formatting; pretty-printing is presentation.
-/// 2. `auth_wire_token` / `auth_enabled` are **not** on this struct.
-///    Tokens belong on `/api/v1/auth/token` (single explicit endpoint)
-///    so listing API responses cannot leak them.
+/// 2. `auth_wire_token` / `auth_enabled` are **not** on this struct so
+///    listing API responses cannot leak credentials.
 ///
 /// V0.4.0 F67: `current_phase` and `decision_candidates` removed —
 /// phase machinery was retired in F60. The new `workflow_summary`
@@ -106,17 +102,6 @@ pub struct SessionDetail {
     pub harness_snapshot: Option<HarnessSnapshotView>,
 }
 
-/// JSON returned by `GET /api/v1/auth/token`.
-///
-/// `wire_token` is `Some("patele:<hex>")` when auth is enabled; `null`
-/// when the server runs with auth disabled (loopback default /
-/// `--no-auth`). The SPA uses this to decide whether the token-entry
-/// flow is required before fetching protected resources.
-#[derive(Serialize, ToSchema)]
-pub struct AuthToken {
-    pub wire_token: Option<String>,
-}
-
 /// `GET /api/v1/projects` → dashboard rows.
 #[utoipa::path(
     get,
@@ -138,8 +123,7 @@ pub(crate) async fn handle_projects(
             for row in &mut rows {
                 row.version = version;
             }
-            let etag = snapshot_etag("projects", version, &rows);
-            snapshot_response(Json(rows).into_response(), etag, &headers)
+            snapshot_json_response("projects", version, &rows, &headers)
         }
         Err(err) => {
             tracing::error!(?err, "GET /api/v1/projects build failed");
@@ -152,15 +136,55 @@ pub(crate) async fn handle_projects(
     }
 }
 
-pub(crate) fn snapshot_response(
-    mut response: Response,
-    etag: Option<String>,
+/// Serialize `value` ONCE into JSON bytes, derive the strong ETag from those
+/// exact bytes, and answer 200 with them or 304 with none. The old
+/// `snapshot_etag` → `Json(...).into_response()` pair serialized the whole
+/// payload twice and built a body that a 304 then threw away.
+pub(crate) fn snapshot_json_response<T: Serialize>(
+    kind: &str,
+    version: Option<u64>,
+    value: &T,
     headers: &HeaderMap,
 ) -> Response {
-    let Some(etag) = etag else {
-        return response;
+    let Ok(body) = serde_json::to_vec(value) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "failed to serialize snapshot"})),
+        )
+            .into_response();
     };
-    if headers
+    let etag = version.map(|version| {
+        let digest = Sha256::digest(&body);
+        format!("\"{kind}-{version}-{digest:x}\"")
+    });
+    let mut response = if etag
+        .as_deref()
+        .is_some_and(|etag| etag_matches(headers, etag))
+    {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        let mut response = Response::new(axum::body::Body::from(axum::body::Bytes::from(body)));
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        response
+    };
+    if let Some(etag) = etag {
+        if let Ok(value) = HeaderValue::from_str(&etag) {
+            response.headers_mut().insert(header::ETAG, value);
+        }
+    }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    response
+}
+
+/// Does `If-None-Match` already hold `etag` (weak-prefix tolerant)?
+pub(crate) fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
+    headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| {
@@ -172,32 +196,6 @@ pub(crate) fn snapshot_response(
                     == etag
             })
         })
-    {
-        response = StatusCode::NOT_MODIFIED.into_response();
-    }
-    if let Ok(value) = HeaderValue::from_str(&etag) {
-        response.headers_mut().insert(header::ETAG, value);
-    }
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-cache"),
-    );
-    response
-}
-
-/// ETags include the monotonic projection revision and a digest of the exact
-/// response payload. The digest is load-bearing: status/project rows also
-/// contain live registry and host-health state that can change without a
-/// progress ingest, so a bare projection counter could return a false 304.
-pub(crate) fn snapshot_etag<T: Serialize>(
-    kind: &str,
-    version: Option<u64>,
-    value: &T,
-) -> Option<String> {
-    let version = version?;
-    let body = serde_json::to_vec(value).ok()?;
-    let digest = Sha256::digest(body);
-    Some(format!("\"{kind}-{version}-{digest:x}\""))
 }
 
 /// Username whose per-user workspace directory governs `identity`.
@@ -410,102 +408,6 @@ pub(crate) async fn handle_me(
         handle,
         is_admin: identity.is_admin,
     })
-}
-
-/// `POST /api/v1/me/reset-token` — rotate the caller's own web token. The
-/// admin token is atomically rewritten then swapped into live [`AuthState`];
-/// a tenant token is atomically persisted through
-/// [`patele_core::tenants::TenantRegistry`] and is
-/// picked up by auth's per-request registry read. In both cases the response
-/// is the only reveal of the new token and the old token dies immediately.
-/// 400 when auth is disabled (loopback — there is no token in use).
-///
-/// Note (Bearer re-mint interaction): when the caller had no valid cookie and
-/// authenticated with Bearer, `auth_layer` may Set-Cookie the **old** bare
-/// hex on this response (it re-mints from the request Bearer before the
-/// handler's rotate is visible). The SPA must replace localStorage with the
-/// returned `wire_token`; the next REST call re-mints a cookie from the new
-/// hex. Do not treat the Set-Cookie on this response as authoritative.
-#[utoipa::path(
-    post,
-    path = "/api/v1/me/reset-token",
-    tag = "auth",
-    responses(
-        (status = 200, description = "Rotated; `{wire_token: \"patele:<hex>\"}` — the ONLY reveal of the new token", body = AuthToken),
-        (status = 400, description = "Auth disabled (no token in use)"),
-    ),
-)]
-pub(crate) async fn handle_reset_token(
-    State(app): State<AppState>,
-    Extension(identity): Extension<crate::auth::Identity>,
-) -> Response {
-    if !app.auth.enabled {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "auth is disabled (loopback / --no-auth) — no web token in use"
-            })),
-        )
-            .into_response();
-    }
-    if !identity.is_admin {
-        let users_dir = app.paths.users_dir();
-        let tenant_id = identity.id.clone();
-        let write = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<String>> {
-            let mut registry = patele_core::tenants::TenantRegistry::load(&users_dir);
-            let Some(new_hex) = registry.rotate_token(&tenant_id) else {
-                return Ok(None);
-            };
-            registry.save(&users_dir)?;
-            Ok(Some(new_hex))
-        })
-        .await;
-        return match write {
-            Ok(Ok(Some(new_hex))) => Json(AuthToken {
-                wire_token: Some(format!("{}{new_hex}", crate::auth::TOKEN_PREFIX)),
-            })
-            .into_response(),
-            Ok(Ok(None)) => (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({"error": "tenant identity no longer exists"})),
-            )
-                .into_response(),
-            Ok(Err(err)) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("persist tenant token: {err}")})),
-            )
-                .into_response(),
-            Err(err) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("worker: {err}")})),
-            )
-                .into_response(),
-        };
-    }
-    // Mint a fresh 32-byte token + atomic overwrite of the token file
-    // (`token::rotate_token` — same generator/mode as the bootstrap file).
-    let path = app.paths.web_token_path();
-    let write = tokio::task::spawn_blocking(move || crate::token::rotate_token(&path)).await;
-    match write {
-        Ok(Ok(new_hex)) => {
-            // Persisted — now flip the live gate (old token dies here).
-            app.auth.rotate(new_hex.clone());
-            Json(AuthToken {
-                wire_token: Some(format!("{}{new_hex}", crate::auth::TOKEN_PREFIX)),
-            })
-            .into_response()
-        }
-        Ok(Err(err)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": format!("persist web-token: {err}")})),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": format!("worker: {err}")})),
-        )
-            .into_response(),
-    }
 }
 
 /// v0.8.18 档1 — whether `identity` may see project `slug`. Project is the unit
@@ -839,25 +741,6 @@ fn build_workflow_session_detail(
     Json(detail).into_response()
 }
 
-/// `GET /api/v1/auth/token` → the wire token (or null when auth is off).
-#[utoipa::path(
-    get,
-    path = "/api/v1/auth/token",
-    tag = "auth",
-    responses((status = 200, description = "`{wire_token: \"patele:<hex>\" | null}`", body = AuthToken)),
-)]
-pub(crate) async fn handle_auth_token(
-    presented: Option<Extension<crate::auth::PresentedToken>>,
-) -> impl IntoResponse {
-    // v0.8.18 档1 — return the CALLER's OWN wire token, NEVER the admin's: a
-    // tenant must not receive the bootstrap token (= privilege escalation).
-    // Absent (no-auth/loopback) → null = auth not required. The SPA only reads
-    // presence (`authRequired`), so this is contract-compatible.
-    Json(AuthToken {
-        wire_token: presented.map(|Extension(t)| t.0),
-    })
-}
-
 fn team_kind_label(kind: TeamKind) -> &'static str {
     match kind {
         TeamKind::Workflow => "workflow",
@@ -1138,15 +1021,4 @@ pub(crate) async fn handle_active_sessions_aggregate(
         }
     }
     Json(out).into_response()
-}
-
-// Silence "unused" lint while the imports are kept in scope for
-// downstream consumers (the SPA-side shapes mirror these structs 1:1
-// in `crates/patele-web/web/src/lib/workflowPanels.ts`).
-#[allow(dead_code)]
-fn _workflow_panel_dto_anchor(
-    _a: ArtifactQueueEntry,
-    _b: ActiveSessionInfo,
-    _c: CostHistoryBucket,
-) {
 }

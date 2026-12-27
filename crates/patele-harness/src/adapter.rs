@@ -71,13 +71,23 @@ pub fn patele_root_from_env() -> Option<PathBuf> {
 
 /// Vendor enum, a first-class trait field (F107 step 1).
 ///
-/// This fork drives the pi harness only; the enum exists so the trait
-/// surface (pricing, cost roll-ups, UI labels, MCP wire format) keeps its
-/// vendor axis without re-deriving from `name()`.
+/// Two wire-compatible backends share one RPC protocol, one agent directory
+/// (`~/.pi/agent`), one session format and one extension surface:
+///
+/// - [`AgentVendor::PiBolt`] — Pi-Bolt, the faster rewrite of Pi. The
+///   **default** backend whenever its binary is installed.
+/// - [`AgentVendor::Pi`] — upstream Pi (Node). The fallback (and the pinned
+///   backend whenever `PATELE_PI_BIN` is set explicitly).
+///
+/// Both map to the same pricing table; only the executable differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum AgentVendor {
+    /// Upstream Pi (`pi`).
+    #[serde(rename = "pi")]
     Pi,
+    /// Pi-Bolt (`pi-bolt`) — compatible rewrite, preferred default.
+    #[serde(rename = "pi-bolt")]
+    PiBolt,
 }
 
 /// Where patele may execute a vendor adapter. Declaring this beside
@@ -91,12 +101,13 @@ pub enum HostExecutionScope {
 }
 
 impl AgentVendor {
-    /// Every user-reachable harness vendor.
-    pub const ALL: &'static [AgentVendor] = &[AgentVendor::Pi];
+    /// Every user-reachable harness vendor, in menu / preference order
+    /// (preferred default first).
+    pub const ALL: &'static [AgentVendor] = &[AgentVendor::PiBolt, AgentVendor::Pi];
 
     pub fn cost_vendor(self) -> patele_cost::Vendor {
         match self {
-            AgentVendor::Pi => patele_cost::Vendor::Pi,
+            AgentVendor::Pi | AgentVendor::PiBolt => patele_cost::Vendor::Pi,
         }
     }
 
@@ -104,16 +115,37 @@ impl AgentVendor {
     pub const fn wire_name(self) -> &'static str {
         match self {
             AgentVendor::Pi => "pi",
+            AgentVendor::PiBolt => "pi-bolt",
+        }
+    }
+
+    /// Parses a wire token (`pi` / `pi-bolt`, case-insensitive, trimmed).
+    /// Also accepts the squashed `pibolt` spelling.
+    pub fn parse_wire(raw: &str) -> Option<Self> {
+        let token = raw.trim().to_ascii_lowercase();
+        match token.as_str() {
+            "pi" => Some(AgentVendor::Pi),
+            "pi-bolt" | "pibolt" => Some(AgentVendor::PiBolt),
+            _ => None,
+        }
+    }
+
+    /// User-facing label.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            AgentVendor::Pi => "Pi",
+            AgentVendor::PiBolt => "Pi-Bolt",
         }
     }
 
     /// Execution-location capability consulted by the shared host gate.
-    /// Pi runs locally or through a registered satellite: the exec bridge
-    /// ([`crate::execution::satellite_exec`]) allows pi as its only vendor,
-    /// so the two sides must agree or the satellite path would be dead.
+    /// Both Pi-compatible backends run locally or through a registered
+    /// satellite: the exec bridge ([`crate::execution::satellite_exec`])
+    /// allows both vendor tokens, so the two sides must agree or the
+    /// satellite path would be dead.
     pub const fn host_execution_scope(self) -> HostExecutionScope {
         match self {
-            AgentVendor::Pi => HostExecutionScope::LocalOrSatellite,
+            AgentVendor::Pi | AgentVendor::PiBolt => HostExecutionScope::LocalOrSatellite,
         }
     }
 }

@@ -32,7 +32,10 @@ use spawn_spec::{
     build_spawn_spec, deterministic_session_id, spawn_error_message, PiSessionArg, PiSpawnInput,
     PiSpawnSpec,
 };
-pub use spawn_spec::{pi_bin, PI_BIN_ENV};
+pub use spawn_spec::{
+    default_vendor, pi_bin, vendor_available, vendor_bin, vendor_bin_env, vendor_bin_name,
+    PI_BIN_ENV, PI_BIN_NAME, PI_BOLT_BIN_ENV, PI_BOLT_BIN_NAME,
+};
 use translate::PiTurnTranslator;
 use transport::{PiTransport, PiTransportEvent};
 
@@ -58,9 +61,19 @@ static PI_TURN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct PiRpcAdapter {
+    /// Which Pi-compatible binary this adapter drives (`pi-bolt` or `pi`).
+    /// Both speak the same RPC protocol and share one agent dir/session
+    /// format; only the executable differs.
+    vendor: AgentVendor,
     live: Arc<StdMutex<HashMap<String, Arc<LiveSession>>>>,
     known: Arc<StdMutex<HashMap<String, StartRecipe>>>,
     role_reader: PiRoleReader,
+    /// Per-sid start serialization: `lookup → spawn child → insert` is not
+    /// atomic, so two concurrent starts (double-click resume racing a gateway
+    /// auto-resume) used to spawn two Pi children on one transcript and leak
+    /// the first. One async mutex per sid; the map itself is behind a std
+    /// mutex held only to clone the Arc.
+    start_locks: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl std::fmt::Debug for PiRpcAdapter {
@@ -78,6 +91,7 @@ struct StartRecipe {
 struct LiveSession {
     identity: String,
     sid: String,
+    vendor: AgentVendor,
     project_dir: PathBuf,
     transport: RwLock<Arc<PiTransport>>,
     config: Mutex<LiveConfig>,
@@ -208,13 +222,47 @@ struct ReadyTransport {
     version: String,
 }
 
+/// Provenance string recorded in `~/.patele/model-catalog.json` for every
+/// capture of Pi's own `get_available_models` answer (spawn handshake and the
+/// settings "reload" probe alike).
+pub const PI_MODELS_SOURCE: &str = "Pi RPC get_available_models";
+
+/// Map a Pi `get_available_models` answer onto catalog rows (canonical
+/// `provider/id`, display label, per-model effort ladder). One mapper for the
+/// spawn handshake and the reload probe so the two can never disagree.
+fn catalog_models(models: &PiAvailableModels) -> Vec<crate::model_catalog::CatalogModel> {
+    models
+        .models
+        .iter()
+        .map(|model| crate::model_catalog::CatalogModel {
+            id: model.canonical_id(),
+            display_name: (!model.name.trim().is_empty()).then(|| model.name.clone()),
+            efforts: model.supported_efforts(),
+        })
+        .collect()
+}
+
 impl PiRpcAdapter {
-    pub fn new(role_reader: PiRoleReader) -> Self {
+    pub fn new(vendor: AgentVendor, role_reader: PiRoleReader) -> Self {
         Self {
+            vendor,
             live: Arc::new(StdMutex::new(HashMap::new())),
             known: Arc::new(StdMutex::new(HashMap::new())),
             role_reader,
+            start_locks: Arc::new(StdMutex::new(HashMap::new())),
         }
+    }
+
+    fn start_lock_for(&self, sid: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.start_locks.lock().unwrap();
+        if guard.len() > 512 && !guard.contains_key(sid) {
+            guard.clear();
+        }
+        Arc::clone(
+            guard
+                .entry(sid.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     fn lookup(&self, identity: &str) -> Option<Arc<LiveSession>> {
@@ -363,8 +411,29 @@ impl PiRpcAdapter {
         let live_for_task = Arc::clone(&live);
         let task = tokio::spawn(async move {
             let transport = live_for_task.transport.read().await.clone();
+            // Streaming text deltas arrive one record per token. Coalesce them
+            // into ~50ms / 4 KiB chunks before publishing on `event_tx`, so a
+            // fast model can never overflow the adapter broadcast channel (a
+            // lag there surfaces as a fatal "lagged" protocol error) and the
+            // gateway/SSE see smooth frames instead of one per token.
+            const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+            const DELTA_FLUSH_BYTES: usize = 4096;
+            let mut pending_delta = String::new();
+            let mut flush_at: Option<tokio::time::Instant> = None;
             loop {
-                let output = match input.recv().await {
+                let received = match flush_at {
+                    None => Some(input.recv().await),
+                    Some(deadline) => tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(deadline) => None,
+                        record = input.recv() => Some(record),
+                    },
+                };
+                let Some(received) = received else {
+                    flush_pending_delta(&live_for_task, &mut pending_delta, &mut flush_at);
+                    continue;
+                };
+                let output = match received {
                     Ok(PiTransportEvent::Event(PiEvent::ExtensionUiRequest(request))) => {
                         if let Err(error) =
                             resolve_ui_request(Arc::clone(&transport), request).await
@@ -404,13 +473,53 @@ impl PiRpcAdapter {
                         output
                     }
                     Err(broadcast::error::RecvError::Lagged(count)) => {
-                        let mut state = live_for_task.translate.lock().unwrap();
-                        state.translator.transport_failed(format!(
-                            "Pi RPC event subscriber lagged by {count} records"
-                        ))
+                        // Display-only deltas may be lost; the authoritative
+                        // MessageEnd still arrives later. Never take the active
+                        // turn on lag — that dropped the real answer.
+                        tracing::warn!(
+                            sid = %live_for_task.sid,
+                            skipped = count,
+                            "Pi RPC event subscriber lagged; dropping missed display records"
+                        );
+                        continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => return,
                 };
+                // Pure streaming-delta output: hold it in the coalescing buffer.
+                let only_deltas = !output.settled
+                    && !output.events.is_empty()
+                    && output.events.iter().all(|event| match event {
+                        ThreadEvent::ItemUpdated { item } => {
+                            matches!(item.details, crate::ThreadItemDetails::AgentMessage(_))
+                        }
+                        _ => false,
+                    });
+                if only_deltas {
+                    for event in output.events {
+                        if let ThreadEvent::ItemUpdated { item } = event {
+                            if let crate::ThreadItemDetails::AgentMessage(delta) = item.details {
+                                pending_delta.push_str(&delta);
+                                if pending_delta.len() >= DELTA_FLUSH_BYTES {
+                                    flush_pending_delta(
+                                        &live_for_task,
+                                        &mut pending_delta,
+                                        &mut flush_at,
+                                    );
+                                } else if flush_at.is_none() {
+                                    flush_at =
+                                        Some(tokio::time::Instant::now() + DELTA_FLUSH_INTERVAL);
+                                }
+                            }
+                        }
+                    }
+                    // Do NOT return on `!alive`: the reader broadcasts a queued
+                    // `Error` record before the channel closes, and that record is
+                    // the only thing that emits `TurnFailed`. Keep draining.
+                    continue;
+                }
+                // Any other output (answer/turn boundary/failure) flushes the
+                // held delta text first so stream order is preserved.
+                flush_pending_delta(&live_for_task, &mut pending_delta, &mut flush_at);
                 let gate = if output.settled {
                     live_for_task.settling.store(true, Ordering::Release);
                     let gate = live_for_task.translate.lock().unwrap().completion.take();
@@ -438,9 +547,6 @@ impl PiRpcAdapter {
                 if output.settled {
                     live_for_task.settling.store(false, Ordering::Release);
                     live_for_task.settled.notify_waiters();
-                }
-                if !transport.is_alive() {
-                    return;
                 }
             }
         });
@@ -545,6 +651,7 @@ impl PiRpcAdapter {
             PiSessionArg::Fresh { .. } => None,
         };
         let spawn = build_spawn_spec(
+            self.vendor,
             ctx,
             PiSpawnInput {
                 session,
@@ -567,18 +674,9 @@ impl PiRpcAdapter {
             )
             .await?;
         crate::model_catalog::record_vendor_models_best_effort(
-            "pi",
-            "Pi RPC get_available_models",
-            ready
-                .models
-                .models
-                .iter()
-                .map(|model| crate::model_catalog::CatalogModel {
-                    id: model.canonical_id(),
-                    display_name: (!model.name.trim().is_empty()).then(|| model.name.clone()),
-                    efforts: model.supported_efforts(),
-                })
-                .collect(),
+            self.vendor.wire_name(),
+            PI_MODELS_SOURCE,
+            catalog_models(&ready.models),
         );
         let session_file = ready
             .state
@@ -594,7 +692,7 @@ impl PiRpcAdapter {
         // what Pi chose is its own default.
         if model.is_none() && expected_session_file.is_none() {
             crate::model_catalog::record_vendor_default_model_best_effort(
-                "pi",
+                self.vendor.wire_name(),
                 effective_model.as_deref(),
             );
         }
@@ -620,10 +718,11 @@ impl PiRpcAdapter {
             // so every persisted observation carries the stamp.
             generation: ctx.generation_stamp(),
         };
-        let (event_tx, _) = broadcast::channel(256);
+        let (event_tx, _) = broadcast::channel(1024);
         let live = Arc::new(LiveSession {
             identity: identity.clone(),
             sid: ctx.sid.clone(),
+            vendor: self.vendor,
             project_dir: ctx.project_dir.clone(),
             transport: RwLock::new(ready.transport),
             config: Mutex::new(config),
@@ -688,6 +787,7 @@ impl PiRpcAdapter {
             .map_err(HarnessError::ShutdownFailed)?;
 
         let candidate_spec = build_spawn_spec(
+            self.vendor,
             &config.ctx,
             PiSpawnInput {
                 session: PiSessionArg::Resume {
@@ -719,17 +819,27 @@ impl PiRpcAdapter {
                 config.role_prompt_path = new_role.prompt_path;
                 config.role_prompt_sha = new_role.prompt_sha;
                 config.pi_version = ready.version;
-                write_sidecar(
+                if let Err(error) = write_sidecar(
                     &pi_state_path(&live.project_dir, &live.sid),
                     &live.identity,
                     &config,
-                )?;
+                ) {
+                    // The new child is already installed: a sidecar write
+                    // failure must not skip spawning its event pump (that would
+                    // leave a live, mute session).
+                    tracing::warn!(
+                        sid = %live.sid,
+                        %error,
+                        "Pi restart_role: sidecar write failed; continuing with the new child"
+                    );
+                }
                 drop(config);
                 Self::spawn_event_pump(Arc::clone(&live), ready_events);
                 Ok(())
             }
             Err(candidate_error) => {
                 let rollback_spec = build_spawn_spec(
+                    self.vendor,
                     &old.ctx,
                     PiSpawnInput {
                         session: PiSessionArg::Resume {
@@ -925,6 +1035,25 @@ async fn resolve_ui_request(
     }
 }
 
+/// Flush coalesced streaming deltas as one display-only `ItemUpdated` pulse.
+fn flush_pending_delta(
+    live: &LiveSession,
+    pending: &mut String,
+    flush_at: &mut Option<tokio::time::Instant>,
+) {
+    *flush_at = None;
+    if pending.is_empty() {
+        return;
+    }
+    let chunk = std::mem::take(pending);
+    let _ = live.event_tx.send(ThreadEvent::ItemUpdated {
+        item: crate::ThreadItem {
+            id: format!("{}-stream", live.sid),
+            details: crate::ThreadItemDetails::AgentMessage(chunk),
+        },
+    });
+}
+
 #[async_trait]
 impl HarnessAdapter for PiRpcAdapter {
     fn name(&self) -> &'static str {
@@ -932,7 +1061,7 @@ impl HarnessAdapter for PiRpcAdapter {
     }
 
     fn vendor(&self) -> AgentVendor {
-        AgentVendor::Pi
+        self.vendor
     }
 
     async fn start_thread(
@@ -947,6 +1076,11 @@ impl HarnessAdapter for PiRpcAdapter {
                 "Pi has no session-mode axis (DSH agent presets only today)",
             ));
         }
+        // Serialize concurrent starts for the same sid: without this two
+        // spawns can each miss `lookup`, spawn a child on the same transcript,
+        // and the second `insert` orphans the first child.
+        let lock = self.start_lock_for(&ctx.sid);
+        let _start_guard = lock.lock().await;
         self.start_impl(spec, ctx).await
     }
 
@@ -1381,9 +1515,26 @@ impl HarnessAdapter for PiRpcAdapter {
         title: &str,
     ) -> Result<TitleSync, HarnessError> {
         let Some(thread) = &target.thread else {
-            return Ok(TitleSync::Deferred(
-                "Pi title will sync on next resume".to_string(),
-            ));
+            // No live body to talk to (a stopped / released session). Pi keeps
+            // the name as an append-only `session_info` entry in the
+            // transcript, so write exactly that entry — the same thing Pi's own
+            // `/name` / RPC `set_session_name` appends — and `pi --resume` /
+            // Pi's picker read it back immediately.
+            let Some(file) = crate::execution::title_sync::resolve_pi_transcript(
+                &target.project_dir,
+                &target.sid,
+                &target.vendor_uuid,
+            ) else {
+                return Ok(TitleSync::Deferred(
+                    "no Pi transcript found for this session".to_string(),
+                ));
+            };
+            return match crate::execution::pi_sessions::append_pi_session_name(&file, title) {
+                Ok(_) => Ok(TitleSync::Pushed),
+                Err(err) => Ok(TitleSync::Deferred(format!(
+                    "Pi transcript update failed: {err}"
+                ))),
+            };
         };
         let live = self.lookup(&thread.identity).ok_or_else(|| {
             HarnessError::ThreadDied(format!("Pi session {} is not live", thread.identity))
@@ -1417,7 +1568,7 @@ fn context_from_pi(context: PiContextUsage) -> ContextUsage {
 
 fn thread_handle(live: &LiveSession, sidecar_path: PathBuf) -> ThreadHandle {
     ThreadHandle {
-        vendor: AgentVendor::Pi,
+        vendor: live.vendor,
         mode: ExecutionMode::Chat,
         identity: live.identity.clone(),
         started_at: Utc::now(),
@@ -1499,7 +1650,61 @@ fn turns_have_history(project_dir: &Path, sid: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// `(size, mtime)` of a vendor binary — a cheap identity for the version it
+/// answers. Changes whenever the binary is upgraded/replaced (or a test
+/// rewrites its fake), so a cached answer can never go stale.
+type VersionFingerprint = (u64, Option<std::time::SystemTime>);
+
+/// Cached `--version` answers, keyed by resolved binary path.
+///
+/// Running `pi-bolt --version` costs ~50 ms and upstream `pi --version` ~300 ms
+/// (a whole Node start) — paid on EVERY session spawn and role restart before
+/// this cache, which is a real slice of spawn latency for a probe whose answer
+/// only changes when the binary itself changes.
+static VERSION_CACHE: std::sync::OnceLock<StdMutex<HashMap<String, (VersionFingerprint, String)>>> =
+    std::sync::OnceLock::new();
+
+/// Resolve a binary name to a real path for fingerprinting: a path stays as
+/// given; a bare name is looked up on `PATH` and `~/.local/bin` (the same
+/// fallback [`spawn_spec::vendor_bin`] uses).
+fn resolve_executable_path(bin: &str) -> Option<PathBuf> {
+    let candidate = Path::new(bin);
+    if candidate.is_absolute() || bin.contains('/') {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".local/bin"));
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join(bin))
+        .find(|path| path.is_file())
+}
+
+fn version_fingerprint(path: &Path) -> Option<VersionFingerprint> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()))
+}
+
 async fn probe_version(bin: &str) -> Result<String, HarnessError> {
+    let resolved = resolve_executable_path(bin);
+    let cache_key = resolved
+        .as_deref()
+        .unwrap_or_else(|| Path::new(bin))
+        .to_string_lossy()
+        .into_owned();
+    let fingerprint = resolved.as_deref().and_then(version_fingerprint);
+    if let Some(fingerprint) = fingerprint {
+        let cache = VERSION_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+        if let Some((cached, version)) = cache.lock().unwrap().get(&cache_key) {
+            if *cached == fingerprint {
+                return Ok(version.clone());
+            }
+        }
+    }
     let output = tokio::process::Command::new(bin)
         .arg("--version")
         .output()
@@ -1529,12 +1734,127 @@ async fn probe_version(bin: &str) -> Result<String, HarnessError> {
             "Pi {version} is unsupported; upgrade to >= 0.83.0"
         )));
     }
-    Ok(version.to_string())
+    let version = version.to_string();
+    if let Some(fingerprint) = fingerprint {
+        let cache = VERSION_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+        cache
+            .lock()
+            .unwrap()
+            .insert(cache_key, (fingerprint, version.clone()));
+    }
+    Ok(version)
+}
+
+/// Probe the models Pi currently offers **without creating or resuming a
+/// session** — what the web settings "reload" (`POST /api/v1/reload`) runs so a
+/// model/provider configured in Pi after the last spawn shows up immediately,
+/// instead of waiting for the next session handshake.
+///
+/// It speaks the same `get_available_models` RPC as the spawn handshake (the
+/// user's own Pi config, keys and extension-registered providers are read
+/// fresh by a new `pi` process), so rows are identical to what a spawn would
+/// record. Metadata only: `--no-session` writes no transcript, plus
+/// `--no-tools --no-mcp --no-context-files --no-skills --no-prompt-templates`
+/// so the probe starts fast and touches no session state.
+pub async fn probe_available_models(
+    vendor: AgentVendor,
+    cwd: &Path,
+) -> Result<Vec<crate::model_catalog::CatalogModel>, String> {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+    let spec = PiSpawnSpec {
+        bin: vendor_bin(vendor),
+        args: [
+            "--mode",
+            "rpc",
+            "--no-session",
+            "--no-mcp",
+            "--no-tools",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+        ]
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect(),
+        env: Vec::new(),
+        cwd: cwd.to_path_buf(),
+    };
+    let transport = PiTransport::connect_stdio(&spec).await?;
+    let outcome = tokio::time::timeout(PROBE_TIMEOUT, async {
+        let response = transport
+            .request_with_timeout(json!({"type": "get_available_models"}), PROBE_TIMEOUT)
+            .await?;
+        let models: PiAvailableModels = response_data(response)?;
+        if models
+            .models
+            .iter()
+            .any(|model| model.id.is_empty() || model.provider.is_empty())
+        {
+            return Err("Pi model probe returned an invalid model".to_string());
+        }
+        Ok::<_, String>(catalog_models(&models))
+    })
+    .await;
+    let _ = transport.close().await;
+    match outcome {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "Pi did not answer get_available_models within {}s",
+            PROBE_TIMEOUT.as_secs()
+        )),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn set_session_title_on_a_stopped_session_appends_pi_session_info() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("proj");
+        let transcript = tmp.path().join("transcript.jsonl");
+        let body = [
+            serde_json::json!({"type":"session","version":3,"id":"patele-s7","timestamp":"2026-01-01T00:00:00Z","cwd":project}),
+            serde_json::json!({"type":"message","id":"leaf0001","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"hi"}}),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(&transcript, body + "\n").unwrap();
+        let dir = project.join(".patele").join("chat").join("s7");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("pi-state.json"),
+            serde_json::json!({ "sessionId": "patele-s7", "sessionFile": transcript }).to_string(),
+        )
+        .unwrap();
+
+        let adapter = PiRpcAdapter::new(AgentVendor::Pi, Arc::new(|_, _| Ok(None)));
+        let target = SessionTitleTarget {
+            sid: "s7".into(),
+            vendor_uuid: "patele-s7".into(),
+            project_dir: project.clone(),
+            thread: None,
+        };
+        let sync = adapter
+            .set_session_title(&target, "Renamed while stopped")
+            .await
+            .unwrap();
+        assert_eq!(sync, TitleSync::Pushed);
+        let latest =
+            crate::execution::pi_sessions::latest_pi_session_name(&transcript).expect("entry");
+        assert_eq!(latest.name.as_deref(), Some("Renamed while stopped"));
+        // Pi's own reader sees it as the session title too.
+        assert_eq!(
+            crate::execution::pi_sessions::parse_pi_session_file(&transcript)
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Renamed while stopped")
+        );
+    }
 
     #[test]
     fn sidecar_reads_legacy_snake_case_and_writes_camel_case() {
@@ -1577,5 +1897,54 @@ mod tests {
         assert_eq!(context.window_tokens, 200_000);
         assert_eq!(context.source, ContextSource::Probed);
         assert_eq!(context.pct(), None);
+    }
+
+    /// `--version` is cached per binary (validated by size+mtime) so a spawn
+    /// does not pay the vendor binary's startup cost on every session; a
+    /// replaced binary (or rewritten fake) is re-probed, and failures are
+    /// never cached.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn version_probe_is_cached_until_the_binary_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("runs.log");
+        let script = tmp.path().join("fake-version.sh");
+        let write_script = |version: &str, exit: i32| {
+            let body = format!(
+                "#!/bin/sh\necho run >> \"{}\"\necho {version}\nexit {exit}\n",
+                marker.display()
+            );
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let runs = || {
+            std::fs::read_to_string(&marker)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let bin = script.to_string_lossy().into_owned();
+
+        write_script("0.83.0", 0);
+        assert_eq!(probe_version(&bin).await.unwrap(), "0.83.0");
+        assert_eq!(runs(), 1);
+        // Same binary → served from the cache, no second execution.
+        assert_eq!(probe_version(&bin).await.unwrap(), "0.83.0");
+        assert_eq!(runs(), 1, "second probe must not spawn the binary again");
+
+        // A different binary (size/mtime changed) is re-probed.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        write_script("1.2.0", 0);
+        assert_eq!(probe_version(&bin).await.unwrap(), "1.2.0");
+        assert_eq!(runs(), 2, "a replaced binary must be re-probed");
+
+        // Failures are never cached: a broken binary is retried each time.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        write_script("0.83.0", 1);
+        assert!(probe_version(&bin).await.is_err());
+        assert!(probe_version(&bin).await.is_err());
+        assert_eq!(runs(), 4, "failed probes must be retried, not cached");
     }
 }

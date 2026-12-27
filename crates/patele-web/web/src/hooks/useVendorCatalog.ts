@@ -52,8 +52,10 @@ export function createVendorCatalogStore(options: {
   return createSharedResourceStore({
     fetcher: options.fetcher ?? defaultFetcher,
     // Slow-moving daemon observation: fetch on first subscriber, focus /
-    // visibility, explicit refresh (menu open / vendor switch / post-spawn),
+    // visibility (throttled — alt-tabbing must not re-fetch a 30s-fresh
+    // catalog), explicit refresh (menu open / vendor switch / post-spawn),
     // and retry after transient failure. No healthy-state polling interval.
+    focusRefreshMinGapMs: 30_000,
     env: options.env,
   });
 }

@@ -1091,12 +1091,14 @@ mod tests {
 
     #[test]
     fn probe_specs_declare_their_tool_surface_mode() {
-        // This fork drives pi only, and pi is a managed-session bridge.
-        assert_eq!(AGENT_PROBE_SPECS.len(), 1);
-        assert_eq!(
-            AgentProbeSpec::by_vendor("pi").unwrap().tool_surface,
-            ToolSurfaceMode::ManagedSessionBridge
-        );
+        // Both Pi-compatible backends are managed-session bridges.
+        assert_eq!(AGENT_PROBE_SPECS.len(), 2);
+        for vendor in ["pi-bolt", "pi"] {
+            assert_eq!(
+                AgentProbeSpec::by_vendor(vendor).unwrap().tool_surface,
+                ToolSurfaceMode::ManagedSessionBridge
+            );
+        }
         assert!(AGENT_PROBE_SPECS
             .iter()
             .any(|spec| spec.tool_surface == ToolSurfaceMode::ManagedSessionBridge));

@@ -1,17 +1,13 @@
 //! v0.8.x — doctor readiness-surface contract.
 //!
 //! This fork drives **pi only**, so the readiness report has exactly one agent
-//! row. Everything else (daemon, version, pricing, home layout, project skill
-//! migration advisory) is fork-level and unchanged.
+//! row. Everything else (daemon, version, pricing, home layout) is fork-level
+//! and unchanged.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use chrono::Utc;
-use patele_core::config::ProjectEntry;
 use tempfile::TempDir;
-
-const LOCAL_HOST: &str = "local";
 
 struct Sandbox {
     _tmp: TempDir,
@@ -67,6 +63,9 @@ fn doctor_command(sb: &Sandbox) -> Command {
         .env("PATELE_HOME", &sb.patele_home)
         .env("HOME", &sb.fake_home)
         .env("PATELE_PI_BIN", &sb.pi_bin)
+        // Pin Pi-Bolt to a missing path so the default sandbox has exactly one
+        // backend (the fake pi); pi-bolt-specific tests override this.
+        .env("PATELE_PI_BOLT_BIN", sb._tmp.path().join("does-not-exist-pi-bolt"))
         .env("NO_COLOR", "1")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
@@ -83,7 +82,8 @@ fn run_bare_doctor(sb: &Sandbox) -> (String, i32) {
 }
 
 fn agent_row<'a>(stdout: &'a str, vendor: &str) -> &'a str {
-    let marker = format!("] {vendor}");
+    // Trailing space so `pi` never matches the `pi-bolt` row.
+    let marker = format!("] {vendor} ");
     stdout
         .lines()
         .find(|line| line.contains(&marker))
@@ -144,40 +144,6 @@ fn pi_row_never_reports_mcp_registration_state() {
 }
 
 #[test]
-fn doctor_warns_for_legacy_project_skill_entity_without_failing() {
-    let sb = sandbox();
-    let project = sb._tmp.path().join("legacy-project");
-    std::fs::create_dir_all(project.join(".claude/skills/old-skill")).unwrap();
-    patele_core::config::upsert_project(
-        &sb.patele_home,
-        ProjectEntry {
-            slug: "legacy-project".to_string(),
-            path: project,
-            host: LOCAL_HOST.to_string(),
-            remote_slug: None,
-            remote_path: None,
-            team: "dev".to_string(),
-            installed_at: Utc::now(),
-        },
-    )
-    .unwrap();
-
-    let (stdout, code) = run_bare_doctor(&sb);
-    assert!(
-        stdout.contains("projects\n  [WARN] skills")
-            && stdout.contains("legacy-project")
-            && stdout.contains("patele skill migrate-project"),
-        "doctor must emit one migration advisory line. stdout:\n{stdout}"
-    );
-    assert_eq!(
-        stdout.matches("[WARN] skills").count(),
-        1,
-        "doctor must aggregate the advisory into one line. stdout:\n{stdout}"
-    );
-    assert_eq!(code, 0, "project-skill advisory must never fail doctor");
-}
-
-#[test]
 fn bare_doctor_fails_when_pi_binary_is_not_resolvable() {
     let sb = sandbox();
     let out = doctor_command(&sb)
@@ -210,6 +176,30 @@ fn bare_doctor_fails_when_pi_version_probe_exits_nonzero() {
     let row = agent_row(&stdout, "pi");
     assert!(row.contains("[FAIL]"));
     assert!(row.contains("--version` failed (exit 1)"));
+}
+
+/// Both Pi-compatible backends: with Pi-Bolt installed and upstream pi absent
+/// doctor must still be READY (Pi-Bolt is the preferred default and the
+/// fallback to `pi` is only needed when Pi-Bolt is missing).
+#[test]
+fn bare_doctor_is_ready_on_pi_bolt_alone() {
+    let sb = sandbox();
+    let out = doctor_command(&sb)
+        .env("PATELE_PI_BOLT_BIN", &sb.pi_bin)
+        .env("PATELE_PI_BIN", sb._tmp.path().join("does-not-exist-pi"))
+        .output()
+        .expect("spawn patele doctor");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let row = agent_row(&stdout, "pi-bolt");
+    assert!(
+        row.contains("[PASS]"),
+        "expected a PASS pi-bolt row. stdout:\n{stdout}"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "pi-bolt alone must be READY. stdout:\n{stdout}"
+    );
 }
 
 #[test]

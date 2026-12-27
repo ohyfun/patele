@@ -59,11 +59,11 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         ("POST", "/api/v1/auth/logout"),
         ("GET", "/api/v1/auth/me"),
         ("POST", "/api/v1/auth/password"),
-        ("POST", "/api/v1/auth/token"),
-        ("DELETE", "/api/v1/auth/token"),
         ("GET", "/api/v1/capabilities"),
         // Spawn-tuning discovery: per-vendor model ids + effort ladders.
         ("GET", "/api/v1/models"),
+        // Settings “重新加载” — re-probe Pi's own model list (web peer of `/reload`).
+        ("POST", "/api/v1/reload"),
         // Host-keyed pi report (list / detail).
         ("GET", "/api/v1/hosts"),
         ("GET", "/api/v1/hosts/{host}"),
@@ -85,14 +85,12 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         // v0.8.18 档1 — caller identity (SPA branches admin-only surfaces).
         ("GET", "/api/v1/me"),
         // v0.8.24 — admin self-serve web-token rotation.
-        ("POST", "/api/v1/me/reset-token"),
         // projects
         ("GET", "/api/v1/projects"),
         ("POST", "/api/v1/projects"),
         ("GET", "/api/v1/projects/{slug}"),
         ("DELETE", "/api/v1/projects/{slug}"),
         ("GET", "/api/v1/projects/{slug}/sessions/{sid}"),
-        ("GET", "/api/v1/auth/token"),
         // workflow panels
         ("GET", "/api/v1/projects/{slug}/artifact_queue"),
         ("GET", "/api/v1/projects/{slug}/artifact_status"),
@@ -100,20 +98,35 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         ("GET", "/api/v1/projects/{slug}/sessions/active"),
         ("GET", "/api/v1/sessions/active"),
         ("GET", "/api/v1/projects/{slug}/files"),
+        ("GET", "/api/v1/projects/{slug}/files/download"),
+        ("POST", "/api/v1/projects/{slug}/files/upload"),
         ("GET", "/api/v1/projects/{slug}/file"),
         ("POST", "/api/v1/projects/{slug}/files/preview"),
         (
             "GET",
             "/api/v1/projects/{slug}/files/preview/{ticket}/{*path}",
         ),
-        // composer attachments — project uploads + installed-skill picker
+        // composer attachments — project uploads
         ("POST", "/api/v1/projects/{slug}/uploads"),
         ("GET", "/api/v1/projects/{slug}/uploads/{name}"),
-        ("GET", "/api/v1/projects/{slug}/skills"),
-        ("GET", "/api/v1/skills"),
         // sessions (gateway spine)
         ("GET", "/api/v1/projects/{slug}/sessions"),
         ("POST", "/api/v1/projects/{slug}/sessions"),
+        // unified rail poll (live + history of every visible project, ETag/304)
+        ("GET", "/api/v1/rail"),
+        // Settings → 控制台 (admin/operator chat-style bash console)
+        ("GET", "/api/v1/console"),
+        ("GET", "/api/v1/console/events"),
+        ("POST", "/api/v1/console/exec"),
+        ("POST", "/api/v1/console/clear"),
+        ("POST", "/api/v1/console/interrupt"),
+        // Settings → 控制台 files (console cwd browser + upload/download)
+        ("GET", "/api/v1/console/files"),
+        ("GET", "/api/v1/console/file"),
+        ("POST", "/api/v1/console/files/preview"),
+        ("GET", "/api/v1/console/files/preview/{ticket}/{*path}"),
+        ("GET", "/api/v1/console/files/download"),
+        ("POST", "/api/v1/console/files/upload"),
         ("GET", "/api/v1/sessions/{sid}"),
         // v0.8.22 P1 — session-title system: rename a session's title.
         ("PATCH", "/api/v1/sessions/{sid}"),
@@ -124,17 +137,29 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         ("GET", "/api/v1/sessions/{sid}/events"),
         ("GET", "/api/v1/sessions/{sid}/scheduled"),
         ("POST", "/api/v1/sessions/{sid}/scheduled"),
+        ("PATCH", "/api/v1/sessions/{sid}/scheduled/{id}"),
+        ("GET", "/api/v1/cron-tasks"),
+        ("POST", "/api/v1/projects/{slug}/cron-tasks"),
+        ("PATCH", "/api/v1/projects/{slug}/cron-tasks/{id}"),
+        ("DELETE", "/api/v1/projects/{slug}/cron-tasks/{id}"),
+        ("GET", "/api/v1/sessions/{sid}/cron-tasks"),
+        ("POST", "/api/v1/sessions/{sid}/cron-tasks"),
+        ("PATCH", "/api/v1/sessions/{sid}/cron-tasks/{id}"),
+        ("DELETE", "/api/v1/sessions/{sid}/cron-tasks/{id}"),
+        ("POST", "/api/v1/cron/preview"),
         ("DELETE", "/api/v1/sessions/{sid}/scheduled/{id}"),
         // v0.8.19 — interrupt the running turn (non-destructive; keeps session).
         ("POST", "/api/v1/sessions/{sid}/interrupt"),
         // Mid-conversation model / thinking-level switch (persisted) + deletion.
         ("POST", "/api/v1/sessions/{sid}/model"),
         ("POST", "/api/v1/sessions/{sid}/effort"),
+        ("POST", "/api/v1/sessions/{sid}/vendor"),
         ("DELETE", "/api/v1/sessions/{sid}"),
         // Read-only public chat sharing (share state + link management).
         ("GET", "/api/v1/sessions/{sid}/share"),
         ("POST", "/api/v1/sessions/{sid}/share"),
         ("DELETE", "/api/v1/sessions/{sid}/share"),
+        ("GET", "/api/v1/shares"),
         // v0.8.21 — history resume.
         ("GET", "/api/v1/projects/{slug}/sessions/history"),
         ("POST", "/api/v1/projects/{slug}/sessions/{sid}/resume"),
@@ -279,7 +304,7 @@ async fn openapi_json_and_docs_served_under_auth() {
     // The web-local request/response structs that carry `#[derive(ToSchema)]`
     // must materialize into components.schemas — this proves the derive path
     // works for the shapes the recon flagged (`&'static str` fields on
-    // DashboardRow/HarnessCapability, `Option<String>` on AuthToken, etc.).
+    // DashboardRow/HarnessCapability, etc.).
     let schemas = doc["components"]["schemas"]
         .as_object()
         .expect("components.schemas object");
@@ -287,7 +312,6 @@ async fn openapi_json_and_docs_served_under_auth() {
         "CapabilitiesResponse",
         "HarnessCapability",
         "DashboardRow",
-        "AuthToken",
         "CreateProjectForm",
         "CreatedProject",
         "CreateSessionForm",

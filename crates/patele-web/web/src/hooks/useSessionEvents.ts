@@ -51,7 +51,13 @@ export interface SessionActivity {
 export interface SessionEvent {
   id?: string;
   sid?: string;
-  kind: "answer" | "progress" | "activity" | "session_lifecycle" | "scheduled_changed";
+  kind:
+    | "answer"
+    | "progress"
+    | "activity"
+    | "session_lifecycle"
+    | "scheduled_changed"
+    | "delta";
   content: string;
   /** Server-side frame timestamp (WEB-TS-1): RFC 3339, the same clock/shape
    *  as the mirrored `TurnRecord.ts`. Optional — an older daemon's frames
@@ -178,6 +184,12 @@ export interface UseSessionEventsResult {
   /** True when the server reported it has no live gateway (the one-shot
    *  `gateway_unavailable` SSE frame on the no-daemon path). */
   gatewayUnavailable: boolean;
+  /** Streaming assistant text accumulated from transient `delta` frames since
+   *  the last completed answer / turn boundary. Display-only: cleared when an
+   *  `answer` frame arrives (which carries the authoritative full message), on
+   *  reconnect, and when the daemon reports no turn in flight. Never enters the
+   *  `events` replay buffer. */
+  streamText: string;
   /** #247 — the daemon's last word on this session's turn: the latest
    *  `turn_state` frame, ended early by a later boundary
    *  ({@link foldTurnState}); `null` until one arrives, or after the stream
@@ -191,6 +203,9 @@ export interface UseSessionEventsResult {
 }
 
 export const SESSION_RING_CAP = 500;
+/** Hard cap on accumulated streaming text (bytes/chars) so a runaway stream
+ *  can never grow state without bound; the final answer supersedes it. */
+const STREAM_TEXT_CAP = 200_000;
 const MAX_RETRIES = 7;
 const RETRY_BASE_MS = 1000;
 const RETRY_CAP_MS = 30000;
@@ -258,7 +273,9 @@ export function parseSessionEvent(raw: string): SessionEvent | null {
           ? "session_lifecycle"
           : obj.kind === "scheduled_changed"
             ? "scheduled_changed"
-          : "answer";
+            : obj.kind === "delta"
+              ? "delta"
+              : "answer";
   const event: SessionEvent = {
     kind,
     content: typeof obj.content === "string" ? obj.content : "",
@@ -321,6 +338,63 @@ export function appendSessionEvent(
     return [...prev.slice(prev.length - SESSION_RING_CAP + 1), event];
   }
   return [...prev, event];
+}
+
+/** Fold cursor for a consumer that turns the capped `events` ring into its
+ *  own transcript accumulator (SessionView). Tracks the highest server `seq`
+ *  already folded — NOT the array length: the ring drops its oldest frame once
+ *  it is full, so its length stops growing at {@link SESSION_RING_CAP} and a
+ *  length cursor would freeze the live transcript after ~500 frames. `len` is
+ *  the legacy fallback for frames with no seq (older daemons / test doubles),
+ *  where the ring never fills in practice. */
+export interface FoldWatermark {
+  seq: number;
+  len: number;
+}
+
+export const EMPTY_FOLD_WATERMARK: FoldWatermark = { seq: 0, len: 0 };
+
+/** Drain the frames in `events` that arrived after `watermark`, plus the new
+ *  watermark. Pure — unit-testable. */
+export function drainFreshSessionEvents(
+  events: readonly SessionEvent[],
+  watermark: FoldWatermark,
+): { fresh: SessionEvent[]; watermark: FoldWatermark } {
+  const anySeq = events.some((event) => typeof event.seq === "number");
+  if (anySeq) {
+    const fresh = events.filter(
+      (event) => typeof event.seq === "number" && event.seq > watermark.seq,
+    );
+    if (fresh.length === 0) return { fresh: [], watermark };
+    const nextSeq = Math.max(
+      watermark.seq,
+      ...fresh.map((event) => event.seq as number),
+    );
+    return { fresh, watermark: { seq: nextSeq, len: watermark.len } };
+  }
+  if (events.length <= watermark.len) return { fresh: [], watermark };
+  return {
+    fresh: events.slice(watermark.len),
+    watermark: { seq: watermark.seq, len: events.length },
+  };
+}
+
+/** Index into `events` where frames that arrived AFTER a history request left
+ *  begin (the `mergeHistory` barrier). With sequenced frames this survives the
+ *  ring dropping old entries; without, it falls back to the array length
+ *  captured when the request was issued. */
+export function historyMergeBarrier(
+  events: readonly SessionEvent[],
+  foldedSeq: number,
+  lenAtRequest: number,
+): number {
+  if (foldedSeq > 0 && events.some((event) => typeof event.seq === "number")) {
+    const idx = events.findIndex(
+      (event) => typeof event.seq === "number" && event.seq > foldedSeq,
+    );
+    return idx >= 0 ? idx : events.length;
+  }
+  return Math.min(lenAtRequest, events.length);
 }
 
 /** Lifecycle states that END liveness: `evicted` (capacity stop), `stopped`
@@ -515,6 +589,7 @@ export function useSessionEvents(
   const [gatewayUnavailable, setGatewayUnavailable] = useState(false);
   const [connectionEpoch, setConnectionEpoch] = useState(0);
   const [turnState, setTurnState] = useState<SessionTurnState | null>(null);
+  const [streamText, setStreamText] = useState("");
 
   // Reset the event buffer SYNCHRONOUSLY when the sid changes (React's
   // "adjust state during render" pattern). The subscribe effect below also
@@ -534,11 +609,38 @@ export function useSessionEvents(
   // makes the reconnect watermark work.
   const lastSeenSeqRef = useRef(0);
   const watermarkSidRef = useRef<string | null>(sid);
+  // Streaming text is coalesced: each token used to setState immediately,
+  // re-rendering the whole transcript + re-parsing the growing Markdown on
+  // every delta. Buffer for ~60ms and flush once (answer / idle / close /
+  // sid change / unmount flush or discard as documented).
+  const pendingStreamRef = useRef("");
+  const streamTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flushStream = () => {
+    if (streamTimerRef.current !== null) {
+      clearTimeout(streamTimerRef.current);
+      streamTimerRef.current = null;
+    }
+    const chunk = pendingStreamRef.current;
+    if (!chunk) return;
+    pendingStreamRef.current = "";
+    setStreamText((previous) =>
+      previous.length >= STREAM_TEXT_CAP ? previous : (previous + chunk).slice(0, STREAM_TEXT_CAP),
+    );
+  };
+  const clearStream = () => {
+    if (streamTimerRef.current !== null) {
+      clearTimeout(streamTimerRef.current);
+      streamTimerRef.current = null;
+    }
+    pendingStreamRef.current = "";
+    setStreamText("");
+  };
   if (sid !== streamedSid) {
     setStreamedSid(sid);
     setEvents([]);
     setConnectionEpoch(0);
     setTurnState(null);
+    setStreamText("");
   }
 
   useEffect(() => {
@@ -563,6 +665,7 @@ export function useSessionEvents(
         setGatewayUnavailable(false);
         setConnectionEpoch(0);
         setTurnState(null);
+        clearStream();
       });
       return () => {
         cancelled = true;
@@ -576,6 +679,7 @@ export function useSessionEvents(
       setEvents([]);
       setGatewayUnavailable(false);
       setConnectionEpoch(0);
+      setStreamText("");
     });
 
     const stop = startSessionEventStream(sid, lastSeenSeqRef, {
@@ -584,9 +688,28 @@ export function useSessionEvents(
         setConnected(true);
         setLastError(null);
         setConnectionEpoch(epoch);
+        // A fresh/reconnected stream missed any deltas sent while down; the
+        // authoritative text arrives with the `answer` frame (and via history).
+        clearStream();
       },
       onEvent: (event) => {
         if (cancelled) return;
+        if (event.kind === "delta") {
+          if (event.content && pendingStreamRef.current.length < STREAM_TEXT_CAP) {
+            pendingStreamRef.current += event.content;
+            if (streamTimerRef.current === null) {
+              streamTimerRef.current = setTimeout(() => {
+                streamTimerRef.current = null;
+                flushStream();
+              }, 60);
+            }
+          }
+          return;
+        }
+        if (event.kind === "answer") {
+          // The full message landed (interim or final): drop the partial text.
+          clearStream();
+        }
         setEvents((previous) => appendSessionEvent(previous, event));
         // Queued in stream order with `onTurnState`'s update, so a busy
         // frame and the answer ending it fold in the order they arrived.
@@ -599,22 +722,32 @@ export function useSessionEvents(
         if (cancelled) return;
         setLastError(error);
         // The stream gave up: the daemon's last word may be stale now.
-        if (error) setTurnState(null);
+        if (error) {
+          setTurnState(null);
+          clearStream();
+        }
       },
       onGatewayUnavailable: () => {
         if (!cancelled) setGatewayUnavailable(true);
       },
       onTurnState: (state) => {
-        if (!cancelled) setTurnState(state);
+        if (cancelled) return;
+        if (!state.busy) clearStream();
+        setTurnState(state);
       },
     });
 
     return () => {
       cancelled = true;
+      if (streamTimerRef.current !== null) {
+        clearTimeout(streamTimerRef.current);
+        streamTimerRef.current = null;
+      }
+      pendingStreamRef.current = "";
       stop();
     };
     // `sid` keys the subscription; `enabled` toggles the whole effect.
   }, [sid, enabled]);
 
-  return { events, connected, lastError, gatewayUnavailable, connectionEpoch, turnState };
+  return { events, streamText, connected, lastError, gatewayUnavailable, connectionEpoch, turnState };
 }

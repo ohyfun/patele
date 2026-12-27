@@ -203,8 +203,18 @@ impl SessionStore {
 
     /// Drop every session of a user (user deleted / password changed).
     pub fn destroy_user(&self, user_id: &str) {
+        self.destroy_user_except(user_id, None);
+    }
+
+    /// Drop every session of `user_id` EXCEPT the one raw token `keep` (the
+    /// caller's own tab on a password change — signing the caller out of the
+    /// tab they just used contradicts "every OTHER session is signed out").
+    pub fn destroy_user_except(&self, user_id: &str, keep: Option<&str>) {
+        let keep_key = keep.filter(|token| !token.is_empty()).map(sha256_hex);
         if let Ok(mut map) = self.sessions.write() {
-            map.retain(|_, session| session.user_id != user_id);
+            map.retain(|key, session| {
+                session.user_id != user_id || keep_key.as_deref() == Some(key.as_str())
+            });
         }
         self.persist();
     }

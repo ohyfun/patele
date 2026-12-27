@@ -46,11 +46,9 @@ fn t01_help_user_facing_only() {
     // live under `project`; `attach` / `pause` / `resume` (and the chat
     // bot register / persona / add-tool ops) under `session`; `web` and
     // `probe-project` under the hidden `internal` group.
-    // v0.9.9 adds the global `skill` library group; `role` and marketplace
-    // install commands were removed.
+    // `role`, marketplace install and `skill` commands were removed.
     for required in [
-        "init", "start", "stop", "status", "project", "session", "skill", "host", "doctor",
-        "config",
+        "init", "start", "stop", "status", "project", "session", "host", "doctor", "config",
     ] {
         assert!(
             stdout.contains(required),

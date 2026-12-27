@@ -2016,7 +2016,7 @@ async fn pre_agent_policy_gate(
                     .find(|candidate| candidate.wire_name() == session.vendor)
             })
             .or(requested_vendor)
-            .unwrap_or(patele_harness::AgentVendor::Pi);
+            .unwrap_or_else(patele_harness::default_vendor);
         let caller_session = (!caller_sid.is_empty())
             .then(|| gw.session_resolve_any(&caller_sid))
             .flatten();
@@ -2744,15 +2744,15 @@ pub const PROTOCOL_SPAWN_PARAM_REMOVED: &str = "agent: `protocol` was removed; t
 /// stream-json at the gateway boundary.
 fn derive_session_protocol(vendor: patele_harness::AgentVendor) -> patele_harness::SessionProtocol {
     match vendor {
-        patele_harness::AgentVendor::Pi => patele_harness::SessionProtocol::StreamJson,
+        patele_harness::AgentVendor::Pi | patele_harness::AgentVendor::PiBolt => {
+            patele_harness::SessionProtocol::StreamJson
+        }
     }
 }
 
 /// Lowercase wire string for a spawned session's vendor (response field).
 fn session_vendor_wire(v: patele_harness::AgentVendor) -> &'static str {
-    match v {
-        patele_harness::AgentVendor::Pi => "pi",
-    }
+    v.wire_name()
 }
 
 /// `agent` — forward a task as a user turn to a session by sid.
@@ -5485,20 +5485,22 @@ fn tenant_unreachable_session_error(tool: &str) -> String {
     format!("{tool}: session not found")
 }
 
-/// Parse the optional `vendor` arg (default `pi`), lowercasing first so a
-/// stray `"Pi"` still lands in the right variant (Bug A defense). This fork
-/// drives pi only — every other vendor is refused honestly.
+/// Parse the optional `vendor` arg, lowercasing first so a stray `"Pi"` /
+/// `"PI-BOLT"` still lands in the right variant (Bug A defense). Omitted or
+/// empty ⇒ the preferred installed backend (`patele_harness::default_vendor`:
+/// Pi-Bolt when installed, else upstream Pi). Every other vendor is refused
+/// honestly.
 fn parse_session_vendor(
     args: &serde_json::Value,
 ) -> std::result::Result<patele_harness::AgentVendor, String> {
-    match args.get("vendor").and_then(|v| v.as_str()) {
-        None => Ok(patele_harness::AgentVendor::Pi),
-        Some(raw) => match raw.to_lowercase().as_str() {
-            "" | "pi" => Ok(patele_harness::AgentVendor::Pi),
-            other => Err(format!(
-                "agent: unknown vendor `{other}` (this fork drives pi only)"
-            )),
-        },
+    match args.get("vendor").and_then(|v| v.as_str()).map(str::trim) {
+        None | Some("") => Ok(patele_harness::default_vendor()),
+        Some(raw) => patele_harness::AgentVendor::parse_wire(raw).ok_or_else(|| {
+            format!(
+                "agent: unknown vendor `{}` (expected pi-bolt or pi)",
+                raw.to_lowercase()
+            )
+        }),
     }
 }
 
@@ -8501,10 +8503,16 @@ mod session_tool_tests {
     }
 
     #[test]
-    fn parse_session_vendor_defaults_to_pi_and_lowercases() {
+    fn parse_session_vendor_defaults_to_preferred_backend_and_lowercases() {
+        // Omitted / empty ⇒ preferred installed backend (Pi-Bolt when present,
+        // else upstream Pi) — machine-independent assertion.
         assert_eq!(
             parse_session_vendor(&json!({})).unwrap(),
-            patele_harness::AgentVendor::Pi
+            patele_harness::default_vendor()
+        );
+        assert_eq!(
+            parse_session_vendor(&json!({ "vendor": "" })).unwrap(),
+            patele_harness::default_vendor()
         );
         assert_eq!(
             parse_session_vendor(&json!({ "vendor": "Pi" })).unwrap(),
@@ -8514,7 +8522,14 @@ mod session_tool_tests {
             parse_session_vendor(&json!({ "vendor": "pi" })).unwrap(),
             patele_harness::AgentVendor::Pi
         );
-        // This fork drives pi only — every other vendor is refused honestly.
+        for spelling in ["pi-bolt", "PI-BOLT", "Pi-Bolt", "pibolt"] {
+            assert_eq!(
+                parse_session_vendor(&json!({ "vendor": spelling })).unwrap(),
+                patele_harness::AgentVendor::PiBolt,
+                "{spelling}"
+            );
+        }
+        // Every other vendor is refused honestly.
         for vendor in ["claude", "codex", "grok", "gpt"] {
             assert!(
                 parse_session_vendor(&json!({ "vendor": vendor })).is_err(),

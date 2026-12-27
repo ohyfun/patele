@@ -30,6 +30,9 @@ pub fn vendor_from_client(client_name: &str) -> Option<AgentVendor> {
     // Match on the leading token so e.g. `pi-cli` still lands.
     let head = name.split(['/', ' ', '_']).next().unwrap_or("");
     match head {
+        // Pi-Bolt is a drop-in rewrite of Pi; check it before the `pi` prefix
+        // so its clients are not mislabelled as upstream Pi.
+        h if h.starts_with("pi-bolt") || h.starts_with("pibolt") => Some(AgentVendor::PiBolt),
         h if h.starts_with("pi") => Some(AgentVendor::Pi),
         _ => None,
     }
@@ -48,9 +51,9 @@ pub fn external_node_meta(
     vendor: Option<AgentVendor>,
 ) -> SessionMeta {
     let now = chrono::Utc::now().to_rfc3339();
-    let resolved_vendor = vendor.unwrap_or(AgentVendor::Pi);
+    let resolved_vendor = vendor.unwrap_or_else(patele_harness::default_vendor);
     let protocol = match resolved_vendor {
-        AgentVendor::Pi => SessionProtocol::StreamJson,
+        AgentVendor::Pi | AgentVendor::PiBolt => SessionProtocol::StreamJson,
     };
     let mut meta = SessionMeta {
         model_pinned_generation: None,
@@ -78,11 +81,11 @@ pub fn external_node_meta(
         origin: SessionOrigin::Adopted,
         title: None,
         title_source: None,
+        title_updated_at: None,
         turn_count: 0,
         cost_usd: None,
         tokens_total: None,
         role_sha: None,
-        skills_sha: None,
         trigger: Some("mcp-enroll".to_string()),
         parent_sid: None,
         spawned_by_role: None,
@@ -186,7 +189,11 @@ mod tests {
     fn an_unnamed_client_still_produces_a_valid_node() {
         let meta = external_node_meta("s7", "alpha", "user:u1", "  ", None);
         assert!(meta.title.is_none(), "no fabricated label");
-        assert_eq!(meta.vendor, AgentVendor::Pi, "display fallback");
+        assert_eq!(
+            meta.vendor,
+            patele_harness::default_vendor(),
+            "display fallback = preferred installed backend"
+        );
         assert_eq!(meta.managed_by, ManagedBy::External);
     }
 

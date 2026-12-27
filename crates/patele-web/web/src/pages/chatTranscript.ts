@@ -77,8 +77,14 @@ export function appendRow(rows: TranscriptRow[], row: TranscriptRow): Transcript
  *  note. */
 export function eventToRow(ev: SessionEvent): TranscriptRow | null {
   // Capacity/lifecycle frames update shell state; they are not conversation
-  // content and must never appear as an assistant bubble.
-  if (ev.kind === "session_lifecycle" || ev.kind === "scheduled_changed") return null;
+  // content and must never appear as an assistant bubble. Streaming deltas are
+  // handled by the live stream hook (transient `streamText`), never as rows.
+  if (
+    ev.kind === "session_lifecycle" ||
+    ev.kind === "scheduled_changed" ||
+    ev.kind === "delta"
+  )
+    return null;
   // A bare/malformed activity frame (no structured payload to fold) renders
   // as a single compact mono row. Well-formed activity frames are folded by
   // {@link appendEvent} into ONE counter row, so they never reach here.
@@ -361,6 +367,8 @@ function turnFooterIndex(rows: readonly TranscriptRow[]): number {
  *  the turn's last reply as the footer (#209). This is the single entry the
  *  live SSE loop uses. */
 export function appendEvent(rows: TranscriptRow[], ev: SessionEvent): TranscriptRow[] {
+  // Streaming deltas belong to the transient `streamText` surface, not rows.
+  if (ev.kind === "delta") return rows;
   if (isTurnBoundary(ev) && ev.status && !ev.content && !ev.attachments?.length) {
     const at = turnFooterIndex(rows);
     if (at < 0) return rows;

@@ -6,8 +6,11 @@
 /** Display label for a rail / history / recent session row (v0.8.22 P1
  *  session-title system): the user-facing title when set, else the
  *  untitled placeholder. */
-export function railSessionLabel(s: { title?: string | null; role?: string }): string {
-  return s.title || "(未命名)";
+export function railSessionLabel(
+  s: { title?: string | null; role?: string },
+  lang: "zh" | "en" = "zh",
+): string {
+  return s.title || (lang === "en" ? "(Untitled)" : "(未命名)");
 }
 
 /** The rename toast: the new title, plus — always — what the VENDOR did with

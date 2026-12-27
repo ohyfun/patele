@@ -3,7 +3,7 @@
 
 import { useEffect, useState } from "react";
 
-import { getMe, type Me } from "../lib/meApi";
+import { getMeCached, type Me } from "../lib/meApi";
 
 /**
  * Fetch `/api/v1/me` once. `isAdmin` is **fail-closed**: it stays `false`
@@ -14,7 +14,7 @@ export function useMe(): { me: Me | null; isAdmin: boolean } {
   const [me, setMe] = useState<Me | null>(null);
   useEffect(() => {
     let cancelled = false;
-    getMe()
+    getMeCached()
       .then((m) => {
         if (!cancelled) setMe(m);
       })

@@ -26,8 +26,8 @@ function AuthShell({
         <div className="auth-brand">
           <ShieldCheck className="auth-mark" aria-hidden />
           <div>
-            <h1>{title}</h1>
-            <p>{subtitle}</p>
+            <h1 className="text-balance">{title}</h1>
+            <p className="text-pretty">{subtitle}</p>
           </div>
         </div>
         {children}

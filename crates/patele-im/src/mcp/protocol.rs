@@ -297,8 +297,8 @@ pub fn session_tool_definitions() -> Vec<Value> {
                 "sid": { "type": "string", "description": "Existing session to task; omit to hire a new one." },
                 "vendor": {
                     "type": "string",
-                    "enum": ["pi"],
-                    "description": "Harness for a new session (default pi)."
+                    "enum": ["pi-bolt", "pi"],
+                    "description": "Harness binary for a new session: `pi-bolt` (faster Pi rewrite, default when installed) or `pi` (upstream Pi). Omitted uses the preferred installed backend."
                 },
                 "wait": { "type": "integer", "description": "Seconds to block inline, 0-240 (default 0 = async)." },
                 "model": { "type": "string", "description": "Vendor model id." },
@@ -959,7 +959,7 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(vendors, vec!["pi"]);
+        assert_eq!(vendors, vec!["pi-bolt", "pi"]);
         let notify: Vec<&str> = props["notify"]["enum"]
             .as_array()
             .unwrap()

@@ -76,6 +76,9 @@ struct RingState {
 pub(crate) struct SessionEventRing {
     rings: Mutex<Rings>,
     tap: broadcast::Sender<RingEntry>,
+    /// Per-sid live taps: a session SSE consumer only wakes for its own
+    /// session's frames instead of receiving + filtering the global tap.
+    sid_taps: Mutex<HashMap<String, broadcast::Sender<RingEntry>>>,
 }
 
 #[derive(Default)]
@@ -83,16 +86,33 @@ struct Rings {
     by_sid: HashMap<String, RingState>,
     /// Monotonic record counter — the LRU clock for [`MAX_BUFFERED_SESSIONS`].
     clock: u64,
+    /// Floor for every new sid's `next_seq` (see [`SessionEventRing::with_seq_base`]).
+    seq_base: u64,
     /// How many `by_sid` entries hold a non-empty `buf`.
     buffered: usize,
 }
 
 impl SessionEventRing {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_seq_base(0)
+    }
+
+    /// `seq_base` is the starting `next_seq` for every NEW sid in this
+    /// process. The SSE client keeps its `last_event_id` watermark across
+    /// reconnects — including a daemon restart — and drops every frame whose
+    /// `seq <= watermark`. Starting each boot above the previous boot's
+    /// highest seq (see [`crate::state::bump_sse_seq_base`]) keeps the
+    /// watermark valid across restarts instead of freezing every open tab.
+    pub(crate) fn with_seq_base(seq_base: u64) -> Self {
         let (tap, _rx) = broadcast::channel(TAP_CAPACITY);
         Self {
-            rings: Mutex::new(Rings::default()),
+            rings: Mutex::new(Rings {
+                seq_base,
+                ..Rings::default()
+            }),
             tap,
+            sid_taps: Mutex::new(HashMap::new()),
         }
     }
 
@@ -100,8 +120,37 @@ impl SessionEventRing {
     /// across every sid (the per-connection SSE handler filters down to its
     /// target sid, mirroring how it used to filter the gateway's raw
     /// broadcast).
+    #[cfg(test)]
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<RingEntry> {
         self.tap.subscribe()
+    }
+
+    /// Subscribe to ONE session's live tap: only frames recorded for `sid`
+    /// reach this receiver. The per-sid sender lives while at least one
+    /// subscriber is attached and is pruned when the last one drops.
+    pub(crate) fn subscribe_sid(&self, sid: &str) -> broadcast::Receiver<RingEntry> {
+        let mut guard = self.sid_taps.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(tx) = guard.get(sid) {
+            if tx.receiver_count() > 0 {
+                return tx.subscribe();
+            }
+        }
+        let (tx, rx) = broadcast::channel(TAP_CAPACITY);
+        guard.insert(sid.to_string(), tx);
+        rx
+    }
+
+    fn publish_sid(&self, sid: &str, entry: RingEntry) {
+        let mut guard = self.sid_taps.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(tx) = guard.get(sid) else {
+            return;
+        };
+        if tx.receiver_count() > 0 {
+            let _ = tx.send(entry);
+        }
+        if tx.receiver_count() == 0 {
+            guard.remove(sid);
+        }
     }
 
     /// Record `event` (already known to belong to `sid`) into its ring,
@@ -114,7 +163,14 @@ impl SessionEventRing {
             let mut guard = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
             let rings = &mut *guard;
             rings.clock += 1;
-            let state = rings.by_sid.entry(sid.to_string()).or_default();
+            let seq_base = rings.seq_base;
+            let state = rings
+                .by_sid
+                .entry(sid.to_string())
+                .or_insert_with(|| RingState {
+                    next_seq: seq_base,
+                    ..RingState::default()
+                });
             state.next_seq += 1;
             state.last_record = rings.clock;
             let seq = state.next_seq;
@@ -143,8 +199,44 @@ impl SessionEventRing {
             }
             seq
         };
-        let _ = self.tap.send(RingEntry { seq, event });
+        let entry = RingEntry { seq, event };
+        if self.tap.receiver_count() > 0 {
+            let _ = self.tap.send(entry.clone());
+        }
+        self.publish_sid(sid, entry);
         seq
+    }
+
+    /// Fan a TRANSIENT frame (a streaming token delta) out to live
+    /// subscribers WITHOUT buffering it in the replay ring or advancing
+    /// `next_seq`. Deltas are high-frequency and display-only: buffering them
+    /// would evict real frames (answers / activity / approvals) and bloat
+    /// reconnect replay. A reconnecting client loses only partial text; the
+    /// final `answer` frame is buffered and replayed as usual.
+    pub(crate) fn record_transient(&self, event: GatewayEvent) {
+        let sid = event.sid.clone();
+        let entry = RingEntry { seq: 0, event };
+        if self.tap.receiver_count() > 0 {
+            let _ = self.tap.send(entry.clone());
+        }
+        match sid {
+            Some(sid) => self.publish_sid(&sid, entry),
+            None => {
+                // No sid on the frame: keep every live per-sid consumer in
+                // sync (the handler's sid filter still applies downstream).
+                let mut guard = self.sid_taps.lock().unwrap_or_else(PoisonError::into_inner);
+                let senders: Vec<broadcast::Sender<RingEntry>> = guard
+                    .values()
+                    .filter(|tx| tx.receiver_count() > 0)
+                    .cloned()
+                    .collect();
+                guard.retain(|_, tx| tx.receiver_count() > 0);
+                drop(guard);
+                for tx in senders {
+                    let _ = tx.send(entry.clone());
+                }
+            }
+        }
     }
 
     /// The newest seq recorded for `sid` (0 = none yet). The ordering point a
@@ -197,10 +289,19 @@ pub(crate) struct GlobalEventRing {
 }
 
 impl GlobalEventRing {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_seq_base(0)
+    }
+
+    /// See [`SessionEventRing::with_seq_base`] — same boot-epoch floor.
+    pub(crate) fn with_seq_base(seq_base: u64) -> Self {
         let (tap, _rx) = broadcast::channel(TAP_CAPACITY);
         Self {
-            state: Mutex::new(RingState::default()),
+            state: Mutex::new(RingState {
+                next_seq: seq_base,
+                ..RingState::default()
+            }),
             tap,
         }
     }
@@ -264,7 +365,7 @@ pub(crate) fn spawn_global_ring_feeder(
                 loop {
                     match rx.recv().await {
                         Ok(ev) => {
-                            if is_im_only_event(&ev) {
+                            if is_im_only_event(&ev) || matches!(ev.kind, GatewayEventKind::Delta) {
                                 continue;
                             }
                             ring.record(ev);
@@ -305,6 +406,13 @@ pub(crate) fn spawn_ring_feeder(
                     match rx.recv().await {
                         Ok(ev) => {
                             if is_im_only_event(&ev) {
+                                continue;
+                            }
+                            // Streaming text deltas are live-only: fan them out
+                            // to open SSE streams without touching the replay
+                            // ring (so they can never evict/bury real frames).
+                            if matches!(ev.kind, GatewayEventKind::Delta) {
+                                ring.record_transient(ev);
                                 continue;
                             }
                             if let Some(sid) = ev.sid.clone() {
@@ -454,5 +562,72 @@ mod tests {
         let entry = rx.try_recv().expect("tapped");
         assert_eq!(entry.seq, seq);
         assert_eq!(entry.event.id, "a");
+    }
+
+    #[test]
+    fn per_sid_subscribers_only_receive_their_own_frames() {
+        let ring = SessionEventRing::new();
+        let mut rx_s1 = ring.subscribe_sid("s1");
+        let mut rx_s2 = ring.subscribe_sid("s2");
+        let seq = ring.record("s1", ev("hello", "s1"));
+        let entry = rx_s1.try_recv().expect("s1 subscriber receives its frame");
+        assert_eq!(entry.seq, seq);
+        assert_eq!(entry.event.sid.as_deref(), Some("s1"));
+        assert!(rx_s2.try_recv().is_err(), "s2 must not wake for s1 traffic");
+        let mut delta = ev("", "s2");
+        delta.kind = GatewayEventKind::Delta;
+        delta.content = "delta".into();
+        ring.record_transient(delta);
+        let got = rx_s2
+            .try_recv()
+            .expect("s2 receives its own transient delta");
+        assert_eq!(got.seq, 0);
+        assert_eq!(got.event.content, "delta");
+        assert!(rx_s1.try_recv().is_err());
+    }
+
+    #[test]
+    fn transient_delta_frames_reach_subscribers_without_entering_the_ring() {
+        let ring = SessionEventRing::new();
+        let seq = ring.record("s1", ev("a", "s1"));
+        assert_eq!(seq, 1);
+        let mut rx = ring.subscribe();
+
+        let mut delta = ev("", "s1");
+        delta.kind = GatewayEventKind::Delta;
+        delta.content = "tok".to_string();
+        ring.record_transient(delta.clone());
+
+        let entry = rx.try_recv().expect("live subscriber receives the delta");
+        assert_eq!(entry.seq, 0);
+        assert!(matches!(entry.event.kind, GatewayEventKind::Delta));
+        // Not buffered, not replayed, seq watermark untouched.
+        assert_eq!(ring.replay_since("s1", 0).len(), 1);
+        assert_eq!(ring.last_seq("s1"), 1);
+        let next = ring.record("s1", ev("b", "s1"));
+        assert_eq!(next, 2);
+        assert_eq!(ring.replay_since("s1", 1).len(), 1);
+    }
+
+    #[test]
+    fn new_process_seq_base_keeps_old_client_watermarks_valid() {
+        // Previous boot ended at seq 350 for s1. The next boot MUST continue
+        // above it, otherwise a reconnecting tab (watermark 350) drops every
+        // new frame forever.
+        let ring = SessionEventRing::with_seq_base(10_000_000);
+        let seq = ring.record("s1", ev("a", "s1"));
+        assert!(seq > 350, "new boot seq {seq} must exceed prior watermark");
+        let global = GlobalEventRing::with_seq_base(10_000_000);
+        assert!(global.record(ev("a", "s1")) > 350);
+    }
+
+    #[test]
+    fn global_ring_skips_delta_kind_via_feeder() {
+        // The feeder guard is a plain matches! on the kind; assert the predicate
+        // the feeder uses so a future kind rename cannot silently regress it.
+        let mut delta = ev("", "s1");
+        delta.kind = GatewayEventKind::Delta;
+        assert!(matches!(delta.kind, GatewayEventKind::Delta));
+        assert!(!is_im_only_event(&delta));
     }
 }

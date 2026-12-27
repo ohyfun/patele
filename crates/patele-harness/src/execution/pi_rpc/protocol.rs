@@ -124,18 +124,41 @@ pub struct PiUsageCost {
 #[derive(Debug, Clone)]
 pub enum PiEvent {
     AgentStart,
-    AgentEnd { will_retry: bool },
+    AgentEnd {
+        will_retry: bool,
+    },
     AgentSettled,
     TurnStart,
     TurnEnd,
-    MessageEnd { message: Value },
-    CompactionEnd { usage: Option<PiUsage> },
+    MessageEnd {
+        message: Value,
+    },
+    /// One streaming assistant text delta from a `message_update` record
+    /// (`assistantMessageEvent.type == "text_delta"`). Display-only: the
+    /// terminal `MessageEnd` remains the authoritative message.
+    MessageDelta {
+        delta: String,
+    },
+    CompactionEnd {
+        usage: Option<PiUsage>,
+    },
     AutoRetryStart,
-    AutoRetryEnd { success: bool },
-    ToolExecutionStart { name: String, args: Value },
-    ToolExecutionEnd { name: String, is_error: bool },
+    AutoRetryEnd {
+        success: bool,
+    },
+    ToolExecutionStart {
+        name: String,
+        args: Value,
+    },
+    ToolExecutionEnd {
+        name: String,
+        is_error: bool,
+    },
     ExtensionUiRequest(PiExtensionUiRequest),
-    ExtensionError { event: String, error: String },
+    ExtensionError {
+        event: String,
+        error: String,
+    },
     Activity,
 }
 
@@ -230,8 +253,18 @@ pub fn parse_event(value: Value) -> Result<Option<PiEvent>, String> {
                 .unwrap_or("unknown extension error")
                 .to_string(),
         },
+        "message_update" => match value.get("assistantMessageEvent") {
+            Some(update) if update.get("type").and_then(Value::as_str) == Some("text_delta") => {
+                match update.get("delta").and_then(Value::as_str) {
+                    Some(delta) if !delta.is_empty() => PiEvent::MessageDelta {
+                        delta: delta.to_string(),
+                    },
+                    _ => PiEvent::Activity,
+                }
+            }
+            _ => PiEvent::Activity,
+        },
         "message_start"
-        | "message_update"
         | "tool_execution_update"
         | "queue_update"
         | "compaction_start"

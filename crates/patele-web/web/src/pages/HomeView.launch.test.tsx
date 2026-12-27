@@ -71,7 +71,11 @@ async function mountNewProject(path: string, isAdmin = true) {
       </MemoryRouter>,
     ),
   );
-  await act(() => container.querySelector<HTMLButtonElement>(".sel-item.new")!.click());
+  const select = container.querySelector<HTMLSelectElement>("[data-testid=ctx-project]")!;
+  await act(() => {
+    select.value = "__new__";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
   const input = container.querySelector<HTMLInputElement>("#newproj-path")!;
   await act(() => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, path);
@@ -84,8 +88,10 @@ async function mountNewProject(path: string, isAdmin = true) {
     });
     await settle();
   };
-  const projectLabel = () =>
-    container.querySelector("[data-testid=ctx-project] .ctx-btn .v")!.textContent;
+  const projectLabel = () => {
+    const sel = container.querySelector<HTMLSelectElement>("[data-testid=ctx-project]")!;
+    return sel.options[sel.selectedIndex]?.textContent;
+  };
   mounted.push(async () => {
     await act(() => root.unmount());
     container.remove();

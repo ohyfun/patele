@@ -14,7 +14,7 @@ Pick a one-click **Quick Start** template on the Web Console **Home** page, or a
 - **Research + Build:** *"Check community workarounds while a second Pi session prototypes the fix, then combine and verify."*
 - **Parallel Solve:** *"Send this bug to two Pi sessions in parallel to investigate independently, then compare and apply the best fix."*
 
-In Web and IM sessions, completion results are pushed back to the lead automatically, and the live delegation tree appears under **Team** (click any child node to watch or step in).
+In Web and IM sessions, completion results are pushed back to the parent automatically as a normal user-role turn; child sessions appear in the sidebar and can be opened, followed up with, or stopped via the `agent` / `agent_stop` MCP tools.
 
 ---
 

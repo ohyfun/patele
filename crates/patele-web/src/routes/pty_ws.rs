@@ -76,7 +76,7 @@ use patele_harness::{default_backend, MuxSessionId};
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::session_pane::{resolve_session_pane, PaneResolveError};
+use super::session_pane::{resolve_session_pane_in, PaneResolveError};
 use crate::pty::Subscription;
 use crate::state::AppState;
 
@@ -124,7 +124,7 @@ async fn handle_session_ws(
     // 无 gateway(standalone internal-web,无会话表)→ 503;sid 未知 → 404。
     // 不再退回 ProjectState::load + state.tmux_session(F1 后那个名字根本不
     // 对应任何活 pane,会 subscribe 空/秒断 → SPA 1s 重连循环)。
-    let (tmux_session, _resolved) = match resolve_session_pane(&app, &sid).await {
+    let (tmux_session, _resolved) = match resolve_session_pane_in(&app, &slug, &sid).await {
         Ok(pair) => pair,
         Err(PaneResolveError::NoGateway) => {
             return (

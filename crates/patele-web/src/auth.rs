@@ -98,7 +98,7 @@ pub const QUERY_PARAM: &str = "token";
 /// Auth state attached to [`AppState`].
 ///
 /// v0.8.24 — the admin token lives behind a shared `Arc<RwLock<…>>` so the
-/// self-serve reset (`POST /api/v1/me/reset-token`) can rotate it LIVE:
+/// the token file can be rotated by the operator (CLI/doctor) and read LIVE:
 /// every `AppState` clone (one per request) shares the same cell, so the
 /// new token is accepted immediately, without a daemon restart.
 #[derive(Debug, Clone)]
@@ -255,7 +255,7 @@ pub fn deny_non_admin(identity: &Identity) -> Option<Response> {
 }
 
 /// v0.8.18 档1 — the caller's OWN presented wire token (`patele:<hex>`), stashed
-/// by [`auth_layer`] so `GET /api/v1/auth/token` returns the CALLER's token, not
+/// by [`auth_layer`] so account endpoints act on the CALLER, not
 /// the admin's (a tenant must never receive the bootstrap token = escalation).
 /// Absent on the no-auth/loopback path → the endpoint reports auth-not-required.
 #[derive(Debug, Clone)]
@@ -804,7 +804,7 @@ mod tests {
         assert!(is_public_shell_path("/favicon.ico"));
         assert!(is_public_shell_path("/sw.js"));
         // The API and every other gated surface are NOT.
-        assert!(!is_public_shell_path("/api/v1/auth/token"));
+        assert!(!is_public_shell_path("/api/v1/me"));
         assert!(!is_public_shell_path("/api/v1/projects/demo/sessions"));
         assert!(!is_public_shell_path("/health"));
         // No prefix-confusion: a path that merely starts with "/app" but is not

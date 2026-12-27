@@ -41,6 +41,7 @@ use tower_http::compression::CompressionLayer;
 pub mod accounts;
 pub mod auth;
 pub mod chat_protocol;
+pub mod console;
 pub mod decisions;
 pub mod metrics;
 pub mod pty;
@@ -62,6 +63,22 @@ pub mod views;
 
 pub use auth::AuthState;
 pub use state::{AppState, ChatConns, CHAT_BACKLOG_CAP};
+
+/// Warm the Pi-transcript parse cache in the background at server start.
+/// Cold first loads parse tens of MB of JSONL; doing it off the async workers
+/// and outside the gateway mutex keeps the first `/api/v1/rail` responsive.
+pub fn spawn_pi_session_prewarm(paths: &patele_core::PatelePaths) {
+    let paths = paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let Ok(projects) = patele_core::collect_projects(&paths) else {
+            return;
+        };
+        for summary in projects {
+            let dir = paths.project_dir(&summary.state.slug);
+            patele_harness::execution::pi_sessions::warm_pi_session_caches(&dir);
+        }
+    });
+}
 
 /// Knobs accepted by [`serve`]. Mirrors the `patele web` CLI flags
 /// 1:1 so the CLI translation in `patele-cli::commands::run_web`

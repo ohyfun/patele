@@ -1675,7 +1675,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "patele-cli"
-version = "0.14.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "patele-core"
-version = "0.14.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "patele-cost"
-version = "0.14.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "serde",
@@ -1746,7 +1746,7 @@ dependencies = [
 
 [[package]]
 name = "patele-flow"
-version = "0.14.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "patele-harness",
@@ -1763,7 +1763,7 @@ dependencies = [
 
 [[package]]
 name = "patele-harness"
-version = "0.14.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1774,6 +1774,7 @@ dependencies = [
  "futures",
  "getrandom 0.2.17",
  "libc",
+ "memchr",
  "nix",
  "patele-core",
  "patele-cost",
@@ -1795,7 +1796,7 @@ dependencies = [
 
 [[package]]
 name = "patele-hooks"
-version = "0.14.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1810,7 +1811,7 @@ dependencies = [
 
 [[package]]
 name = "patele-im"
-version = "0.14.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1838,7 +1839,7 @@ dependencies = [
 
 [[package]]
 name = "patele-web"
-version = "0.14.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "argon2",

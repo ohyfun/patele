@@ -1,12 +1,11 @@
 //! Command handlers for `patele {init, new, ls, show, attach, peek,
-//! progress, doctor, config, skill, ...}`. Pure where possible (`run_ls` /
+//! progress, doctor, config, ...}`. Pure where possible (`run_ls` /
 //! `run_show` return the formatted string instead of printing) so unit
 //! tests don't need a real terminal or running daemon.
 
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use patele_core::tmux::TmuxSession;
@@ -187,9 +186,10 @@ pub fn run_init(paths: &PatelePaths, opts: InitOptions) -> Result<String> {
 
     // -- 5. Health check + optional wizard --------------------------
     let bin = current_patele_bin().ok();
-    let pi = Command::new(patele_harness::execution::pi_rpc::spawn_spec::pi_bin())
-        .arg("--version")
-        .output();
+    // Health check reports the preferred installed backend (Pi-Bolt, else pi).
+    let agent_vendor = patele_harness::default_vendor();
+    let agent_bin = patele_harness::vendor_bin(agent_vendor);
+    let pi = Command::new(&agent_bin).arg("--version").output();
     let tmux = patele_core::tmux_version();
 
     let mut out = String::new();
@@ -220,12 +220,15 @@ pub fn run_init(paths: &PatelePaths, opts: InitOptions) -> Result<String> {
     ));
 
     out.push_str("\nhealth check:\n");
+    let agent_label = agent_vendor.wire_name();
     match &pi {
         Ok(o) if o.status.success() => out.push_str(&format!(
-            "  pi       : {}\n",
+            "  {agent_label:<8} : {}\n",
             String::from_utf8_lossy(&o.stdout).trim()
         )),
-        _ => out.push_str("  pi       : NOT FOUND on PATH (install: https://pi.dev/)\n"),
+        _ => out.push_str(&format!(
+            "  {agent_label:<8} : NOT FOUND on PATH (install pi or Pi-Bolt: https://pi.dev/)\n"
+        )),
     }
     match &tmux {
         Some(version) => out.push_str(&format!("  tmux     : {version}\n")),
@@ -539,15 +542,20 @@ fn install_project_at(
 
     // A refresh keeps the recorded team unless `--force` or an explicit team.
     let team = (opts.force || opts.team.is_some()).then_some(team);
-    let created = patele_core::create_project(
-        paths,
-        &patele_core::NewProject {
-            slug,
-            dir: target,
-            team,
-            owner: requested_owner.as_deref(),
-        },
-    )?;
+    let new = patele_core::NewProject {
+        slug,
+        dir: target,
+        team,
+        owner: requested_owner.as_deref(),
+    };
+    // Only an explicit `--force` may point an already-registered slug at a
+    // different directory (step 3d advertises exactly that). Every other init
+    // refuses so one project can never silently replace another's catalog entry.
+    let created = if opts.force {
+        patele_core::create_project_retargeting(paths, &new)?
+    } else {
+        patele_core::create_project(paths, &new)?
+    };
 
     Ok(ProjectInstallReport {
         slug: slug.to_string(),
@@ -2006,577 +2014,6 @@ pub fn run_config_menu(paths: &PatelePaths) -> Result<String> {
         "q" | "Q" | "" => Ok("patele config: nothing changed.\n".to_string()),
         other => bail!("patele config: unrecognized choice {other:?} (expected 1-2 or q)"),
     }
-}
-
-/// Resolve a `--project <slug>` (or, when `None`, the current working
-/// directory canonicalized) to an existing project dir. Used by
-/// project-local skill face commands. A `slug` that isn't a
-/// registered project (or a cwd that doesn't exist) is a loud error.
-fn resolve_project_dir(paths: &PatelePaths, slug: Option<&str>) -> Result<std::path::PathBuf> {
-    let dir = match slug {
-        Some(s) => {
-            let d = paths.project_dir(s);
-            if !d.exists() {
-                bail!("no project named `{s}` (looked under {})", d.display());
-            }
-            d
-        }
-        None => std::env::current_dir().context("read cwd as the default --project target")?,
-    };
-    std::fs::canonicalize(&dir)
-        .with_context(|| format!("canonicalize project dir `{}`", dir.display()))
-}
-
-/// List the user-level library recursively.
-pub fn run_skill_list(paths: &PatelePaths, json: bool) -> Result<String> {
-    let skills = patele_core::list_library_skills(&paths.skills_dir());
-    if json {
-        return Ok(serde_json::to_string_pretty(&skills)?);
-    }
-    if skills.is_empty() {
-        return Ok(format!(
-            "no skills in the user library ({}).\n",
-            paths.skills_dir().display()
-        ));
-    }
-    let mut out = format!(
-        "{} skill(s) in {}:\n\n",
-        skills.len(),
-        paths.skills_dir().display()
-    );
-    for skill in skills {
-        out.push_str(&format!("  {}", skill.id));
-        if !skill.description.is_empty() {
-            let description: String = skill.description.chars().take(96).collect();
-            out.push_str(&format!("  — {description}"));
-        }
-        out.push('\n');
-    }
-    Ok(out)
-}
-
-/// Remove one library skill, or an arbitrary skill subtree with explicit
-/// `force`. A source root containing only nested skills is deliberately not
-/// mistaken for one skill.
-pub fn run_skill_remove(paths: &PatelePaths, id: &str, force: bool) -> Result<String> {
-    patele_core::validate_skill_library_id(id)?;
-    let target = paths.skills_dir().join(id);
-    if !target.exists() {
-        bail!(
-            "skill library entry `{id}` does not exist at {}",
-            target.display()
-        );
-    }
-    if !target.is_dir() {
-        bail!(
-            "skill library entry `{id}` is not a directory: {}",
-            target.display()
-        );
-    }
-    if !target.join("SKILL.md").is_file() && !force {
-        bail!(
-            "`{id}` is a skill tree, not a single skill (no root SKILL.md); use `patele skill source rm {id}` for a registered source, or retry with --force"
-        );
-    }
-    std::fs::remove_dir_all(&target)
-        .with_context(|| format!("remove skill library subtree {}", target.display()))?;
-    Ok(format!("Removed `{id}` from the user skill library.\n"))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum SkillSourceKind {
-    Git,
-    Path,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct SkillSourceRecord {
-    kind: SkillSourceKind,
-    origin: String,
-    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
-    r#ref: Option<String>,
-}
-
-type SkillSources = std::collections::BTreeMap<String, SkillSourceRecord>;
-
-fn skill_sources_path(paths: &PatelePaths) -> std::path::PathBuf {
-    paths.skills_dir().join(".sources.json")
-}
-
-fn load_skill_sources(paths: &PatelePaths) -> Result<SkillSources> {
-    let path = skill_sources_path(paths);
-    if !path.exists() {
-        return Ok(SkillSources::new());
-    }
-    let body = std::fs::read_to_string(&path)
-        .with_context(|| format!("read skill sources {}", path.display()))?;
-    serde_json::from_str(&body).with_context(|| format!("parse skill sources {}", path.display()))
-}
-
-fn save_skill_sources(paths: &PatelePaths, sources: &SkillSources) -> Result<()> {
-    let path = skill_sources_path(paths);
-    std::fs::create_dir_all(paths.skills_dir())
-        .with_context(|| format!("create skill library {}", paths.skills_dir().display()))?;
-    let tmp = path.with_extension("json.tmp");
-    let mut body = serde_json::to_string_pretty(sources)?;
-    body.push('\n');
-    std::fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
-}
-
-fn source_default_stem(origin: &str) -> Result<String> {
-    let path = std::path::Path::new(origin);
-    let raw = if path.exists() {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| anyhow::anyhow!("source path has no UTF-8 directory name: {origin}"))?
-            .to_string()
-    } else {
-        origin
-            .trim_end_matches(['/', '\\'])
-            .rsplit(['/', ':'])
-            .next()
-            .unwrap_or("")
-            .trim_end_matches(".git")
-            .to_string()
-    };
-    patele_core::sanitize_skill_library_id(&raw)
-}
-
-fn run_checked_command(mut command: Command, description: &str) -> Result<()> {
-    let output = command
-        .output()
-        .with_context(|| format!("run {description}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    bail!(
-        "{description} failed{}",
-        if stderr.is_empty() {
-            String::new()
-        } else {
-            format!(": {stderr}")
-        }
-    )
-}
-
-fn clone_git_source(origin: &str, target: &std::path::Path, reference: Option<&str>) -> Result<()> {
-    let mut clone = Command::new("git");
-    clone.arg("clone").arg("--").arg(origin).arg(target);
-    run_checked_command(clone, "git clone skill source")?;
-    if let Some(reference) = reference {
-        let mut checkout = Command::new("git");
-        checkout
-            .arg("-C")
-            .arg(target)
-            .args(["checkout", "--force", reference]);
-        run_checked_command(checkout, "git checkout skill source ref")?;
-    }
-    Ok(())
-}
-
-fn copy_source_tree(source: &std::path::Path, target: &std::path::Path) -> Result<()> {
-    std::fs::create_dir(target)
-        .with_context(|| format!("create source target {}", target.display()))?;
-    for entry in std::fs::read_dir(source)
-        .with_context(|| format!("read source directory {}", source.display()))?
-    {
-        let entry = entry.with_context(|| format!("read entry under {}", source.display()))?;
-        let file_type = entry
-            .file_type()
-            .with_context(|| format!("read file type for {}", entry.path().display()))?;
-        let destination = target.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_source_tree(&entry.path(), &destination)?;
-        } else if file_type.is_file() {
-            std::fs::copy(entry.path(), &destination).with_context(|| {
-                format!(
-                    "copy source file {} -> {}",
-                    entry.path().display(),
-                    destination.display()
-                )
-            })?;
-        } else {
-            bail!(
-                "source tree contains unsupported symlink or special file: {}",
-                entry.path().display()
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Register a git repository or one-time local-directory copy under the skill
-/// library and persist its update metadata.
-pub fn run_skill_source_add(
-    paths: &PatelePaths,
-    origin: &str,
-    name: Option<&str>,
-    reference: Option<&str>,
-) -> Result<String> {
-    let origin_path = std::path::Path::new(origin);
-    let local = origin_path.exists();
-    if local && !origin_path.is_dir() {
-        bail!(
-            "skill source must be a directory: {}",
-            origin_path.display()
-        );
-    }
-    let is_git = !local || origin_path.join(".git").exists();
-    if !is_git && reference.is_some() {
-        bail!("--ref is only valid for git skill sources");
-    }
-    let raw_stem = name
-        .map(str::to_string)
-        .unwrap_or(source_default_stem(origin)?);
-    let stem = patele_core::sanitize_skill_library_id(&raw_stem)?;
-    let target = paths.skills_dir().join(&stem);
-    if target.exists() {
-        bail!(
-            "skill source target `{stem}` already exists at {}; remove it first",
-            target.display()
-        );
-    }
-    let mut sources = load_skill_sources(paths)?;
-    if sources.contains_key(&stem) {
-        bail!("skill source `{stem}` is already registered");
-    }
-    let target_parent = target.parent().ok_or_else(|| {
-        anyhow::anyhow!("skill source target has no parent: {}", target.display())
-    })?;
-    std::fs::create_dir_all(target_parent)
-        .with_context(|| format!("create skill source parent {}", target_parent.display()))?;
-
-    let canonical_origin = if local {
-        std::fs::canonicalize(origin_path)
-            .with_context(|| format!("canonicalize skill source {}", origin_path.display()))?
-            .display()
-            .to_string()
-    } else {
-        origin.to_string()
-    };
-    let install = if is_git {
-        clone_git_source(&canonical_origin, &target, reference)
-    } else {
-        copy_source_tree(origin_path, &target)
-    };
-    if let Err(err) = install {
-        let _ = std::fs::remove_dir_all(&target);
-        return Err(err);
-    }
-
-    sources.insert(
-        stem.clone(),
-        SkillSourceRecord {
-            kind: if is_git {
-                SkillSourceKind::Git
-            } else {
-                SkillSourceKind::Path
-            },
-            origin: canonical_origin,
-            r#ref: reference.map(str::to_string),
-        },
-    );
-    if let Err(err) = save_skill_sources(paths, &sources) {
-        let _ = std::fs::remove_dir_all(&target);
-        return Err(err);
-    }
-    let count = patele_core::list_library_skills(&target).len();
-    Ok(format!(
-        "Added {} skill source `{stem}` at {} ({count} skill(s) discovered).\n",
-        if is_git { "git" } else { "path" },
-        target.display()
-    ))
-}
-
-fn update_git_source(target: &std::path::Path, reference: Option<&str>) -> Result<()> {
-    if let Some(reference) = reference {
-        let mut fetch = Command::new("git");
-        fetch
-            .arg("-C")
-            .arg(target)
-            .args(["fetch", "origin", reference]);
-        run_checked_command(fetch, "git fetch skill source ref")?;
-        let mut checkout = Command::new("git");
-        checkout
-            .arg("-C")
-            .arg(target)
-            .args(["checkout", "--force", "FETCH_HEAD"]);
-        run_checked_command(checkout, "git checkout fetched skill source ref")
-    } else {
-        let mut pull = Command::new("git");
-        pull.arg("-C").arg(target).args(["pull", "--ff-only"]);
-        run_checked_command(pull, "git pull skill source")
-    }
-}
-
-/// Update one or all registered skill sources.
-pub fn run_skill_source_update(
-    paths: &PatelePaths,
-    stem: Option<&str>,
-    all: bool,
-) -> Result<String> {
-    if stem.is_some() == all {
-        bail!("choose exactly one of <stem> or --all");
-    }
-    let sources = load_skill_sources(paths)?;
-    let selected: Vec<(&String, &SkillSourceRecord)> = if let Some(stem) = stem {
-        patele_core::validate_skill_library_id(stem)?;
-        let record = sources
-            .get_key_value(stem)
-            .ok_or_else(|| anyhow::anyhow!("skill source `{stem}` is not registered"))?;
-        vec![record]
-    } else {
-        sources.iter().collect()
-    };
-    let mut out = String::new();
-    for (stem, record) in selected {
-        let target = paths.skills_dir().join(stem);
-        if !target.is_dir() {
-            bail!("skill source `{stem}` is missing at {}", target.display());
-        }
-        match record.kind {
-            SkillSourceKind::Git => {
-                update_git_source(&target, record.r#ref.as_deref())?;
-                out.push_str(&format!("Updated git skill source `{stem}`.\n"));
-            }
-            SkillSourceKind::Path => out.push_str(&format!(
-                "Path skill source `{stem}` is self-managed; update is a no-op (origin {}).\n",
-                record.origin
-            )),
-        }
-    }
-    if out.is_empty() {
-        out.push_str("No skill sources are registered.\n");
-    }
-    Ok(out)
-}
-
-/// List registered skill sources.
-pub fn run_skill_source_list(paths: &PatelePaths, json: bool) -> Result<String> {
-    let sources = load_skill_sources(paths)?;
-    if json {
-        return Ok(serde_json::to_string_pretty(&sources)?);
-    }
-    if sources.is_empty() {
-        return Ok("no skill sources registered.\n".to_string());
-    }
-    let mut out = format!("{} skill source(s):\n\n", sources.len());
-    for (stem, source) in sources {
-        out.push_str(&format!(
-            "  {stem}  [{}]  {}{}\n",
-            match source.kind {
-                SkillSourceKind::Git => "git",
-                SkillSourceKind::Path => "path",
-            },
-            source.origin,
-            source
-                .r#ref
-                .as_deref()
-                .map(|reference| format!(" @ {reference}"))
-                .unwrap_or_default()
-        ));
-    }
-    Ok(out)
-}
-
-/// Remove a registered source tree and its metadata. Projects are never
-/// inspected or modified.
-pub fn run_skill_source_remove(paths: &PatelePaths, stem: &str) -> Result<String> {
-    patele_core::validate_skill_library_id(stem)?;
-    let mut sources = load_skill_sources(paths)?;
-    if sources.remove(stem).is_none() {
-        bail!("skill source `{stem}` is not registered");
-    }
-    let target = paths.skills_dir().join(stem);
-    if target.exists() {
-        std::fs::remove_dir_all(&target)
-            .with_context(|| format!("remove skill source tree {}", target.display()))?;
-    }
-    save_skill_sources(paths, &sources)?;
-    Ok(format!(
-        "Removed skill source `{stem}` and its library tree.\n"
-    ))
-}
-
-const PROJECT_SKILLS_LINK_TARGET: &str = "../.agents/skills";
-
-fn ensure_project_skill_entity(project_dir: &std::path::Path) -> Result<std::path::PathBuf> {
-    let entity = project_dir.join(".agents/skills");
-    match std::fs::symlink_metadata(&entity) {
-        Ok(metadata) if metadata.file_type().is_dir() => Ok(entity),
-        Ok(_) => bail!(
-            "project skill entity must be a real directory, not a symlink/file: {}",
-            entity.display()
-        ),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(&entity)
-                .with_context(|| format!("create project skill entity {}", entity.display()))?;
-            Ok(entity)
-        }
-        Err(err) => Err(err).with_context(|| format!("inspect {}", entity.display())),
-    }
-}
-
-fn project_skills_link_is_correct(link: &std::path::Path, entity: &std::path::Path) -> bool {
-    let Ok(target) = std::fs::read_link(link) else {
-        return false;
-    };
-    let resolved = if target.is_absolute() {
-        target
-    } else {
-        link.parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join(target)
-    };
-    matches!(
-        (std::fs::canonicalize(resolved), std::fs::canonicalize(entity)),
-        (Ok(actual), Ok(expected)) if actual == expected
-    )
-}
-
-#[cfg(unix)]
-fn create_project_skills_link(link: &std::path::Path) -> Result<()> {
-    std::os::unix::fs::symlink(PROJECT_SKILLS_LINK_TARGET, link)
-        .with_context(|| format!("create project skill link {}", link.display()))
-}
-
-#[cfg(not(unix))]
-fn create_project_skills_link(_link: &std::path::Path) -> Result<()> {
-    bail!("project skill symlink management requires Unix/WSL")
-}
-
-/// Ensure the neutral project skill entity and Pi discovery symlink.
-pub fn run_skill_ensure_project(paths: &PatelePaths, project: Option<&str>) -> Result<String> {
-    let project_dir = resolve_project_dir(paths, project)?;
-    let entity = ensure_project_skill_entity(&project_dir)?;
-    let link = project_dir.join(".claude/skills");
-    std::fs::create_dir_all(project_dir.join(".claude"))
-        .with_context(|| format!("create {}/.claude", project_dir.display()))?;
-    match std::fs::symlink_metadata(&link) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            create_project_skills_link(&link)?;
-        }
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            if !project_skills_link_is_correct(&link, &entity) {
-                bail!(
-                    "{} is a symlink to the wrong target; expected {}",
-                    link.display(),
-                    PROJECT_SKILLS_LINK_TARGET
-                );
-            }
-        }
-        Ok(metadata) if metadata.file_type().is_dir() => {
-            let empty = std::fs::read_dir(&link)
-                .with_context(|| format!("read legacy skill dir {}", link.display()))?
-                .next()
-                .is_none();
-            if !empty {
-                bail!(
-                    "legacy project skill directory {} is non-empty; use `patele skill migrate-project{}`",
-                    link.display(),
-                    project
-                        .map(|slug| format!(" --project {slug}"))
-                        .unwrap_or_default()
-                );
-            }
-            std::fs::remove_dir(&link)
-                .with_context(|| format!("remove empty legacy skill dir {}", link.display()))?;
-            create_project_skills_link(&link)?;
-        }
-        Ok(_) => bail!(
-            "{} exists but is neither a directory nor the expected symlink",
-            link.display()
-        ),
-        Err(err) => return Err(err).with_context(|| format!("inspect {}", link.display())),
-    }
-    Ok(format!(
-        "Project skill face ready:\n  entity: {}\n  claude: {} -> {}\n",
-        entity.display(),
-        link.display(),
-        PROJECT_SKILLS_LINK_TARGET
-    ))
-}
-
-/// Move legacy project-local skill directories to the neutral entity, then
-/// replace the legacy directory with the Pi discovery symlink.
-pub fn run_skill_migrate_project(paths: &PatelePaths, project: Option<&str>) -> Result<String> {
-    let project_dir = resolve_project_dir(paths, project)?;
-    let entity = ensure_project_skill_entity(&project_dir)?;
-    let legacy = project_dir.join(".claude/skills");
-    std::fs::create_dir_all(project_dir.join(".claude"))
-        .with_context(|| format!("create {}/.claude", project_dir.display()))?;
-
-    let metadata = match std::fs::symlink_metadata(&legacy) {
-        Ok(metadata) => Some(metadata),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err).with_context(|| format!("inspect {}", legacy.display())),
-    };
-    if let Some(metadata) = metadata.as_ref() {
-        if metadata.file_type().is_symlink() {
-            if project_skills_link_is_correct(&legacy, &entity) {
-                return Ok(format!(
-                    "Project skills already use the neutral entity at {}.\n",
-                    entity.display()
-                ));
-            }
-            bail!(
-                "{} is a symlink to the wrong target; refusing migration",
-                legacy.display()
-            );
-        }
-        if !metadata.file_type().is_dir() {
-            bail!(
-                "legacy project skill face is not a directory: {}",
-                legacy.display()
-            );
-        }
-
-        let mut moves = Vec::new();
-        for entry in std::fs::read_dir(&legacy)
-            .with_context(|| format!("read legacy skill dir {}", legacy.display()))?
-        {
-            let entry = entry.with_context(|| format!("read entry under {}", legacy.display()))?;
-            let file_type = entry
-                .file_type()
-                .with_context(|| format!("read file type for {}", entry.path().display()))?;
-            if !file_type.is_dir() {
-                bail!(
-                    "legacy skill face contains a non-directory entry {}; move it manually before migration",
-                    entry.path().display()
-                );
-            }
-            let destination = entity.join(entry.file_name());
-            if destination.exists() {
-                bail!(
-                    "project skill migration collision at {}; resolve it before retrying",
-                    destination.display()
-                );
-            }
-            moves.push((entry.path(), destination));
-        }
-        for (source, destination) in &moves {
-            std::fs::rename(source, destination).with_context(|| {
-                format!(
-                    "move project skill {} -> {}",
-                    source.display(),
-                    destination.display()
-                )
-            })?;
-        }
-        std::fs::remove_dir(&legacy)
-            .with_context(|| format!("remove legacy skill dir {}", legacy.display()))?;
-    }
-    create_project_skills_link(&legacy)?;
-    Ok(format!(
-        "Migrated project skills to {} and linked {} -> {}.\n",
-        entity.display(),
-        legacy.display(),
-        PROJECT_SKILLS_LINK_TARGET
-    ))
 }
 
 /// `patele remove <slug>` implementation.

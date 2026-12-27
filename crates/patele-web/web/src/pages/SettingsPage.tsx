@@ -11,15 +11,18 @@ import {
   type TenantView,
 } from "../lib/usersApi";
 import { toastBus } from "../lib/toastBus";
+import { makeT, type Lang } from "../lib/i18n";
 import {
   Badge,
   Button,
+  Skeleton,
   Card,
   Input,
   Label,
 } from "../components/ui";
 
-export function UserManagementSection() {
+export function UserManagementSection({ lang = "zh" }: { lang?: Lang }) {
+  const t = makeT(lang);
   const [users, setUsers] = useState<TenantView[] | null>(null);
   const [forbidden, setForbidden] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -64,16 +67,14 @@ export function UserManagementSection() {
     setCreating(true);
     try {
       await createUser(name, password, role);
-      toastBus.handler?.info(
-        `已创建 ${name} —— 首次登录会被要求改密码 / Created ${name}; a password change is required at first login.`,
-      );
+      toastBus.handler?.info(t("adminCreated").replace("{name}", name));
       setUsername("");
       setPassword("");
       setRole("member");
       load();
     } catch (err) {
       if (err instanceof Error && err.message === "UNAUTHENTICATED") return;
-      toastBus.handler?.error(err instanceof Error ? err.message : "create failed");
+      toastBus.handler?.error(err instanceof Error ? err.message : t("adminCreateFailed"));
     } finally {
       setCreating(false);
     }
@@ -87,7 +88,7 @@ export function UserManagementSection() {
       })
       .catch((err) => {
         if (err instanceof Error && err.message === "UNAUTHENTICATED") return;
-        toastBus.handler?.error(err instanceof Error ? err.message : "delete failed");
+        toastBus.handler?.error(err instanceof Error ? err.message : t("adminDeleteFailed"));
       });
   }
 
@@ -96,15 +97,13 @@ export function UserManagementSection() {
     setResetting(true);
     try {
       await resetUserPassword(id, resetPassword);
-      toastBus.handler?.info(
-        "密码已重置 —— 该用户下次登录必须修改 / Reset; the user must change it at next login.",
-      );
+      toastBus.handler?.info(t("adminResetDone"));
       setResetFor(null);
       setResetPassword("");
       load();
     } catch (err) {
       if (err instanceof Error && err.message === "UNAUTHENTICATED") return;
-      toastBus.handler?.error(err instanceof Error ? err.message : "reset failed");
+      toastBus.handler?.error(err instanceof Error ? err.message : t("adminResetFailed"));
     } finally {
       setResetting(false);
     }
@@ -115,13 +114,10 @@ export function UserManagementSection() {
       <div className="flex flex-col gap-1">
         <div className="flex items-center gap-2">
           <Users className="size-4 text-text-secondary" />
-          <h2 className="text-sm font-semibold text-text-primary">用户管理 · Users</h2>
-          <Badge variant="idle">管理员</Badge>
+          <h2 className="text-sm font-semibold text-text-primary text-balance">{t("adminUsersTitle")}</h2>
+          <Badge variant="idle">{t("adminBadge")}</Badge>
         </div>
-        <p className="text-[11px] text-text-muted">
-          每个账号用自己的用户名 + 密码登录;首次登录(或管理员重置后)必须先改密码。
-          admin 能管理用户与全部项目,member 只看自己创建的项目与会话。
-        </p>
+        <p className="text-[11px] text-text-muted text-pretty">{t("adminUsersDesc")}</p>
       </div>
 
       {forbidden ? (
@@ -129,45 +125,51 @@ export function UserManagementSection() {
           data-testid="settings-users-forbidden"
           className="text-[11px] font-mono text-text-dim leading-relaxed"
         >
-          仅 <b className="text-text-primary">管理员</b> 可管理用户;你当前是普通用户。
+          {t("adminForbidden")}
         </p>
       ) : (
         <div className="flex flex-col gap-3">
           <Card className="p-0">
+            <div className="users-table-wrap">
             <table className="w-full border-collapse text-[12px]">
               <thead>
                 <tr className="border-b border-surface-700">
-                  <th className="px-3 py-2 text-left text-[10px] font-semibold uppercase tracking-wider text-text-dim">
-                    用户
+                  <th className="px-3 py-2 text-left text-[10px] font-semibold uppercase text-text-dim">
+                    {t("adminColUser")}
                   </th>
-                  <th className="px-3 py-2 text-left text-[10px] font-semibold uppercase tracking-wider text-text-dim">
-                    角色
+                  <th className="px-3 py-2 text-left text-[10px] font-semibold uppercase text-text-dim">
+                    {t("adminColRole")}
                   </th>
-                  <th className="px-3 py-2 text-left text-[10px] font-semibold uppercase tracking-wider text-text-dim">
-                    创建
+                  <th className="px-3 py-2 text-left text-[10px] font-semibold uppercase text-text-dim">
+                    {t("adminColCreated")}
                   </th>
-                  <th className="px-3 py-2 text-right text-[10px] font-semibold uppercase tracking-wider text-text-dim">
-                    操作
+                  <th className="px-3 py-2 text-right text-[10px] font-semibold uppercase text-text-dim">
+                    {t("adminColActions")}
                   </th>
                 </tr>
               </thead>
               <tbody>
                 {error ? (
-                  <tr>
+                  <tr data-testid="settings-users-error">
                     <td colSpan={4} className="px-3 py-3 text-[11px] font-mono text-status-error">
-                      加载失败: {error}
+                      <span className="inline-flex flex-wrap items-center gap-2">
+                        {t("adminLoadFailed")}: {error}
+                        <Button variant="ghost" size="sm" onClick={load}>
+                          {t("retry")}
+                        </Button>
+                      </span>
                     </td>
                   </tr>
                 ) : users === null ? (
-                  <tr>
-                    <td colSpan={4} className="px-3 py-3 text-[11px] font-mono text-text-dim">
-                      loading…
+                  <tr data-testid="settings-users-loading">
+                    <td colSpan={4} className="px-3 py-3">
+                      <Skeleton className="h-5 w-full max-w-xs" />
                     </td>
                   </tr>
                 ) : users.length === 0 ? (
                   <tr>
                     <td colSpan={4} className="px-3 py-3 text-[11px] font-mono text-text-dim">
-                      还没有用户。添加一个吧。
+                      {t("adminEmpty")}
                     </td>
                   </tr>
                 ) : (
@@ -179,12 +181,12 @@ export function UserManagementSection() {
                       <td className="px-3 py-2.5">
                         <div className="flex items-center gap-2 whitespace-nowrap">
                           <span className="font-medium text-text-primary">{u.username}</span>
-                          {u.must_change_password ? <Badge variant="idle">待改密</Badge> : null}
+                          {u.must_change_password ? <Badge variant="idle">{t("adminMustChange")}</Badge> : null}
                         </div>
                       </td>
                       <td className="px-3 py-2.5">
                         <Badge variant={u.role === "admin" ? "accent" : "idle"}>
-                          {u.role}
+                          {u.role === "admin" ? t("adminRoleAdmin") : t("adminRoleMember")}
                         </Badge>
                       </td>
                       <td className="px-3 py-2.5 font-mono text-[11px] text-text-dim">
@@ -193,12 +195,12 @@ export function UserManagementSection() {
                       <td className="px-3 py-2.5 text-right">
                         {confirmDelete === u.id ? (
                           <span className="inline-flex items-center gap-1.5">
-                            <span className="text-[11px] font-mono text-status-error">删除?</span>
+                            <span className="text-[11px] font-mono text-status-error">{t("adminDeletePrompt")}</span>
                             <Button variant="destructive" size="sm" onClick={() => onDelete(u.id)}>
-                              确认
+                              {t("adminConfirm")}
                             </Button>
                             <Button variant="ghost" size="sm" onClick={() => setConfirmDelete(null)}>
-                              取消
+                              {t("cancel")}
                             </Button>
                           </span>
                         ) : resetFor === u.id ? (
@@ -207,7 +209,7 @@ export function UserManagementSection() {
                               type="password"
                               data-testid={`settings-user-reset-input-${u.id}`}
                               value={resetPassword}
-                              placeholder="新临时密码"
+                              placeholder={t("adminNewPassword")}
                               autoComplete="new-password"
                               onChange={(e) => setResetPassword(e.target.value)}
                               disabled={resetting}
@@ -219,7 +221,7 @@ export function UserManagementSection() {
                               disabled={resetting || resetPassword.length === 0}
                               onClick={() => void onReset(u.id)}
                             >
-                              确认重置
+                              {t("adminConfirmReset")}
                             </Button>
                             <Button
                               variant="ghost"
@@ -229,7 +231,7 @@ export function UserManagementSection() {
                                 setResetPassword("");
                               }}
                             >
-                              取消
+                              {t("cancel")}
                             </Button>
                           </span>
                         ) : (
@@ -244,7 +246,7 @@ export function UserManagementSection() {
                                 setConfirmDelete(null);
                               }}
                             >
-                              重置密码
+                              {t("adminResetPassword")}
                             </Button>
                             <Button
                               variant="ghost"
@@ -252,7 +254,7 @@ export function UserManagementSection() {
                               data-testid={`settings-user-delete-${u.id}`}
                               onClick={() => setConfirmDelete(u.id)}
                             >
-                              删除
+                              {t("adminDelete")}
                             </Button>
                           </span>
                         )}
@@ -262,11 +264,12 @@ export function UserManagementSection() {
                 )}
               </tbody>
             </table>
+            </div>
 
             <div className="border-t border-surface-800 px-3 py-2.5">
-              <form onSubmit={onCreate} className="flex flex-wrap items-end gap-2">
+              <form onSubmit={onCreate} className="users-create-form flex flex-wrap items-end gap-2">
                 <div className="flex flex-1 flex-col gap-1.5 min-w-40">
-                  <Label htmlFor="settings-user-username">用户名 / Username</Label>
+                  <Label htmlFor="settings-user-username">{t("adminUsername")}</Label>
                   <Input
                     id="settings-user-username"
                     type="text"
@@ -277,12 +280,12 @@ export function UserManagementSection() {
                     spellCheck={false}
                     placeholder="alice"
                     pattern="[A-Za-z][A-Za-z0-9]*"
-                    title="字母开头，只能包含字母和数字，不能为 default / Letters and digits only, starting with a letter; not `default`"
+                    title={t("adminUsernameHint")}
                     className="font-mono"
                   />
                 </div>
                 <div className="flex flex-1 flex-col gap-1.5 min-w-40">
-                  <Label htmlFor="settings-user-password">初始密码 / Password</Label>
+                  <Label htmlFor="settings-user-password">{t("adminPassword")}</Label>
                   <Input
                     id="settings-user-password"
                     type="password"
@@ -290,12 +293,12 @@ export function UserManagementSection() {
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     disabled={creating}
-                    placeholder="≥ 8 位"
+                    placeholder={t("adminPasswordPlaceholder")}
                     className="font-mono"
                   />
                 </div>
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="settings-user-role">角色 / Role</Label>
+                  <Label htmlFor="settings-user-role">{t("adminRole")}</Label>
                   <select
                     id="settings-user-role"
                     data-testid="settings-user-role"
@@ -304,8 +307,8 @@ export function UserManagementSection() {
                     onChange={(e) => setRole(e.target.value === "admin" ? "admin" : "member")}
                     className="h-9 rounded-md border border-surface-700 bg-surface-900 px-2 text-[12px] text-text-primary"
                   >
-                    <option value="member">member</option>
-                    <option value="admin">admin</option>
+                    <option value="member">{t("adminRoleMember")}</option>
+                    <option value="admin">{t("adminRoleAdmin")}</option>
                   </select>
                 </div>
                 <Button
@@ -314,20 +317,15 @@ export function UserManagementSection() {
                   data-testid="settings-user-create"
                   disabled={creating || username.trim().length === 0 || password.length === 0}
                 >
-                  {creating ? "…" : "添加用户"}
+                  {creating ? "…" : t("adminAddUser")}
                 </Button>
               </form>
             </div>
           </Card>
 
-          <p className="flex items-start gap-1.5 text-[10px] font-mono text-text-dim leading-relaxed">
+          <p className="flex items-start gap-1.5 text-[10px] font-mono text-text-dim leading-relaxed text-pretty">
             <Link2 className="size-3.5 shrink-0 translate-y-0.5" />
-            <span>
-              用户名只能包含字母和数字、必须以字母开头，且不能为 default；新用户会自动创建个人默认工作区 default。
-              初始密码只用于交接:对方首次登录后必须先改密码(管理员重置同理,并且会立刻踢掉该账号所有登录)。
-              脚本/CLI 用各自账号的 <span className="text-text-secondary">API 令牌</span>(设置 →
-              账号里生成),不共享密码。
-            </span>
+            <span>{t("adminFootnote")}</span>
           </p>
         </div>
       )}

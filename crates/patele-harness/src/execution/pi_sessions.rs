@@ -9,9 +9,11 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use base64::Engine as _;
 use chrono::{DateTime, TimeZone, Utc};
+use serde::Deserialize;
 use serde_json::Value;
 
 /// One Pi native session discovered for a workspace.
@@ -106,11 +108,74 @@ pub fn list_pi_sessions(cwd: &Path) -> Vec<PiSessionFile> {
     list_pi_sessions_in(&pi_sessions_root(), cwd)
 }
 
-/// [`list_pi_sessions`] against an explicit sessions root (testable without
-/// touching the process environment).
-pub fn list_pi_sessions_in(sessions_root: &Path, cwd: &Path) -> Vec<PiSessionFile> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+/// Parsed-transcript cache keyed by path + `(len, mtime_ns)`.
+///
+/// `list_pi_sessions_in` used to read and `serde_json`-parse EVERY `.jsonl`
+/// line in the workspace bucket on every call, and every `/api/v1/rail` poll
+/// calls it. One 9 MB transcript made a rail poll take ~600 ms *while holding
+/// the gateway mutex*, stalling every other gateway operation. Transcripts are
+/// append-only, so `(len, mtime_ns)` is a complete change key: an unchanged
+/// file is answered from memory.
+#[derive(Clone)]
+struct CachedPiSession {
+    len: u64,
+    mtime_ns: u128,
+    parsed: Option<PiSessionFile>,
+}
+
+fn pi_session_cache() -> &'static Mutex<HashMap<PathBuf, CachedPiSession>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedPiSession>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|dur| dur.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime_ns))
+}
+
+/// [`parse_pi_session_file`] with the `(len, mtime_ns)` memo in front of it.
+/// A torn or unreadable file is re-parsed on the next call, never cached as
+/// a lasting failure (its stamp changes once written).
+pub fn parse_pi_session_file_cached(path: &Path) -> Option<PiSessionFile> {
+    let Some((len, mtime_ns)) = file_stamp(path) else {
+        return parse_pi_session_file(path);
+    };
+    if let Ok(cache) = pi_session_cache().lock() {
+        if let Some(entry) = cache.get(path) {
+            if entry.len == len && entry.mtime_ns == mtime_ns {
+                return entry.parsed.clone();
+            }
+        }
+    }
+    let parsed = parse_pi_session_file(path);
+    if parsed.is_some() {
+        if let Ok(mut cache) = pi_session_cache().lock() {
+            // Bounded: a long-lived daemon sees many transcripts over time.
+            if cache.len() >= 512 {
+                cache.clear();
+            }
+            cache.insert(
+                path.to_path_buf(),
+                CachedPiSession {
+                    len,
+                    mtime_ns,
+                    parsed: parsed.clone(),
+                },
+            );
+        }
+    }
+    parsed
+}
+
+/// The Pi session bucket directories for `cwd` (normalized + canonicalized
+/// spellings). Shared by the full listing and the cheap filename lookup.
+pub fn pi_session_bucket_dirs(sessions_root: &Path, cwd: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let normalized: PathBuf = cwd.components().collect();
     dirs.push(sessions_root.join(encode_cwd(&normalized)));
@@ -120,6 +185,69 @@ pub fn list_pi_sessions_in(sessions_root: &Path, cwd: &Path) -> Vec<PiSessionFil
             dirs.push(dir);
         }
     }
+    dirs
+}
+
+/// Find a Pi transcript file for one of `wanted_ids` by its filename
+/// (`<timestamp>_<id>.jsonl`, or `<id>.jsonl`). Pi names every transcript this
+/// way, so this avoids parsing/statting every file in the bucket when only the
+/// path for one session is needed (title sync, turn sync, CLI guard).
+pub fn find_pi_session_file_by_name(
+    sessions_root: &Path,
+    cwd: &Path,
+    wanted_ids: &[String],
+) -> Option<PathBuf> {
+    if wanted_ids.is_empty() {
+        return None;
+    }
+    let mut matches: Vec<PathBuf> = Vec::new();
+    for dir in pi_session_bucket_dirs(sessions_root, cwd) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(stem) = file_name.strip_suffix(".jsonl") else {
+                continue;
+            };
+            let matched = wanted_ids.iter().any(|id| {
+                !id.is_empty()
+                    && (stem == id
+                        || stem
+                            .strip_suffix(id)
+                            .is_some_and(|prefix| prefix.ends_with('_')))
+            });
+            if matched {
+                matches.push(path);
+            }
+        }
+    }
+    // Newest filename first (Pi prefixes filenames with an ISO timestamp).
+    matches.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    matches.into_iter().next()
+}
+
+/// Warm both per-transcript caches (summary parse + `session_info` name scan)
+/// for one workspace in the background at daemon start. Cold scans of large
+/// transcripts are otherwise paid inside the gateway lock on the first rail.
+pub fn warm_pi_session_caches(cwd: &Path) {
+    for session in list_pi_sessions(cwd) {
+        let _ = latest_pi_session_name(&session.path);
+    }
+}
+
+/// [`list_pi_sessions`] against an explicit sessions root (testable without
+/// touching the process environment).
+pub fn list_pi_sessions_in(sessions_root: &Path, cwd: &Path) -> Vec<PiSessionFile> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let dirs = pi_session_bucket_dirs(sessions_root, cwd);
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -135,7 +263,7 @@ pub fn list_pi_sessions_in(sessions_root: &Path, cwd: &Path) -> Vec<PiSessionFil
             if !seen.insert(canonical.clone()) {
                 continue;
             }
-            if let Some(session) = parse_pi_session_file(&canonical) {
+            if let Some(session) = parse_pi_session_file_cached(&canonical) {
                 out.push(session);
             }
         }
@@ -192,7 +320,17 @@ pub fn pi_session_turns(path: &Path) -> Vec<PiTranscriptTurn> {
     let mut entries: Vec<Value> = Vec::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
     let mut last_id: Option<String> = None;
-    for line in reader.lines().map_while(Result::ok) {
+    let mut reader = reader;
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut raw) else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&raw);
         let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
         };
@@ -333,6 +471,32 @@ fn has_turn_content(turn: &PiTranscriptTurn) -> bool {
 
 /// Parse one Pi JSONL transcript into the listing metadata. Corrupt lines and
 /// non-session files are skipped safely.
+/// Lightweight line view for transcript summaries. Unknown fields (the giant
+/// `content` arrays, tool payloads, etc.) are skipped by serde without
+/// allocating a `Value` tree; only the few summary fields are materialized.
+/// The one line that actually needs user text is re-parsed in full below.
+#[derive(Deserialize)]
+struct PiLineSummary {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    id: Option<String>,
+    cwd: Option<String>,
+    timestamp: Option<Value>,
+    name: Option<String>,
+    provider: Option<String>,
+    #[serde(rename = "modelId")]
+    model_id: Option<String>,
+    message: Option<PiMessageSummary>,
+}
+
+#[derive(Deserialize)]
+struct PiMessageSummary {
+    role: Option<String>,
+    timestamp: Option<i64>,
+    provider: Option<String>,
+    model: Option<String>,
+}
+
 pub fn parse_pi_session_file(path: &Path) -> Option<PiSessionFile> {
     let file = std::fs::File::open(path).ok()?;
     let reader = BufReader::new(file);
@@ -351,47 +515,56 @@ pub fn parse_pi_session_file(path: &Path) -> Option<PiSessionFile> {
     let mut turn_count: u64 = 0;
     let mut observed_model: Option<String> = None;
 
-    for line in reader.lines().map_while(Result::ok) {
+    // Read raw bytes per line: `lines().map_while(Result::ok)` stopped at the
+    // first invalid-UTF-8 line (a torn concurrent append), silently ignoring
+    // every entry after it. One corrupt line must skip only itself.
+    let mut reader = reader;
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut raw) else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&raw);
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
+        let Ok(value) = serde_json::from_str::<PiLineSummary>(line) else {
             continue;
         };
-        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        let kind = value.kind.as_deref().unwrap_or("");
         if header_id.is_none() {
             if kind != "session" {
                 continue;
             }
             header_id = value
-                .get("id")
-                .and_then(Value::as_str)
+                .id
+                .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string);
-            header_cwd = value
-                .get("cwd")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            created = parse_timestamp(value.get("timestamp"));
+            header_cwd = value.cwd.unwrap_or_default();
+            created = parse_timestamp(value.timestamp.as_ref());
             continue;
         }
-        if let Some(ts) = parse_timestamp(value.get("timestamp")) {
+        if let Some(ts) = parse_timestamp(value.timestamp.as_ref()) {
             last_activity = Some(last_activity.map_or(ts, |prev| prev.max(ts)));
         }
         match kind {
             "session_info" => {
-                if let Some(name) = value.get("name").and_then(Value::as_str) {
+                if let Some(name) = value.name.as_deref() {
                     let trimmed = name.trim();
-                    session_name = (!trimmed.is_empty())
-                        .then(|| trimmed.to_string())
-                        .or(session_name);
+                    // Pi semantics: the latest entry wins, and an empty name
+                    // explicitly clears the session title.
+                    session_name = (!trimmed.is_empty()).then(|| trimmed.to_string());
                 }
             }
             "model_change" => {
-                let provider = value.get("provider").and_then(Value::as_str);
-                let model = value.get("modelId").and_then(Value::as_str);
+                let provider = value.provider.as_deref();
+                let model = value.model_id.as_deref();
                 if let (Some(provider), Some(model)) = (provider, model) {
                     if !provider.is_empty() && !model.is_empty() {
                         observed_model = Some(format!("{provider}/{model}"));
@@ -399,30 +572,35 @@ pub fn parse_pi_session_file(path: &Path) -> Option<PiSessionFile> {
                 }
             }
             "message" => {
-                let Some(message) = value.get("message") else {
+                let Some(message) = value.message.as_ref() else {
                     continue;
                 };
-                let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-                if message.get("timestamp").and_then(Value::as_i64).is_some() {
-                    if let Some(ts) = message
-                        .get("timestamp")
-                        .and_then(Value::as_i64)
-                        .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
-                    {
-                        last_activity = Some(last_activity.map_or(ts, |prev| prev.max(ts)));
-                    }
+                let role = message.role.as_deref().unwrap_or("");
+                if let Some(ts) = message
+                    .timestamp
+                    .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
+                {
+                    last_activity = Some(last_activity.map_or(ts, |prev| prev.max(ts)));
                 }
                 if role == "user" {
                     turn_count += 1;
                     if first_user_message.is_none() {
-                        let text = content_text(message.get("content"));
-                        if !text.is_empty() {
-                            first_user_message = Some(text);
+                        // Only the first user turn needs content text; parse
+                        // that single line in full instead of every line.
+                        if let Ok(full) = serde_json::from_str::<Value>(line) {
+                            let text = full
+                                .get("message")
+                                .and_then(|m| m.get("content"))
+                                .map(|content| content_text(Some(content)))
+                                .unwrap_or_default();
+                            if !text.is_empty() {
+                                first_user_message = Some(text);
+                            }
                         }
                     }
                 } else if role == "assistant" {
-                    let provider = message.get("provider").and_then(Value::as_str);
-                    let model = message.get("model").and_then(Value::as_str);
+                    let provider = message.provider.as_deref();
+                    let model = message.model.as_deref();
                     if let (Some(provider), Some(model)) = (provider, model) {
                         if !provider.is_empty() && !model.is_empty() {
                             observed_model = Some(format!("{provider}/{model}"));
@@ -664,6 +842,371 @@ fn chat_send_file_attachment(block: &Value, ts: DateTime<Utc>) -> Option<PiTrans
     })
 }
 
+// ── Pi's own session name (`/name` → `session_info` entries) ─────────────────
+
+/// The latest `session_info` name Pi recorded in a transcript — what Pi's own
+/// picker / `pi --resume` shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiSessionName {
+    /// Sanitized name; `None` when the entry explicitly CLEARED the title
+    /// (Pi writes an empty `name` to clear it).
+    pub name: Option<String>,
+    /// The entry's own timestamp (RFC3339), when present.
+    pub timestamp: Option<String>,
+}
+
+/// Append-aware memo for [`latest_pi_session_name`].
+///
+/// A transcript without any `session_info` entry (the common case for sessions
+/// never renamed) makes the backward scan walk the WHOLE file — 50 MB of JSONL
+/// per call. `/api/v1/rail` ran that for every controlled session on every
+/// poll. Transcripts are append-only, so we remember how far we scanned and
+/// only read the appended tail; a shrunken file resets to a full scan.
+#[derive(Clone)]
+struct NameScanCache {
+    len: u64,
+    mtime_ns: u128,
+    /// Byte offset just past the last complete (newline-terminated) line we
+    /// have already folded into `found`.
+    next_offset: u64,
+    found: Option<PiSessionName>,
+}
+
+fn name_scan_cache() -> &'static Mutex<HashMap<PathBuf, NameScanCache>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, NameScanCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_name_scan(path: &Path, entry: NameScanCache) {
+    if let Ok(mut cache) = name_scan_cache().lock() {
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), entry);
+    }
+}
+
+/// Forward scan of `[from, EOF)` collecting the latest `session_info` entry.
+/// Returns the new latest entry (or `None` when the chunk had none) and the
+/// offset just past the last complete line consumed.
+fn scan_session_name_forward(
+    file: &mut std::fs::File,
+    from: u64,
+    previous: Option<PiSessionName>,
+) -> Option<(Option<PiSessionName>, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    const CHUNK: usize = 64 * 1024;
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut found = previous;
+    let mut consumed_to = from;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let read = file.read(&mut buf).ok()?;
+        if read == 0 {
+            break;
+        }
+        let slice: &[u8] = &buf[..read];
+        // Whatever was pending has no newline yet; splice and continue.
+        if !pending.is_empty() {
+            pending.extend_from_slice(slice);
+            let owned = std::mem::take(&mut pending);
+            let Some(last_nl) = owned.iter().rposition(|b| *b == b'\n') else {
+                pending = owned;
+                continue;
+            };
+            process_session_name_lines(&owned[..last_nl], &mut found);
+            consumed_to += (last_nl + 1) as u64;
+            // The tail after the last newline stays pending.
+            let rest = &owned[last_nl + 1..];
+            if !rest.is_empty() {
+                pending.extend_from_slice(rest);
+            }
+            continue;
+        }
+        let Some(last_nl) = slice.iter().rposition(|b| *b == b'\n') else {
+            pending.extend_from_slice(slice);
+            continue;
+        };
+        process_session_name_lines(&slice[..last_nl], &mut found);
+        consumed_to += (last_nl + 1) as u64;
+        let rest = &slice[last_nl + 1..];
+        if !rest.is_empty() {
+            pending.extend_from_slice(rest);
+        }
+    }
+    Some((found, consumed_to))
+}
+
+fn process_session_name_lines(chunk: &[u8], found: &mut Option<PiSessionName>) {
+    for line in chunk.split(|b| *b == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("session_info") {
+            continue;
+        }
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|raw| raw.replace(['\r', '\n'], " "))
+            .map(|raw| raw.trim().to_string())
+            .filter(|raw| !raw.is_empty());
+        *found = Some(PiSessionName {
+            name,
+            timestamp: value
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        });
+    }
+}
+
+/// Read the latest `session_info` entry from a Pi transcript. `None` when the
+/// transcript has no `session_info` entry at all (Pi never named it).
+///
+/// Scans backwards in chunks so a multi-megabyte transcript (inline images)
+/// costs one tail read on the common path (Pi appends the entry), falling back
+/// to earlier chunks only when the entry sits further back. Results are memoed
+/// and appended bytes are scanned incrementally.
+pub fn latest_pi_session_name(path: &Path) -> Option<PiSessionName> {
+    let Some((len, mtime_ns)) = file_stamp(path) else {
+        return latest_pi_session_name_uncached(path);
+    };
+    let cached = name_scan_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(path).cloned());
+    if let Some(entry) = &cached {
+        if entry.len == len && entry.mtime_ns == mtime_ns {
+            return entry.found.clone();
+        }
+        if len >= entry.next_offset && len >= entry.len {
+            let Ok(mut file) = std::fs::File::open(path) else {
+                return entry.found.clone();
+            };
+            if let Some((found, consumed_to)) =
+                scan_session_name_forward(&mut file, entry.next_offset, entry.found.clone())
+            {
+                cache_name_scan(
+                    path,
+                    NameScanCache {
+                        len,
+                        mtime_ns,
+                        next_offset: consumed_to,
+                        found: found.clone(),
+                    },
+                );
+                return found;
+            }
+        }
+    }
+    let found = latest_pi_session_name_uncached(path);
+    // After a full scan the incremental cursor restarts at the last complete
+    // line boundary so an unterminated tail is re-read once it is finished.
+    let next_offset = last_complete_line_end(path).unwrap_or(0);
+    cache_name_scan(
+        path,
+        NameScanCache {
+            len,
+            mtime_ns,
+            next_offset,
+            found: found.clone(),
+        },
+    );
+    found
+}
+
+fn last_complete_line_end(path: &Path) -> Option<u64> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return Some(0);
+    }
+    use std::io::{Read, Seek, SeekFrom};
+    let mut buf = vec![0u8; 1];
+    file.seek(SeekFrom::Start(len - 1)).ok()?;
+    file.read_exact(&mut buf).ok()?;
+    if buf[0] == b'\n' {
+        return Some(len);
+    }
+    // File ends without a newline: rescan from the end at the next call by
+    // pointing at the start of that unterminated line.
+    let mut window = 64 * 1024u64;
+    loop {
+        let start = len.saturating_sub(window);
+        let mut chunk = vec![0u8; (len - start) as usize];
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_exact(&mut chunk).ok()?;
+        if let Some(pos) = chunk.iter().rposition(|b| *b == b'\n') {
+            return Some(start + pos as u64 + 1);
+        }
+        if start == 0 {
+            return Some(0);
+        }
+        window = window.saturating_mul(2);
+    }
+}
+
+fn latest_pi_session_name_uncached(path: &Path) -> Option<PiSessionName> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const CHUNK: u64 = 32 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let mut pos = len;
+    // The first (possibly partial) line of the chunk we just read is the END
+    // of a line whose beginning lives in an earlier chunk; carry it back.
+    let mut carry: Vec<u8> = Vec::new();
+    loop {
+        let start = pos.saturating_sub(CHUNK);
+        let mut combined = vec![0u8; (pos - start) as usize];
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_exact(&mut combined).ok()?;
+        combined.extend_from_slice(&carry);
+        let complete_start = if start == 0 {
+            0
+        } else {
+            match combined.iter().position(|b| *b == b'\n') {
+                Some(idx) => idx + 1,
+                None => {
+                    carry = combined;
+                    pos = start;
+                    continue;
+                }
+            }
+        };
+        for line in combined[complete_start..].split(|b| *b == b'\n').rev() {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let Ok(value) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            if value.get("type").and_then(Value::as_str) != Some("session_info") {
+                continue;
+            }
+            let name = value
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|raw| raw.replace(['\r', '\n'], " "))
+                .map(|raw| raw.trim().to_string())
+                .filter(|raw| !raw.is_empty());
+            return Some(PiSessionName {
+                name,
+                timestamp: value
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+        if start == 0 {
+            return None;
+        }
+        carry = combined[..complete_start].to_vec();
+        pos = start;
+    }
+}
+
+/// Append a `session_info` entry to a Pi transcript in Pi's own on-disk shape,
+/// so `pi --resume` / Pi's picker reads the same name patele shows. Returns the
+/// RFC3339 timestamp written (millisecond precision — what Pi itself writes).
+///
+/// **Metadata only** (red line: not a prompt): Pi's `session_info` entry never
+/// enters the model's conversation, and this is the exact entry Pi's own
+/// `setSessionName` / `/name` appends (`type`, `id`, `parentId`, `timestamp`,
+/// `name`) — nothing else in the transcript is touched.
+pub fn append_pi_session_name(path: &Path, name: &str) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    const TAIL: u64 = 64 * 1024;
+    let sanitized = name.replace(['\r', '\n'], " ");
+    let sanitized = sanitized.trim();
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(path)?;
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Pi transcript is empty (no session header)",
+        ));
+    }
+    // `parentId` is the transcript's current leaf: its last entry's `id`.
+    // Read the tail only — the leaf is always at the end of the file.
+    let tail_start = len.saturating_sub(TAIL);
+    let mut tail = vec![0u8; (len - tail_start) as usize];
+    file.seek(SeekFrom::Start(tail_start))?;
+    file.read_exact(&mut tail)?;
+    let tail_text = String::from_utf8_lossy(&tail);
+    let mut parent: Option<String> = None;
+    let mut last_line: Option<String> = None;
+    for line in tail_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        last_line = Some(trimmed.to_string());
+        if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(id) = value
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                parent = Some(id.to_string());
+            }
+        }
+    }
+    // Pi's `generateId()` shape: 8 lowercase hex chars, unique in this file.
+    let mut id = String::new();
+    for _ in 0..100 {
+        let mut bytes = [0u8; 4];
+        if getrandom::getrandom(&mut bytes).is_err() {
+            break;
+        }
+        let candidate: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        if !tail_text.contains(&format!("\"id\":\"{candidate}\""))
+            && !tail_text.contains(&format!("\"id\": \"{candidate}\""))
+        {
+            id = candidate;
+            break;
+        }
+    }
+    if id.is_empty() {
+        // Extremely unlikely (100 collisions or a failed RNG); derive a unique
+        // fallback from the clock so the tree stays valid.
+        id = format!("{:08x}", chrono::Utc::now().timestamp_millis() as u32);
+        if last_line.as_deref().is_some_and(|l| l.contains(&id)) {
+            id = format!("{:08x}", chrono::Utc::now().timestamp_micros() as u32);
+        }
+    }
+    let timestamp = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let entry = serde_json::json!({
+        "type": "session_info",
+        "id": id,
+        "parentId": parent,
+        "timestamp": timestamp,
+        "name": sanitized,
+    });
+    let needs_newline = tail.last().is_some_and(|b| *b != b'\n');
+    if needs_newline {
+        file.write_all(b"\n")?;
+    }
+    file.write_all(serde_json::to_string(&entry)?.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.flush()?;
+    file.sync_data()?;
+    Ok(timestamp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,5 +1369,225 @@ mod tests {
         let parsed = parse_pi_session_file(&path).unwrap();
         assert_eq!(parsed.title.as_deref(), Some("hello world from pi"));
         assert_eq!(parsed.observed_model, None);
+    }
+
+    #[test]
+    fn latest_pi_session_name_reads_last_entry_across_chunks() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("long.jsonl");
+        let big = "x".repeat(100 * 1024);
+        let lines = [
+            serde_json::json!({"type":"session","id":"sid-1","timestamp":"2026-01-01T10:00:00Z","cwd":"/w"}),
+            serde_json::json!({"type":"session_info","id":"n1","parentId":null,"timestamp":"2026-01-01T10:00:01Z","name":"first name"}),
+            serde_json::json!({"type":"message","id":"u1","parentId":"n1","timestamp":"2026-01-01T10:00:02Z","message":{"role":"user","content":big}}),
+            serde_json::json!({"type":"session_info","id":"n2","parentId":"u1","timestamp":"2026-01-02T10:00:00Z","name":"second name"}),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, body).unwrap();
+        let latest = latest_pi_session_name(&path).unwrap();
+        assert_eq!(latest.name.as_deref(), Some("second name"));
+        assert_eq!(latest.timestamp.as_deref(), Some("2026-01-02T10:00:00Z"));
+    }
+
+    #[test]
+    fn latest_pi_session_name_falls_back_to_earlier_chunk() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("early.jsonl");
+        let big = "y".repeat(100 * 1024);
+        let lines = [
+            serde_json::json!({"type":"session","id":"sid-2","timestamp":"2026-01-01T10:00:00Z","cwd":"/w"}),
+            serde_json::json!({"type":"session_info","id":"n1","parentId":null,"timestamp":"2026-01-01T10:00:01Z","name":"early name"}),
+            serde_json::json!({"type":"message","id":"u1","parentId":"n1","timestamp":"2026-01-01T10:00:02Z","message":{"role":"user","content":big}}),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, body).unwrap();
+        let latest = latest_pi_session_name(&path).unwrap();
+        assert_eq!(latest.name.as_deref(), Some("early name"));
+        assert_eq!(latest.timestamp.as_deref(), Some("2026-01-01T10:00:01Z"));
+    }
+
+    #[test]
+    fn latest_pi_session_name_is_none_without_an_entry_or_clears_on_empty() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("none.jsonl");
+        std::fs::write(
+            &path,
+            serde_json::json!({"type":"session","id":"sid-3","timestamp":"2026-01-01T10:00:00Z","cwd":"/w"}).to_string()
+                + "\n",
+        )
+        .unwrap();
+        assert!(latest_pi_session_name(&path).is_none());
+
+        let path2 = tmp.path().join("clear.jsonl");
+        let body = [
+            serde_json::json!({"type":"session","id":"sid-4","timestamp":"2026-01-01T10:00:00Z","cwd":"/w"}),
+            serde_json::json!({"type":"session_info","id":"n1","parentId":null,"timestamp":"2026-01-01T10:00:01Z","name":"named"}),
+            serde_json::json!({"type":"session_info","id":"n2","parentId":"n1","timestamp":"2026-01-01T10:00:02Z","name":""}),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(&path2, body).unwrap();
+        let latest = latest_pi_session_name(&path2).unwrap();
+        assert_eq!(
+            latest.name, None,
+            "an empty name explicitly clears the title"
+        );
+    }
+
+    #[test]
+    fn append_pi_session_name_writes_pis_own_entry_shape() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("s.jsonl");
+        // Deliberately no trailing newline: the append must terminate the
+        // previous line first.
+        let body = [
+            serde_json::json!({"type":"session","version":3,"id":"sid-5","timestamp":"2026-01-01T10:00:00.000Z","cwd":"/w"}),
+            serde_json::json!({"type":"message","id":"leaf1234","parentId":null,"timestamp":"2026-01-01T10:00:01.000Z","message":{"role":"user","content":"hi"}}),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(&path, body).unwrap();
+
+        let stamp = append_pi_session_name(&path, "  my\nnew title \n").unwrap();
+        assert!(
+            stamp.ends_with('Z') && stamp.contains('.'),
+            "stamp: {stamp}"
+        );
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let last = raw.lines().last().unwrap();
+        let entry: Value = serde_json::from_str(last).unwrap();
+        assert_eq!(entry["type"], "session_info");
+        assert_eq!(
+            entry["name"], "my new title",
+            "newlines collapsed + trimmed"
+        );
+        assert_eq!(entry["parentId"], "leaf1234", "parent is the current leaf");
+        assert_eq!(entry["timestamp"], stamp);
+        let id = entry["id"].as_str().unwrap();
+        assert_eq!(id.len(), 8);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+        // Every line still parses (the old last line got its newline).
+        assert!(raw
+            .lines()
+            .all(|l| serde_json::from_str::<Value>(l).is_ok()));
+        assert_eq!(
+            latest_pi_session_name(&path).unwrap().name.as_deref(),
+            Some("my new title")
+        );
+        assert_eq!(
+            parse_pi_session_file(&path).unwrap().title.as_deref(),
+            Some("my new title")
+        );
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn cached_parse_reparses_only_when_the_file_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("sess.jsonl");
+        std::fs::write(
+            &file,
+            "{\"type\":\"session\",\"id\":\"abc\",\"cwd\":\"/x\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n",
+        )
+        .unwrap();
+        let first = parse_pi_session_file_cached(&file).unwrap();
+        assert_eq!(first.id, "abc");
+        // Same stamp → same cached value even if we tamper with content that
+        // leaves (len, mtime) untouched is not possible; verify growth works.
+        std::fs::write(
+            &file,
+            concat!(
+                "{\"type\":\"session\",\"id\":\"abc\",\"cwd\":\"/x\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n",
+                "{\"type\":\"session_info\",\"name\":\"renamed\",\"timestamp\":\"2026-01-02T00:00:00Z\"}\n"
+            ),
+        )
+        .unwrap();
+        let second = parse_pi_session_file_cached(&file).unwrap();
+        assert_eq!(second.title.as_deref(), Some("renamed"));
+    }
+
+    #[test]
+    fn latest_name_reads_appended_entries_incrementally_and_sees_clears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("sess.jsonl");
+        std::fs::write(
+            &file,
+            "{\"type\":\"session\",\"id\":\"abc\",\"cwd\":\"/x\"}\n",
+        )
+        .unwrap();
+        assert_eq!(latest_pi_session_name(&file), None);
+        // Append a name entry → the incremental tail scan must see it.
+        let mut body = std::fs::read_to_string(&file).unwrap();
+        body.push_str("{\"type\":\"session_info\",\"name\":\"first\",\"timestamp\":\"t1\"}\n");
+        std::fs::write(&file, &body).unwrap();
+        assert_eq!(
+            latest_pi_session_name(&file)
+                .and_then(|n| n.name)
+                .as_deref(),
+            Some("first")
+        );
+        // Append a clearing entry (empty name) → seen too.
+        body.push_str("{\"type\":\"session_info\",\"name\":\"\",\"timestamp\":\"t2\"}\n");
+        std::fs::write(&file, &body).unwrap();
+        let cleared = latest_pi_session_name(&file).expect("entry exists");
+        assert_eq!(cleared.name, None);
+        assert_eq!(cleared.timestamp.as_deref(), Some("t2"));
+    }
+    #[test]
+    fn find_pi_session_file_by_name_matches_suffix_and_prefers_newest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let bucket = tmp
+            .path()
+            .join(encode_cwd(&project.components().collect::<PathBuf>()));
+        std::fs::create_dir_all(&bucket).unwrap();
+        std::fs::write(
+            bucket.join("2026-01-01T00-00-00-000Z_patele-s1.jsonl"),
+            "{}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bucket.join("2026-02-01T00-00-00-000Z_patele-s1.jsonl"),
+            "{}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bucket.join("2026-03-01T00-00-00-000Z_patele-s10.jsonl"),
+            "{}\n",
+        )
+        .unwrap();
+        let found = find_pi_session_file_by_name(tmp.path(), &project, &["patele-s1".to_string()])
+            .expect("filename match");
+        assert_eq!(
+            found.file_name().and_then(|n| n.to_str()),
+            Some("2026-02-01T00-00-00-000Z_patele-s1.jsonl"),
+            "suffix match must not confuse s1 with s10, newest wins"
+        );
+        assert!(find_pi_session_file_by_name(
+            tmp.path(),
+            &project,
+            &["01a2b602-9c3d-75a0-84c3-0664aab52093".to_string()]
+        )
+        .is_none());
     }
 }

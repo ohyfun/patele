@@ -13,6 +13,9 @@
 // `code: "PASSWORD_CHANGE_REQUIRED"` on every data route, so the SPA must route
 // the user to the change form before anything else.
 
+import { resetAuthRequired } from "./fetchInterceptor";
+import { clearMeCache } from "./meApi";
+
 const API = "/api/v1";
 
 export interface Account {
@@ -21,7 +24,6 @@ export interface Account {
   /** `admin` runs the instance; `member` sees only what it owns. */
   role: "admin" | "member";
   must_change_password: boolean;
-  has_api_token: boolean;
   created_at: string;
 }
 
@@ -73,6 +75,10 @@ export async function fetchMe(): Promise<
   if (!res.ok) {
     return { ok: false, failure: { kind: "error", message: messageOf(body, `HTTP ${res.status}`) } };
   }
+  // A valid identity means the expired-session latch must re-arm for the NEXT
+  // expiry; without this, a second 401 after re-login was silently ignored.
+  resetAuthRequired();
+  clearMeCache();
   return { ok: true, me: body as unknown as MeResponse };
 }
 
@@ -108,11 +114,14 @@ export async function login(
   if (!res.ok) {
     return { ok: false, failure: { kind: "error", message: messageOf(body, `HTTP ${res.status}`) } };
   }
+  resetAuthRequired();
+  clearMeCache();
   return { ok: true, me: body as unknown as MeResponse };
 }
 
 /** Drop the session (the cookie is cleared server-side too). */
 export async function logout(): Promise<void> {
+  clearMeCache();
   try {
     await fetch(`${API}/auth/logout`, {
       method: "POST",
@@ -143,35 +152,6 @@ export async function changePassword(
   } catch {
     return { ok: false, message: "network unavailable" };
   }
-  const body = await readBody(res);
-  if (!res.ok) return { ok: false, message: messageOf(body, `HTTP ${res.status}`) };
-  return { ok: true };
-}
-
-/** (Re)issue this account's personal API token — the ONLY reveal of the value. */
-export async function issueApiToken(): Promise<
-  { ok: true; wireToken: string } | { ok: false; message: string }
-> {
-  const res = await fetch(`${API}/auth/token`, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { Accept: "application/json" },
-  });
-  const body = await readBody(res);
-  if (!res.ok) return { ok: false, message: messageOf(body, `HTTP ${res.status}`) };
-  const wire = body.wire_token;
-  return typeof wire === "string"
-    ? { ok: true, wireToken: wire }
-    : { ok: false, message: "the server returned no token" };
-}
-
-/** Revoke this account's API token (scripts stop working immediately). */
-export async function revokeApiToken(): Promise<{ ok: true } | { ok: false; message: string }> {
-  const res = await fetch(`${API}/auth/token`, {
-    method: "DELETE",
-    credentials: "same-origin",
-    headers: { Accept: "application/json" },
-  });
   const body = await readBody(res);
   if (!res.ok) return { ok: false, message: messageOf(body, `HTTP ${res.status}`) };
   return { ok: true };

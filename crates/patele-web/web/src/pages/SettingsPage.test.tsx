@@ -12,4 +12,13 @@ describe("SettingsPage", () => {
     expect(html).toContain('data-testid="settings-users"');
     expect(html).toContain("用户管理 · Users");
   });
+
+  it("renders the admin console in English when lang=en", () => {
+    const html = renderToString(<UserManagementSection lang="en" />);
+    expect(html).toContain("User management");
+    expect(html).toContain("Username");
+    expect(html).toContain("Add user");
+    expect(html).not.toContain("用户管理");
+    expect(html).not.toContain("添加用户");
+  });
 });

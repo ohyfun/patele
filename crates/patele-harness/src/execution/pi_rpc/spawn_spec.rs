@@ -1,11 +1,16 @@
-//! Pure Pi RPC child argv/env construction.
+//! Pure Pi RPC child argv/env construction (both Pi-compatible vendor
+//! binaries: upstream `pi` and the `pi-bolt` rewrite).
 
 use std::path::{Path, PathBuf};
 
 use crate::execution::mcp_config::{project_bridge_child_env, SessionMcpEndpoint};
-use crate::SpawnCtx;
+use crate::{AgentVendor, SpawnCtx};
 
 pub const PI_BIN_ENV: &str = "PATELE_PI_BIN";
+pub const PI_BOLT_BIN_ENV: &str = "PATELE_PI_BOLT_BIN";
+/// Default `PATH` names for the two backends.
+pub const PI_BIN_NAME: &str = "pi";
+pub const PI_BOLT_BIN_NAME: &str = "pi-bolt";
 
 #[derive(Debug, Clone)]
 pub enum PiSessionArg {
@@ -36,30 +41,90 @@ pub struct PiSpawnSpec {
     pub cwd: PathBuf,
 }
 
-pub fn pi_bin() -> String {
-    if let Ok(path) = std::env::var(PI_BIN_ENV) {
-        let path = path.trim();
-        if !path.is_empty() {
-            return path.to_string();
-        }
+/// Env override for a vendor's binary path (`PATELE_PI_BIN` /
+/// `PATELE_PI_BOLT_BIN`).
+pub const fn vendor_bin_env(vendor: AgentVendor) -> &'static str {
+    match vendor {
+        AgentVendor::Pi => PI_BIN_ENV,
+        AgentVendor::PiBolt => PI_BOLT_BIN_ENV,
     }
-    // Prefer the bare name — it resolves on PATH at spawn time, so a user's
-    // own PATH ordering wins. A detached daemon, however, is frequently
-    // started from a non-interactive shell whose PATH omits `~/.local/bin`
-    // (a standard XDG user install dir), so `pi` lives there yet a bare `pi`
-    // dies with ENOENT. Fall back to that absolute path only when `pi` is NOT
-    // on PATH at all; the bare name stays otherwise so a real failure stays
-    // honest (and [`spawn_error_message`] names both remedies).
-    if is_on_path("pi") {
-        return "pi".to_string();
+}
+
+/// Default `PATH` name a vendor's binary is looked up under.
+pub const fn vendor_bin_name(vendor: AgentVendor) -> &'static str {
+    match vendor {
+        AgentVendor::Pi => PI_BIN_NAME,
+        AgentVendor::PiBolt => PI_BOLT_BIN_NAME,
+    }
+}
+
+fn env_override(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Resolve a vendor's binary: its `PATELE_*_BIN` override wins; else the bare
+/// name on `PATH` (so the user's PATH ordering wins); else the XDG location
+/// `~/.local/bin/<name>` when executable (a detached daemon is often started
+/// from a non-interactive shell whose PATH omits `~/.local/bin`).
+pub fn vendor_bin(vendor: AgentVendor) -> String {
+    if let Some(path) = env_override(vendor_bin_env(vendor)) {
+        return path;
+    }
+    let name = vendor_bin_name(vendor);
+    if is_on_path(name) {
+        return name.to_string();
     }
     if let Some(home) = std::env::var_os("HOME") {
-        let candidate = Path::new(&home).join(".local/bin/pi");
+        let candidate = Path::new(&home).join(".local/bin").join(name);
         if executable_file(&candidate) {
             return candidate.to_string_lossy().into_owned();
         }
     }
-    "pi".to_string()
+    name.to_string()
+}
+
+/// Upstream Pi's binary (legacy single-vendor helper; see [`vendor_bin`]).
+pub fn pi_bin() -> String {
+    vendor_bin(AgentVendor::Pi)
+}
+
+/// Whether `vendor`'s binary can be resolved RIGHT NOW: an explicit override
+/// must name an executable file; otherwise the name must be on `PATH` or at
+/// `~/.local/bin/<name>`.
+pub fn vendor_available(vendor: AgentVendor) -> bool {
+    if let Some(path) = env_override(vendor_bin_env(vendor)) {
+        return executable_file(Path::new(&path));
+    }
+    let name = vendor_bin_name(vendor);
+    if is_on_path(name) {
+        return true;
+    }
+    std::env::var_os("HOME")
+        .is_some_and(|home| executable_file(&Path::new(&home).join(".local/bin").join(name)))
+}
+
+/// Preferred backend: **Pi-Bolt when installed**, otherwise upstream Pi.
+///
+/// An explicit `PATELE_PI_BIN` override (with no `PATELE_PI_BOLT_BIN`) pins the
+/// upstream `pi` backend: that is how a fake/test harness selects its binary
+/// and how an operator opts back to upstream Pi. An explicit
+/// `PATELE_PI_BOLT_BIN` always selects Pi-Bolt (even when the path is wrong —
+/// the spawn then fails honestly instead of silently running another binary).
+pub fn default_vendor() -> AgentVendor {
+    match (env_override(PI_BOLT_BIN_ENV), env_override(PI_BIN_ENV)) {
+        (Some(_), _) => AgentVendor::PiBolt,
+        (None, Some(_)) => AgentVendor::Pi,
+        (None, None) => {
+            if vendor_available(AgentVendor::PiBolt) {
+                AgentVendor::PiBolt
+            } else {
+                AgentVendor::Pi
+            }
+        }
+    }
 }
 
 /// True when `name` is an executable file on any `PATH` entry.
@@ -90,21 +155,21 @@ fn executable_file(path: &Path) -> bool {
 
 /// Map a `pi` child spawn failure to an actionable message. A `NotFound`
 /// (ENOENT) is the single most common operator mistake — the Pi CLI is not on
-/// the daemon's PATH (or `PATELE_PI_BIN` is unset) — so name both remedies
-/// instead of leaking a bare "No such file or directory", which reads like a
-/// transient file error rather than a configuration gap. Any other io error
-/// keeps its original text.
+/// the daemon's PATH (or `PATELE_PI_BIN` / `PATELE_PI_BOLT_BIN` is unset) — so
+/// name both remedies instead of leaking a bare "No such file or directory",
+/// which reads like a transient file error rather than a configuration gap.
+/// Any other io error keeps its original text.
 pub fn spawn_error_message(bin: &str, error: std::io::Error) -> String {
     if error.kind() == std::io::ErrorKind::NotFound {
         format!(
-            "找不到 Pi 可执行文件 `{bin}` (No such file or directory) —— 请把 pi 加入 daemon 的 PATH,或设置 {PI_BIN_ENV} 指向它的完整路径;`patele doctor` 会给出当前状态"
+            "找不到 Pi / Pi-Bolt 可执行文件 `{bin}` (No such file or directory) —— 请把 pi 或 pi-bolt 加入 daemon 的 PATH,或设置 {PI_BIN_ENV} / {PI_BOLT_BIN_ENV} 指向它的完整路径;`patele doctor` 会给出当前状态"
         )
     } else {
         format!("spawn {bin}: {error}")
     }
 }
 
-pub fn build_spawn_spec(ctx: &SpawnCtx, input: PiSpawnInput) -> PiSpawnSpec {
+pub fn build_spawn_spec(vendor: AgentVendor, ctx: &SpawnCtx, input: PiSpawnInput) -> PiSpawnSpec {
     let mut args = vec!["--mode".to_string(), "rpc".to_string()];
     match input.session {
         PiSessionArg::Fresh { session_id } => {
@@ -135,7 +200,7 @@ pub fn build_spawn_spec(ctx: &SpawnCtx, input: PiSpawnInput) -> PiSpawnSpec {
     }
 
     PiSpawnSpec {
-        bin: pi_bin(),
+        bin: vendor_bin(vendor),
         args,
         env: child_env(ctx, &input.mcp),
         cwd: ctx.cwd.clone(),
@@ -181,6 +246,7 @@ mod tests {
 
     fn spec() -> PiSpawnSpec {
         build_spawn_spec(
+            AgentVendor::Pi,
             &ctx(),
             PiSpawnInput {
                 session: PiSessionArg::Fresh {

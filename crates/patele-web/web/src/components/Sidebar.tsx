@@ -13,6 +13,7 @@ import {
   ChevronDown,
   ChevronsLeft,
   ChevronsRight,
+  Clock,
   Copy,
   Folder,
   FolderMinus,
@@ -20,6 +21,7 @@ import {
   Plus,
   Search,
   Settings,
+  X,
 } from "lucide-react";
 import { CcLogo } from "./Logo";
 import { Dialog, Input } from "./ui";
@@ -40,6 +42,8 @@ export interface RailRow {
   status?: string | null;
   /** A stopped session (resume on click). */
   history?: boolean;
+  /** This chat has at least one cron task (clock before its title). */
+  cron?: boolean;
 }
 
 /** Filter rows by the sidebar query (title + sid + model + project + vendor —
@@ -160,6 +164,9 @@ export function Sidebar({
   onCollapse,
   onOpenHome,
   onNewSession,
+  onScheduleTask,
+  scheduleActive = false,
+  scheduledCount = 0,
   onNewInProject,
   onOpenSettings,
   onOpenRow,
@@ -186,6 +193,12 @@ export function Sidebar({
   /** Logo click — navigate home (`/`). */
   onOpenHome: () => void;
   onNewSession: () => void;
+  /** Navigate to the Schedule-task page; omitted ⇒ the entry is hidden. */
+  onScheduleTask?: () => void;
+  /** Highlight the Schedule-task entry (we are on `/schedule`). */
+  scheduleActive?: boolean;
+  /** Number of sessions with a future scheduled task (badge on the entry). */
+  scheduledCount?: number;
   onNewInProject: (project: string) => void;
   onOpenSettings: () => void;
   onOpenRow: (row: RailRow) => void;
@@ -252,13 +265,13 @@ export function Sidebar({
           <span className="brand">patele</span>
           <button
             type="button"
-            className="icon-btn sm"
+            className="icon-btn sm side-collapse-btn"
             onClick={() => onCollapse(true)}
-            title={t("collapse")}
-            aria-label={t("collapse")}
+            title={mobileOpen ? (lang === "en" ? "Close menu" : "关闭菜单") : t("collapse")}
+            aria-label={mobileOpen ? (lang === "en" ? "Close menu" : "关闭菜单") : t("collapse")}
             data-testid="side-collapse"
           >
-            <ChevronsLeft />
+            {mobileOpen ? <X /> : <ChevronsLeft />}
           </button>
         </div>
 
@@ -281,6 +294,23 @@ export function Sidebar({
           <Plus />
           <span>{t("newSession")}</span>
         </button>
+        {onScheduleTask ? (
+          <button
+            type="button"
+            className={`snew snew-schedule${scheduleActive ? " active" : ""}`}
+            onClick={onScheduleTask}
+            data-testid="side-schedule-task"
+            aria-current={scheduleActive ? "page" : undefined}
+          >
+            <Clock />
+            <span>{t("scheduleTask")}</span>
+            {scheduledCount > 0 ? (
+              <span className="snew-count" data-testid="side-schedule-count">
+                {scheduledCount}
+              </span>
+            ) : null}
+          </button>
+        ) : null}
 
         <div className="side-sec">
           <span>{t("workspaces")}</span>
@@ -307,7 +337,14 @@ export function Sidebar({
                   tabIndex={0}
                   onClick={() => setClosedWs((s) => ({ ...s, [project]: !s[project] }))}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") setClosedWs((s) => ({ ...s, [project]: !s[project] }));
+                    // Only the header itself toggles: Enter/Space on a nested
+                    // button (＋ / ⋯ / menu item) used to bubble up here and
+                    // also collapse the workspace.
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setClosedWs((s) => ({ ...s, [project]: !s[project] }));
+                    }
                   }}
                 >
                   <ChevronDown className={`chev ${closed ? "closed" : ""}`} />
@@ -415,13 +452,25 @@ export function Sidebar({
                               className={`srow ${row.sid === activeSid ? "active" : ""} ${row.history ? "hist" : ""}`}
                               role="button"
                               tabIndex={0}
-                              title={`${row.sid} · ${row.vendor}${row.model ? ` ${row.model}` : ""}${row.history ? ` · ${t("historySec")}` : ""}`}
+                              title={`${row.sid} · ${row.vendor}${row.model ? ` ${row.model}` : ""}`}
                               onClick={() => onOpenRow(row)}
                               onKeyDown={(e) => {
-                                if (e.key === "Enter") onOpenRow(row);
+                                if (e.target !== e.currentTarget) return;
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  onOpenRow(row);
+                                }
                               }}
                             >
-                              <span className="name">{row.label}</span>
+                              <span className="name">
+                                {row.cron ? (
+                                  <Clock
+                                    className="srow-cron"
+                                    aria-label={t("scheduleTask")}
+                                  />
+                                ) : null}
+                                <span className="srow-label">{row.label}</span>
+                              </span>
                             </div>
                           ))}
                         </>
@@ -505,7 +554,10 @@ export function Sidebar({
           tabIndex={0}
           onClick={() => onCollapse(false)}
           onKeyDown={(e) => {
-            if (e.key === "Enter") onCollapse(false);
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onCollapse(false);
+            }
           }}
         />
         <div className="avatar" title={userName} style={avatarStyle}>

@@ -24,9 +24,8 @@ pub struct RoleDetail {
     pub body: String,
 }
 
-/// Mirror of `admin_actions::validate_bot_name` (the write/PUT path
-/// validator) — kept independent here so the read-side resource API
-/// doesn't reach across modules for a few lines, and so a malicious
+/// Kept independent here so the read-side helper doesn't reach across
+/// modules for a few lines, and so a malicious
 /// `{role}` path param can never escape `.claude/agents/`. A `role`
 /// containing `/`, `\`, `..`, a leading `.`, or that is empty is
 /// rejected; only `[a-z0-9_-]` is allowed, which subsumes all of those

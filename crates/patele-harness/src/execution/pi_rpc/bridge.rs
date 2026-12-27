@@ -1,9 +1,10 @@
 //! Embedded Pi extension bridge and interaction contract.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
@@ -45,8 +46,18 @@ pub fn materialize_bridge() -> Result<PathBuf, HarnessError> {
         std::env::current_dir()?.join(root)
     };
     let runtime_dir = root.join("runtime").join("pi");
+    // Per-process cache: every cold spawn/resume used to read + compare +
+    // chmod the bridge file again. The file is content-addressed by hash, so
+    // an existing path only needs a cheap `is_file` check.
+    if let Ok(cache) = bridge_cache().lock() {
+        if let Some(path) = cache.get(&root) {
+            if path.is_file() {
+                return Ok(path.clone());
+            }
+        }
+    }
     std::fs::create_dir_all(&runtime_dir)?;
-    let hash = format!("{:x}", Sha256::digest(BRIDGE_SOURCE.as_bytes()));
+    let hash = bridge_hash();
     let path = runtime_dir.join(format!("patele-bridge-{hash}.mjs"));
     if path.exists() {
         let existing = std::fs::read(&path)?;
@@ -57,10 +68,19 @@ pub fn materialize_bridge() -> Result<PathBuf, HarnessError> {
             )));
         }
         set_private_permissions(&path)?;
+        remember_bridge(&root, &path);
         return Ok(path);
     }
 
-    let tmp = runtime_dir.join(format!(".patele-bridge-{hash}-{}.tmp", std::process::id()));
+    // Unique per materialization: `materialize_bridge` is sync and can run on
+    // concurrent tokio workers; a pid-only temp name made the loser fail the
+    // whole session spawn with AlreadyExists.
+    static BRIDGE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let tmp = runtime_dir.join(format!(
+        ".patele-bridge-{hash}-{}-{}.tmp",
+        std::process::id(),
+        BRIDGE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -88,7 +108,27 @@ pub fn materialize_bridge() -> Result<PathBuf, HarnessError> {
     if let Ok(dir) = std::fs::File::open(&runtime_dir) {
         let _ = dir.sync_all();
     }
+    remember_bridge(&root, &path);
     Ok(path)
+}
+
+fn bridge_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| format!("{:x}", Sha256::digest(BRIDGE_SOURCE.as_bytes())))
+}
+
+fn bridge_cache() -> &'static Mutex<HashMap<PathBuf, PathBuf>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_bridge(root: &std::path::Path, path: &std::path::Path) {
+    if let Ok(mut cache) = bridge_cache().lock() {
+        if cache.len() >= 64 && !cache.contains_key(root) {
+            cache.clear();
+        }
+        cache.insert(root.to_path_buf(), path.to_path_buf());
+    }
 }
 
 fn set_private_permissions(path: &std::path::Path) -> std::io::Result<()> {

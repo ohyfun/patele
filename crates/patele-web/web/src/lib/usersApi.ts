@@ -16,8 +16,7 @@ export interface TenantView {
   role: "admin" | "member";
   /** A password change is pending (fresh account / admin reset). */
   must_change_password: boolean;
-  /** Whether a personal API token exists (the value is never re-listed). */
-  has_api_token: boolean;
+  /** Reserved (kept for wire compatibility). */
   created_at: string;
 }
 

@@ -14,6 +14,8 @@ export interface SharedResourceEnvironment {
   random(): number;
   onFocus(callback: () => void): () => void;
   onVisibilityChange(callback: () => void): () => void;
+  /** Wall clock for the focus-refresh staleness gate (tests inject a fake). */
+  now?(): number;
 }
 
 export interface SharedResourceStoreOptions<T> {
@@ -23,6 +25,9 @@ export interface SharedResourceStoreOptions<T> {
   failureBaseMs?: number;
   failureCapMs?: number;
   jitterRatio?: number;
+  /** Skip focus/visibility refreshes within this many ms of the last
+   *  successful fetch (slow-moving stores: alt-tabbing must not re-fetch). */
+  focusRefreshMinGapMs?: number;
   env?: SharedResourceEnvironment;
 }
 
@@ -54,6 +59,7 @@ export const defaultSharedResourceEnvironment: SharedResourceEnvironment = {
     document.addEventListener("visibilitychange", callback);
     return () => document.removeEventListener("visibilitychange", callback);
   },
+  now: () => Date.now(),
 };
 
 /**
@@ -75,6 +81,10 @@ export function createSharedResourceStore<T>(
   let active: { controller: AbortController } | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let failures = 0;
+  let lastSuccessAt = 0;
+  // No injected clock (test doubles) ⇒ the staleness gate is disabled.
+  const now = (): number => (env.now ? env.now() : 0);
+  const focusMinGapMs = options.focusRefreshMinGapMs ?? 0;
   let removeFocus: (() => void) | null = null;
   let removeVisibility: (() => void) | null = null;
 
@@ -138,6 +148,7 @@ export function createSharedResourceStore<T>(
         active = null;
         if (request.controller.signal.aborted || listeners.size === 0 || env.isHidden()) return;
         failures = 0;
+        lastSuccessAt = now();
         setSnapshot({ data, loading: false, error: null });
         if (options.intervalMs !== undefined) schedule(options.intervalMs);
       },
@@ -151,16 +162,29 @@ export function createSharedResourceStore<T>(
     attempt();
   };
 
+  /** Focus/visibility wake: throttled by the staleness gate when configured. */
+  const refreshOnWake = (): void => {
+    if (
+      env.now &&
+      focusMinGapMs > 0 &&
+      lastSuccessAt > 0 &&
+      now() - lastSuccessAt < focusMinGapMs
+    ) {
+      return;
+    }
+    refresh();
+  };
+
   const pause = (): void => {
     clearPendingTimer();
     abortActive();
   };
 
   const start = (): void => {
-    removeFocus = env.onFocus(refresh);
+    removeFocus = env.onFocus(refreshOnWake);
     removeVisibility = env.onVisibilityChange(() => {
       if (env.isHidden()) pause();
-      else refresh();
+      else refreshOnWake();
     });
     if (!env.isHidden()) attempt();
   };

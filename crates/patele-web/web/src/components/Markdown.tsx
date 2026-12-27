@@ -19,12 +19,21 @@ export function Markdown({
   className,
   onFileOpen,
   resolveFilePreview,
+  lang = "zh",
 }: {
   content: string;
   className?: string;
   onFileOpen?: (target: FileTarget) => void;
   resolveFilePreview?: (target: FileTarget, renew?: boolean) => Promise<string | null>;
+  lang?: "zh" | "en";
 }) {
+  const labels = useMemo(
+    () =>
+      lang === "en"
+        ? { copy: "Copy code", copied: "Copied", failed: "Copy failed — click to retry" }
+        : { copy: "复制代码", copied: "已复制", failed: "复制失败，点击重试" },
+    [lang],
+  );
   const ref = useRef<HTMLDivElement>(null);
   const previewLinks = useRef(new WeakMap<Element, FileTarget>());
   const ordinaryLinks = useRef(new WeakSet<Element>());
@@ -49,14 +58,14 @@ export function Markdown({
         btn.title = text;
         btn.innerHTML = icon;
       };
-      label("复制代码", COPY_ICON);
+      label(labels.copy, COPY_ICON);
       btn.addEventListener("click", async () => {
         const code = pre.querySelector("code")?.textContent ?? "";
         const copied = await copyText(code);
         if (!root.contains(btn)) return;
-        label(copied ? "已复制" : "复制失败，点击重试", copied ? CHECK_ICON : ERROR_ICON);
+        label(copied ? labels.copied : labels.failed, copied ? CHECK_ICON : ERROR_ICON);
         const timer = window.setTimeout(() => {
-          label("复制代码", COPY_ICON);
+          label(labels.copy, COPY_ICON);
           timers.delete(timer);
         }, 1600);
         timers.add(timer);
@@ -68,7 +77,7 @@ export function Markdown({
       timers.forEach(window.clearTimeout);
       buttons.forEach((button) => button.remove());
     };
-  }, [html]);
+  }, [html, labels]);
 
   useEffect(() => {
     const root = ref.current;

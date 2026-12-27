@@ -122,14 +122,15 @@ async fn login_sets_a_session_cookie_and_forces_the_first_password_change() {
         .unwrap();
     assert_eq!(changed.status(), 200, "{}", changed.text().await.unwrap());
 
-    // The old cookie is dead (changing the key signs the old tabs out) …
-    let stale = c
+    // The caller's own tab stays signed in (changing the password signs out
+    // every OTHER session, not the one the user just used) …
+    let current = c
         .get(format!("{base}/auth/me"))
         .header("cookie", &cookie)
         .send()
         .await
         .unwrap();
-    assert_eq!(stale.status(), 401);
+    assert_eq!(current.status(), 200);
 
     // … and the NEW password logs in, with no pending change.
     let resp = c
@@ -367,72 +368,6 @@ async fn five_failed_logins_are_throttled() {
         .await
         .unwrap();
     assert_eq!(throttled.status(), 429);
-}
-
-#[tokio::test]
-async fn a_personal_api_token_authenticates_scripts_but_not_the_reset_of_the_world() {
-    let tmp = TempDir::new().unwrap();
-    let paths = fake_paths(tmp.path());
-    std::fs::create_dir_all(paths.secrets_dir()).unwrap();
-    std::fs::write(paths.web_token_path(), ADMIN_HEX).unwrap();
-    patele_web::accounts::ensure_bootstrap_admin(&paths.users_dir(), &paths.web_token_path())
-        .unwrap();
-    let state = AppState::with_auth(
-        paths.clone(),
-        AuthState::enabled_at(ADMIN_HEX.into(), paths.secrets_dir().join("sessions.json")),
-    );
-    let addr = spawn(state).await;
-    let c = client();
-    let base = format!("http://{addr}/api/v1");
-
-    // The bootstrap account adopted the legacy admin token as its API token.
-    let ok = c
-        .get(format!("{base}/auth/me"))
-        .header("Authorization", format!("Bearer patele:{ADMIN_HEX}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(ok.status(), 200);
-
-    // Rotating it invalidates the old value immediately.
-    let rotated: Value = c
-        .post(format!("{base}/auth/token"))
-        .header("Authorization", format!("Bearer patele:{ADMIN_HEX}"))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let wire = rotated["wire_token"].as_str().unwrap().to_string();
-    assert_eq!(
-        std::fs::read_to_string(paths.web_token_path())
-            .unwrap()
-            .trim(),
-        wire.strip_prefix("patele:").unwrap(),
-        "the admin API token file follows the rotation"
-    );
-    let old = c
-        .get(format!("{base}/auth/me"))
-        .header("Authorization", format!("Bearer patele:{ADMIN_HEX}"))
-        .send()
-        .await
-        .unwrap();
-    let old_status = old.status();
-    let old_body = old.text().await.unwrap_or_default();
-    assert_eq!(old_status, 401, "the previous token is dead: {old_body}");
-    let new_resp = c
-        .get(format!("{base}/auth/me"))
-        .header("Authorization", format!("Bearer {wire}"))
-        .send()
-        .await
-        .unwrap();
-    let new_status = new_resp.status();
-    let new_body = new_resp.text().await.unwrap_or_default();
-    assert_eq!(old_status, 401, "the previous token is dead");
-    assert_eq!(new_status, 200, "the new token works: {new_body}");
 }
 
 #[tokio::test]

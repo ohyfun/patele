@@ -51,12 +51,16 @@ pub type AdapterFactory = Arc<
     dyn Fn(AgentVendor, SessionProtocol) -> Arc<dyn HarnessAdapter + Send + Sync> + Send + Sync,
 >;
 
-/// Pick the canonical production adapter. This fork drives pi only: every
-/// `(vendor, protocol)` pair resolves to the ONE [`PiRpcAdapter`] singleton.
+/// Pick the canonical production adapter. Two Pi-compatible backends share
+/// one RPC adapter implementation (same protocol, agent dir and session
+/// format): **Pi-Bolt** (the preferred default) and upstream **Pi** (the
+/// fallback). One adapter singleton exists per vendor, so each keeps its own
+/// live-session registry / model-catalog key; every factory call clones the
+/// `Arc` matching the requested `vendor`.
 ///
-/// F10: **per-vendor singleton.** Exactly ONE adapter is constructed here;
-/// every factory call `.clone()`s its `Arc` so the adapter's live-session
-/// registry is shared across all chat sessions.
+/// F10: **per-vendor singleton.** Exactly ONE adapter per vendor is
+/// constructed here; every factory call `.clone()`s its `Arc` so the adapter's
+/// live-session registry is shared across all chat sessions of that vendor.
 ///
 pub fn default_adapter_factory() -> AdapterFactory {
     default_adapter_factory_with_pi_handle().0
@@ -94,15 +98,25 @@ fn pi_role_reader() -> PiRoleReader {
 /// root (`patele start`) gets its handle from [`build_gateway_for_daemon`],
 /// which also routes through here.
 pub fn default_adapter_factory_with_pi_handle() -> (AdapterFactory, Arc<PiRpcAdapter>) {
-    let pi_rpc = Arc::new(PiRpcAdapter::new(pi_role_reader()));
+    let pi_rpc = Arc::new(PiRpcAdapter::new(AgentVendor::Pi, pi_role_reader()));
+    let pi_bolt_rpc = Arc::new(PiRpcAdapter::new(AgentVendor::PiBolt, pi_role_reader()));
     let pi: Arc<dyn HarnessAdapter + Send + Sync> = pi_rpc.clone();
-    // Vendor-first factory: pi is the only arm; the protocol axis is ignored.
+    let pi_bolt: Arc<dyn HarnessAdapter + Send + Sync> = pi_bolt_rpc.clone();
+    // Vendor-first factory; the protocol axis is ignored (both are stream-json).
     let factory: AdapterFactory = Arc::new(
         move |vendor: AgentVendor, _protocol: SessionProtocol| match vendor {
             AgentVendor::Pi => Arc::clone(&pi),
+            AgentVendor::PiBolt => Arc::clone(&pi_bolt),
         },
     );
-    (factory, pi_rpc)
+    // The paired handle is the preferred default backend's singleton (Pi-Bolt
+    // when installed, else Pi) — kept for composition-root symmetry and tests.
+    let handle = if patele_harness::default_vendor() == AgentVendor::PiBolt {
+        pi_bolt_rpc
+    } else {
+        pi_rpc
+    };
+    (factory, handle)
 }
 
 fn format_gateway_user_error(err: &anyhow::Error) -> String {
@@ -1695,6 +1709,7 @@ async fn deliver_gateway_event(
         GatewayEventKind::Delegation { .. }
             | GatewayEventKind::SessionLifecycle { .. }
             | GatewayEventKind::ScheduledChanged
+            | GatewayEventKind::Delta
     ) {
         return;
     }
@@ -1750,6 +1765,9 @@ async fn deliver_gateway_event(
         // so this is a strict no-op (no send / no edit): IM delivery
         // stays byte-identical to before the Activity event existed.
         GatewayEventKind::Activity { .. } => {}
+        // Streaming text deltas are web-only (broadcast-only, never sent on
+        // the IM delivery leg); no-op arm for exhaustiveness.
+        GatewayEventKind::Delta => {}
         // v0.9.0 W4 — unreachable in practice (the early return above
         // already skips every `Delegation` event before this match), but
         // the arm must exist for exhaustiveness and stays correct if that
@@ -2865,7 +2883,7 @@ mod tests {
         );
         let root = TempDir::new().unwrap();
         let gateway = Arc::new(Mutex::new(Gateway::new(
-            Arc::new(PiRpcAdapter::new(pi_role_reader())),
+            Arc::new(PiRpcAdapter::new(AgentVendor::Pi, pi_role_reader())),
             "alpha",
             root.path(),
         )));

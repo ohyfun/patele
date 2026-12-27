@@ -10,6 +10,8 @@ import {
   projectRelativePath,
   supportsFilePreview,
   supportsPreviewPath,
+  uploadFile,
+  type FileScope,
   type ProjectFiles,
 } from "./filesApi";
 
@@ -237,5 +239,51 @@ describe("hybrid lazy subdirectory loading", () => {
     );
     expect(step3.hardTruncated).toBe(true);
     expect(step3.tree.truncated).toBe(true);
+  });
+});
+
+describe("console file scope", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("targets /api/v1/console/files for the console scope", async () => {
+    const fetcher = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            root: "/home/user",
+            paths: ["notes.md"],
+            unloaded_dirs: [],
+            git_status: {},
+            truncated: false,
+          }),
+        ),
+    );
+    vi.stubGlobal("fetch", fetcher);
+    const scope: FileScope = { kind: "console" };
+    const tree = await getProjectFiles(scope);
+    expect(tree.root).toBe("/home/user");
+    expect(fetcher.mock.calls[0]?.[0]).toBe("/api/v1/console/files");
+    await getProjectFiles(scope, { dir: "work" });
+    expect(fetcher.mock.calls[1]?.[0]).toBe("/api/v1/console/files?dir=work");
+  });
+
+  it("uploads to the console endpoint with the file name in the query", async () => {
+    const fetcher = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ name: "shot.png", path: "shot.png", size: 3 }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetcher);
+    const file = new File(["abc"], "shot.png", { type: "image/png" });
+    const saved = await uploadFile({ kind: "console" }, file);
+    expect(saved).toEqual({ name: "shot.png", path: "shot.png", size: 3 });
+    const [url, init] = fetcher.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/v1/console/files/upload?name=shot.png");
+    expect(init.method).toBe("POST");
+    expect(init.body).toBe(file);
   });
 });

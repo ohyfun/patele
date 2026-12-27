@@ -188,11 +188,6 @@ enum Command {
         #[command(subcommand)]
         cmd: SessionCommand,
     },
-    /// Manage the user-level skill library and project skill links.
-    Skill {
-        #[command(subcommand)]
-        cmd: SkillCommand,
-    },
     /// Multi-host operations: join a satellite, mint join tokens, deregister, list.
     Host {
         #[command(subcommand)]
@@ -421,62 +416,6 @@ enum ProjectCommand {
         /// Project slug to stop.
         slug: String,
     },
-}
-
-#[derive(Subcommand)]
-enum SkillCommand {
-    /// List the user-level skill library recursively.
-    Ls {
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-    /// Remove one skill, or a whole skill tree with explicit --force.
-    Rm {
-        id: String,
-        #[arg(long, default_value_t = false)]
-        force: bool,
-    },
-    /// Register, update, list, or remove external skill sources.
-    Source {
-        #[command(subcommand)]
-        cmd: SkillSourceCommand,
-    },
-    /// Ensure `.agents/skills` plus the Pi discovery symlink.
-    EnsureProject {
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
-    },
-    /// Move legacy project skills into `.agents/skills` and link Pi to it.
-    MigrateProject {
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum SkillSourceCommand {
-    /// Clone a git source or copy a local directory into the library once.
-    Add {
-        origin: String,
-        #[arg(long, value_name = "STEM")]
-        name: Option<String>,
-        #[arg(long = "ref", value_name = "REV")]
-        r#ref: Option<String>,
-    },
-    /// Update one registered source or all sources.
-    Update {
-        #[arg(required_unless_present = "all", conflicts_with = "all")]
-        stem: Option<String>,
-        #[arg(long, default_value_t = false)]
-        all: bool,
-    },
-    /// List registered source metadata.
-    Ls {
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
-    /// Delete a registered source tree and deregister it.
-    Rm { stem: String },
 }
 
 /// `patele host` multi-host operations.
@@ -793,7 +732,6 @@ fn main() -> Result<()> {
         },
         // v0.8.6 W4a — `patele session <...>` group.
         Command::Session { cmd } => run_session(cmd),
-        Command::Skill { cmd } => run_skill(cmd),
         Command::Host { cmd } => run_host(cmd),
         Command::Doctor {
             verify_mcp,
@@ -1080,38 +1018,6 @@ fn host_ls(paths: &PatelePaths) -> Result<()> {
     Ok(())
 }
 
-fn run_skill(cmd: SkillCommand) -> Result<()> {
-    let paths = PatelePaths::from_env()?;
-    let out = match cmd {
-        SkillCommand::Ls { json } => commands::run_skill_list(&paths, json)?,
-        SkillCommand::Rm { id, force } => commands::run_skill_remove(&paths, &id, force)?,
-        SkillCommand::Source { cmd } => match cmd {
-            SkillSourceCommand::Add {
-                origin,
-                name,
-                r#ref,
-            } => {
-                commands::run_skill_source_add(&paths, &origin, name.as_deref(), r#ref.as_deref())?
-            }
-            SkillSourceCommand::Update { stem, all } => {
-                commands::run_skill_source_update(&paths, stem.as_deref(), all)?
-            }
-            SkillSourceCommand::Ls { json } => commands::run_skill_source_list(&paths, json)?,
-            SkillSourceCommand::Rm { stem } => commands::run_skill_source_remove(&paths, &stem)?,
-        },
-        SkillCommand::EnsureProject { project } => {
-            commands::run_skill_ensure_project(&paths, project.as_deref())?
-        }
-        SkillCommand::MigrateProject { project } => {
-            commands::run_skill_migrate_project(&paths, project.as_deref())?
-        }
-    };
-    print!("{out}");
-    Ok(())
-}
-
-/// Dispatch `patele internal <subcmd>` — the hidden low-level surface
-/// (hook handlers, session utilities, mux hook-emit, standalone web server).
 fn run_internal(cmd: InternalCommand) -> Result<()> {
     match cmd {
         InternalCommand::DaemonRun(args) => run_start(
@@ -1712,6 +1618,7 @@ fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
                 patele_web::serve_with_state_factory_and_shutdown(
                     opts,
                     move |paths, auth| {
+                        patele_web::spawn_pi_session_prewarm(&paths);
                         let mut state = patele_web::AppState::with_auth(paths, auth);
                         if let Some((inbound, outbound, backlog, conns)) = web_bridge {
                             state = state.with_chat_bridge(inbound, outbound, backlog, conns);

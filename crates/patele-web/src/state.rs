@@ -106,6 +106,10 @@ pub struct AppState {
     /// spawns simply find no connected hosts.
     pub host_hub: Arc<patele_harness::HostChannelHub>,
     pub(crate) file_previews: Arc<crate::routes::files::PreviewRegistry>,
+    /// Settings → 控制台: the admin/operator chat-style bash console (lazy bash
+    /// actor + bounded last-10,000-line history). Always present; the shell
+    /// process is started on the first submitted command.
+    pub(crate) console: Arc<crate::console::ConsoleManager>,
 }
 
 /// Shared map of `chat_id` → live web-chat socket count.
@@ -132,10 +136,15 @@ impl AppState {
     }
 
     fn build(paths: PatelePaths, auth: AuthState) -> Self {
+        // Boot epoch for SSE replay seqs: each process starts above the highest
+        // seq any earlier process emitted, so a tab holding `last_event_id`
+        // from before a daemon restart keeps accepting new frames.
+        let seq_base = bump_sse_seq_base(&paths);
         let (chat_outbound, _) = broadcast::channel(256);
         let progress_projection =
             patele_im::progress_projection::ProgressProjection::new(paths.clone());
         let health = Arc::new(crate::routes::health::HealthIdentity::unbound(&paths));
+        let console = Arc::new(crate::console::ConsoleManager::new(&paths));
         Self {
             paths: Arc::new(paths),
             progress_projection,
@@ -149,12 +158,13 @@ impl AppState {
             gateway: None,
             session_principals: None,
             native_bindings: Arc::new(patele_im::native_bindings::NativeBindings::new()),
-            session_ring: Arc::new(crate::ring::SessionEventRing::new()),
-            global_ring: Arc::new(crate::ring::GlobalEventRing::new()),
+            session_ring: Arc::new(crate::ring::SessionEventRing::with_seq_base(seq_base)),
+            global_ring: Arc::new(crate::ring::GlobalEventRing::with_seq_base(seq_base)),
             mcp_sink: None,
             mcp_pending: None,
             host_hub: Arc::new(patele_harness::HostChannelHub::default()),
             file_previews: Arc::new(crate::routes::files::PreviewRegistry::default()),
+            console,
         }
     }
 
@@ -271,4 +281,27 @@ impl AppState {
             gateway: self.gateway.clone(),
         }
     }
+}
+
+/// Starting `next_seq` for this daemon process's SSE replay rings. Persists a
+/// boot counter in `<patele root>/sse-seq-base` and advances it by a wide
+/// stride per boot, so a new process's seqs are always above every seq any
+/// earlier process handed to a browser (a client keeps `last_event_id` across
+/// reconnects and drops frames whose seq is not greater). Best-effort: an
+/// unwritable home degrades to a per-process base of 1, never fails boot.
+pub(crate) fn bump_sse_seq_base(paths: &PatelePaths) -> u64 {
+    const STRIDE: u64 = 100_000_000;
+    let file = paths.root.join("sse-seq-base");
+    let previous = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let base = previous.saturating_add(STRIDE);
+    if let Err(err) = std::fs::create_dir_all(&paths.root)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| patele_harness::atomic_write_durable(&file, base.to_string().as_bytes()))
+    {
+        tracing::debug!(%err, "web: could not persist SSE seq base");
+    }
+    base
 }

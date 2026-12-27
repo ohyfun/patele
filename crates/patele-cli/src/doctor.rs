@@ -153,13 +153,27 @@ pub fn run_readiness_checkup(paths: &PatelePaths) -> (String, bool) {
 }
 
 fn gather_readiness(paths: &PatelePaths) -> ReadinessReport {
-    let agents = vec![ReportRow::visible(check_agent(
-        "pi",
-        patele_harness::PI_BIN_ENV,
-        "pi",
-        true,
-        check_vendor_auth_pi,
-    ))];
+    // Two Pi-compatible backends: Pi-Bolt is the preferred default when
+    // installed, upstream Pi is the fallback. Neither is individually
+    // mandatory — a machine fails readiness only when BOTH are missing.
+    let pi_bolt_available = patele_harness::vendor_available(patele_harness::AgentVendor::PiBolt);
+    let pi_available = patele_harness::vendor_available(patele_harness::AgentVendor::Pi);
+    let agents = vec![
+        ReportRow::visible(check_agent(
+            "pi-bolt",
+            patele_harness::PI_BOLT_BIN_ENV,
+            patele_harness::PI_BOLT_BIN_NAME,
+            !pi_available,
+            check_vendor_auth_pi,
+        )),
+        ReportRow::visible(check_agent(
+            "pi",
+            patele_harness::PI_BIN_ENV,
+            patele_harness::PI_BIN_NAME,
+            !pi_bolt_available,
+            check_vendor_auth_pi,
+        )),
+    ];
 
     let daemon_probe = patele_core::daemon::probe_daemon(paths);
     let daemon_healthy = daemon_probe.ready;
@@ -200,7 +214,7 @@ fn gather_readiness(paths: &PatelePaths) -> ReadinessReport {
     ReadinessReport {
         agents,
         patele,
-        projects: vec![ReportRow::advisory(check_project_skill_faces(paths))],
+        projects: Vec::new(),
         progress: check_progress_journals(paths),
         daemon_healthy,
     }
@@ -572,44 +586,6 @@ fn check_home_layout(paths: &PatelePaths) -> CheckLine {
                 unexpected.len(),
                 paths.root.display(),
                 unexpected.join(", ")
-            ),
-        )
-    }
-}
-
-/// Advisory-only scan for registered projects that still use a real legacy
-/// `.claude/skills` directory. A clean result is counted but hidden.
-fn check_project_skill_faces(paths: &PatelePaths) -> CheckLine {
-    let config = match patele_core::load_patele_config(&paths.root) {
-        Ok(config) => config,
-        Err(err) => {
-            return CheckLine::new(
-                CheckStatus::Skip,
-                "skills",
-                format!("could not read registered projects: {err}"),
-            );
-        }
-    };
-    let mut legacy = Vec::new();
-    for project in config.projects {
-        let face = project.path.join(".claude/skills");
-        if matches!(
-            std::fs::symlink_metadata(&face),
-            Ok(metadata) if metadata.file_type().is_dir()
-        ) {
-            legacy.push(project.slug);
-        }
-    }
-    if legacy.is_empty() {
-        CheckLine::new(CheckStatus::Pass, "skills", "no legacy project skill dirs")
-    } else {
-        legacy.sort();
-        CheckLine::new(
-            CheckStatus::Warn,
-            "skills",
-            format!(
-                "legacy .claude/skills dir in: {} — migrate: `patele skill migrate-project --project <slug>`",
-                legacy.join(", ")
             ),
         )
     }

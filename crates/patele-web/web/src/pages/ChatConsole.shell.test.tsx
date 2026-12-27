@@ -41,6 +41,7 @@ describe("shellViewFor routes the three views", () => {
     expect(shellViewFor("/")).toBe("home");
     expect(shellViewFor("/chat/s/s9")).toBe("conv");
     expect(shellViewFor("/settings")).toBe("settings");
+    expect(shellViewFor("/schedule")).toBe("schedule");
     expect(shellViewFor("/anything-else")).toBe("home");
   });
 });

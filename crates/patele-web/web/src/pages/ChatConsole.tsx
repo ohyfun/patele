@@ -6,13 +6,15 @@
 //                               the first message (HomeView).
 //   Conversation (`/chat/s/:sid`) — the per-sid chat/terminal (SessionView,
 //                               keyed by sid → atomic per-sid state reset).
-//   设置 (`/settings/:tab?`)   — 通用 / 账号 / 管理员
-//                               (SettingsView, set-nav layout; only user
-//                               management stays fail-closed via useMe).
+//   设置 (`/settings/:tab?`)   — 通用 / 控制台 / 管理员
+//                               (SettingsView, set-nav layout; console and
+//                               user management stay fail-closed server-side).
 //
 // The sidebar (Sidebar.tsx) is the single navigation axis: ⌘K search,
 // 「新建会话」→ Home, per-project session groups (live + stopped history rows
-// — clicking a stopped row RESUMES it), bottom 「设置」 + user.
+// — clicking a stopped row only OPENS its transcript; the session cold-resumes
+// server-side on the next send, so merely looking does not bump `last_active`),
+// bottom 「设置」 + user.
 // Collapsible to a 64px icon rail on desktop; a fixed drawer + backdrop +
 // floating hamburger ≤820px (prototype breakpoints, CSS-driven).
 
@@ -25,10 +27,10 @@ import SettingsView from "./SettingsView";
 import { Sidebar, type RailRow } from "../components/Sidebar";
 import { deleteProject } from "../lib/dashboardApi";
 import {
+  fetchRail,
   listHistorySessions,
   listSessions,
   renameSession as apiRenameSession,
-  resumeSession,
   deleteSession as apiDeleteSession,
   type HistorySessionView,
   type SessionView as SessionSummary,
@@ -48,12 +50,13 @@ import {
 import { railSessionLabel, renameToastText } from "./railHelpers";
 import { mergeProjectSlugs } from "./projectList";
 
-type ShellView = "home" | "conv" | "settings";
+type ShellView = "home" | "conv" | "settings" | "schedule";
 
 // eslint-disable-next-line react-refresh/only-export-components -- pure helper co-located for unit tests.
 export function shellViewFor(pathname: string): ShellView {
   if (pathname.startsWith("/chat/s/")) return "conv";
   if (pathname.startsWith("/settings")) return "settings";
+  if (pathname === "/schedule" || pathname.startsWith("/schedule/")) return "schedule";
   return "home";
 }
 
@@ -93,6 +96,8 @@ export default function ChatConsole() {
 
   // ---- cross-project session data (live + stopped history) -----------------
   const [sessionsByProject, setSessionsByProject] = useState<Record<string, SessionSummary[]>>({});
+  const [cronSids, setCronSids] = useState<Set<string>>(() => new Set());
+  const [scheduledCount, setScheduledCount] = useState(0);
   const [historyByProject, setHistoryByProject] = useState<Record<string, HistorySessionView[]>>(
     {},
   );
@@ -163,19 +168,65 @@ export default function ChatConsole() {
     [registeredProjects, reconcileProject],
   );
 
-  // A newly-visible project gets exactly one live/history pair. Existing rows
-  // are refreshed by lifecycle frames, not by every `/projects` refresh.
-  const initializedProjects = useRef(new Set<string>());
+  // Keep the rail in step with work done in `pi` / `pi-bolt` terminals while
+  // the console stays open and visible. One `GET /api/v1/rail` request covers
+  // every visible project (instead of 2 requests per project), and carries an
+  // ETag so an unchanged rail costs a bodyless 304 with no re-render. Focus /
+  // visibility still refreshes immediately via the lifecycle reconciler.
+  const railEtagRef = useRef<string | null>(null);
+  const railInitializedRef = useRef(false);
+  const refreshRail = useCallback(async () => {
+    try {
+      const res = await fetchRail(railEtagRef.current ?? undefined, {
+        background: true,
+      });
+      if (res.notModified) return;
+      if (res.etag) railEtagRef.current = res.etag;
+      if (!res.snapshot) return;
+      const nextSessions: Record<string, SessionSummary[]> = {};
+      const nextHistory: Record<string, HistorySessionView[]> = {};
+      for (const [slug, entry] of Object.entries(res.snapshot.projects)) {
+        nextSessions[slug] = entry.live ?? [];
+        nextHistory[slug] = entry.history ?? [];
+      }
+      setSessionsByProject(nextSessions);
+      setHistoryByProject(nextHistory);
+      setCronSids(new Set(res.snapshot.cron_sids ?? []));
+      setScheduledCount((res.snapshot.scheduled_sids ?? []).length);
+      railInitializedRef.current = true;
+    } catch {
+      /* best-effort background poll: keep the last good rail */
+    }
+  }, []);
   useEffect(() => {
-    for (const slug of initializedProjects.current) {
-      if (!registeredProjectSet.has(slug)) initializedProjects.current.delete(slug);
+    if (typeof document === "undefined") return;
+    const kickoff = window.setTimeout(() => void refreshRail(), 0);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshRail();
+    }, 15000);
+    return () => {
+      window.clearTimeout(kickoff);
+      window.clearInterval(timer);
+    };
+  }, [refreshRail]);
+
+  // A project that appears AFTER the initial rail load gets one rail refresh
+  // (ETag makes it cheap when nothing changed). The initial mount is covered
+  // by `refreshRail()` above — running the old per-project fetch here as well
+  // duplicated every project's live+history requests on first paint.
+  const seenProjects = useRef(new Set<string>());
+  useEffect(() => {
+    for (const slug of [...seenProjects.current]) {
+      if (!registeredProjectSet.has(slug)) seenProjects.current.delete(slug);
     }
+    let added = false;
     for (const slug of registeredProjects) {
-      if (initializedProjects.current.has(slug)) continue;
-      initializedProjects.current.add(slug);
-      queueMicrotask(() => void reconcileProject(slug).catch(() => {}));
+      if (seenProjects.current.has(slug)) continue;
+      seenProjects.current.add(slug);
+      added = true;
     }
-  }, [registeredProjects, registeredProjectSet, reconcileProject]);
+    if (added && railInitializedRef.current) void refreshRail();
+  }, [registeredProjects, registeredProjectSet, refreshRail]);
 
   // Capacity eviction is out-of-band from the session the user is currently
   // viewing. Listen to the daemon-wide lifecycle stream so the live/history
@@ -191,9 +242,19 @@ export default function ChatConsole() {
     };
   }, [reconcileProject]);
 
+  // Visibility wake is handled by ONE `GET /api/v1/rail` (below) instead of
+  // the reconciler fanning out 2 requests per project.
   useEffect(() => {
-    lifecycleReconciler.current?.setVisibilityRefreshSlugs(registeredProjects);
+    lifecycleReconciler.current?.setVisibilityRefreshSlugs([]);
   }, [registeredProjects]);
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refreshRail();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [refreshRail]);
 
   // React may batch many SSE frames into one render. Walk every newly-appended
   // ring entry so a two-project burst cannot lose the earlier slug. The
@@ -219,10 +280,11 @@ export default function ChatConsole() {
     const live: RailRow[] = railSessions.map((s) => ({
       sid: s.sid,
       project: s.project,
-      label: railSessionLabel(s),
+      label: railSessionLabel(s, lang),
       vendor: s.vendor,
       model: undefined,
       status: s.status,
+      cron: cronSids.has(s.sid),
     }));
     const hist: RailRow[] = Object.values(visibleHistoryByProject)
       .flat()
@@ -230,13 +292,14 @@ export default function ChatConsole() {
       .map((h) => ({
         sid: h.sid,
         project: h.slug,
-        label: railSessionLabel(h),
+        label: railSessionLabel(h, lang),
         vendor: h.vendor,
         status: "off",
         history: true,
+        cron: cronSids.has(h.sid),
       }));
     return [...live, ...hist];
-  }, [railSessions, visibleHistoryByProject, liveSids]);
+  }, [railSessions, visibleHistoryByProject, liveSids, lang, cronSids]);
 
   // ---- sidebar chrome state -------------------------------------------------
   const [collapsed, setCollapsed] = useState(() => {
@@ -247,6 +310,26 @@ export default function ChatConsole() {
     }
   });
   const [mobileOpen, setMobileOpen] = useState(false);
+  // Close the phone drawer when the viewport grows past the drawer breakpoint
+  // (rotate / resize): the hamburger disappears but the backdrop remained.
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 820px)");
+    const onChange = () => {
+      if (!mq.matches) setMobileOpen(false);
+    };
+    mq.addEventListener?.("change", onChange);
+    return () => mq.removeEventListener?.("change", onChange);
+  }, []);
+  // Escape closes the phone drawer.
+  useEffect(() => {
+    if (!mobileOpen || typeof window === "undefined") return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMobileOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [mobileOpen]);
   const [query, setQuery] = useState("");
   const [homeProject, setHomeProject] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -295,22 +378,16 @@ export default function ChatConsole() {
   );
 
   const openRow = useCallback(
-    (row: { sid: string; project: string; history?: boolean }) => {
-      if (row.history) {
-        resumeSession(row.project, row.sid)
-          .then(({ sid: newSid }) => {
-            void reconcileProject(row.project).catch(() => {});
-            navigate(`/chat/s/${encodeURIComponent(newSid)}`);
-          })
-          .catch((e) => {
-            toastBus.handler?.error(`Resume failed: ${e instanceof Error ? e.message : e}`);
-          });
-      } else {
-        navigate(`/chat/s/${encodeURIComponent(row.sid)}`);
-      }
+    (row: { sid: string; project: string }) => {
+      // Opening a history row is read-only navigation: do NOT call /resume.
+      // Resuming spawns a vendor process and makes the session live (bumping
+      // its position in the rail); a stopped session cold-resumes server-side
+      // on the next send (`handle_session_turn`), which is when it is really
+      // modified and deserves to move to the top.
+      navigate(`/chat/s/${encodeURIComponent(row.sid)}`);
       closeMobile();
     },
-    [navigate, reconcileProject, closeMobile],
+    [navigate, closeMobile],
   );
 
   // One rename action for every surface that offers it (rail rows + the
@@ -432,12 +509,26 @@ export default function ChatConsole() {
         avatarColor={settings.avatar}
         searchRef={searchRef}
         onQuery={setQuery}
-        onCollapse={setSideCollapsed}
+        onCollapse={(c) => {
+          if (c && isMobile()) {
+            closeMobile();
+            return;
+          }
+          setSideCollapsed(c);
+        }}
         onOpenHome={() => {
+          setHomeProject(null);
           navigate("/");
           closeMobile();
         }}
         onNewSession={() => goHome(null)}
+        scheduleActive={view === "schedule"}
+        scheduledCount={scheduledCount}
+        onScheduleTask={() => {
+          setHomeProject(null);
+          navigate("/schedule");
+          closeMobile();
+        }}
         onNewInProject={(p) => goHome(p)}
         onOpenSettings={() => {
           navigate("/settings");
@@ -451,7 +542,7 @@ export default function ChatConsole() {
       <button
         type="button"
         className="hamb"
-        aria-label="menu"
+        aria-label={lang === "en" ? "Open menu" : "打开菜单"}
         data-testid="hamb"
         onClick={() => setMobileOpen(true)}
       >
@@ -460,7 +551,7 @@ export default function ChatConsole() {
       <button
         type="button"
         className={`side-backdrop ${mobileOpen ? "show" : ""}`}
-        aria-label="close menu"
+        aria-label={lang === "en" ? "Close menu" : "关闭菜单"}
         data-testid="side-backdrop"
         onClick={closeMobile}
       />
@@ -472,6 +563,7 @@ export default function ChatConsole() {
             key={sid}
             sid={sid}
             session={activeSession}
+            hasCron={cronSids.has(sid)}
             lang={lang}
             onRename={renameRow}
             onDelete={deleteSession}
@@ -483,6 +575,7 @@ export default function ChatConsole() {
           />
         ) : (
           <HomeView
+            key={`${view}-${homeProject ?? "home"}`}
             lang={lang}
             projects={projects}
             projectPaths={projectPaths}
@@ -491,6 +584,8 @@ export default function ChatConsole() {
             initialProject={homeProject}
             isAdmin={isAdmin}
             workspaceUser={me && !me.is_admin ? me.handle : undefined}
+            scheduleTask={view === "schedule"}
+            onCronChanged={() => void refreshRail()}
             onLaunched={(newSid) => {
               projectsStore.refresh();
               void refreshSessions();

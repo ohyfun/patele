@@ -465,6 +465,9 @@ struct GetUpdatesResp {
     ok: bool,
     #[serde(default)]
     result: Vec<TgUpdate>,
+    /// Telegram's human-readable error when `ok` is false.
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -831,6 +834,9 @@ impl Channel for TelegramChannel {
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
+        // Consecutive `ok=false` polls back off exponentially up to 60s instead
+        // of hammering Telegram (and the daemon log) every 2 seconds forever.
+        let mut failure_streak: u32 = 0;
         loop {
             if tx.is_closed() {
                 return Ok(());
@@ -863,10 +869,22 @@ impl Channel for TelegramChannel {
                 }
             };
             if !body.ok {
-                tracing::warn!("telegram getUpdates ok=false");
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                failure_streak = failure_streak.saturating_add(1);
+                let delay = 2u64.saturating_mul(1u64 << failure_streak.min(5)).min(60);
+                // Log the first failure and then only every 10th, so a dead
+                // token cannot flood the daemon log.
+                if failure_streak == 1 || failure_streak % 10 == 0 {
+                    tracing::warn!(
+                        streak = failure_streak,
+                        retry_secs = delay,
+                        reason = body.description.as_deref().unwrap_or(""),
+                        "telegram getUpdates ok=false"
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(delay)).await;
                 continue;
             }
+            failure_streak = 0;
             for upd in body.result {
                 {
                     let mut last = self.last_offset.lock().await;

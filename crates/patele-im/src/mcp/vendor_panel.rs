@@ -591,10 +591,7 @@ pub(crate) fn budgets_for_project(project_dir: &Path) -> Option<patele_cost::Bud
 /// Cost cap for a vendor from an optional `Budgets` (wire-name keyed).
 fn vendor_cap(budgets: Option<&patele_cost::Budgets>, vendor: &str) -> Option<f64> {
     let budgets = budgets?;
-    let v = match vendor {
-        "pi" => patele_cost::Vendor::Pi,
-        _ => return None,
-    };
+    let v = patele_harness::AgentVendor::parse_wire(vendor)?.cost_vendor();
     budgets.cap_for(v).max_cost_usd_per_24h
 }
 
@@ -607,7 +604,12 @@ fn budget_row(
 ) -> BudgetState {
     let priced = vendor_is_priced(vendor);
     let cap = vendor_cap(budgets, vendor);
-    let spend = spend_24h.get(vendor).copied().unwrap_or(0.0);
+    // Spend shared across wire vendors that bill in the same price bucket
+    // (pi-bolt + pi both count against `budgets.pi`).
+    let spend = match patele_harness::AgentVendor::parse_wire(vendor) {
+        Some(parsed) => crate::delegation::cost_24h_for_vendor(spend_24h, parsed),
+        None => spend_24h.get(vendor).copied().unwrap_or(0.0),
+    };
     classify_budget(priced, cap, spend)
 }
 

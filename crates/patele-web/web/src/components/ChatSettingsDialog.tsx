@@ -66,7 +66,7 @@ function SectionLabel({
 }) {
   return (
     <div
-      className={`flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider ${
+      className={`flex items-center gap-1.5 text-[11px] font-semibold uppercase ${
         tone === "danger" ? "text-status-error" : "text-text-secondary"
       }`}
     >
@@ -250,7 +250,7 @@ export function ChatSettingsDialog({
             {share ? (
               <Badge
                 variant={share.shared ? "running" : "outline"}
-                className="ml-auto normal-case tracking-normal"
+                className="ml-auto normal-case"
                 data-testid="share-badge"
               >
                 {share.shared ? t("shareShared") : t("shareNotShared")}
@@ -318,7 +318,7 @@ export function ChatSettingsDialog({
                 <Label htmlFor={`share-custom-${sid}`} className="text-text-muted">
                   {t("shareCustomLabel")}
                 </Label>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Input
                     id={`share-custom-${sid}`}
                     data-testid="share-custom-input"
@@ -328,7 +328,7 @@ export function ChatSettingsDialog({
                     spellCheck={false}
                     autoComplete="off"
                     maxLength={32}
-                    className="w-48 font-mono text-xs"
+                    className="min-w-0 flex-1 font-mono text-xs"
                   />
                   <Button
                     type="submit"

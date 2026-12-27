@@ -18,6 +18,8 @@ patele-cost.workspace = true
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 base64 = "0.22"
+# SIMD line/scan primitives for the Pi RPC JSONL hot path.
+memchr = "2"
 chrono = { workspace = true }
 dirs = { workspace = true }
 futures = { workspace = true }

@@ -7,25 +7,34 @@ import {
   type CSSProperties,
 } from "react";
 import { FileTree, useFileTree } from "@pierre/trees/react";
+import { copyText } from "../lib/clipboard";
+import { toastBus } from "../lib/toastBus";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
 import { languages } from "@codemirror/language-data";
 import type { Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import {
+  ChevronLeft,
+  Download,
   ExternalLink,
   Files,
   FolderTree,
+  Loader2,
   Maximize2,
   Minimize2,
   Pin,
   RefreshCw,
+  Upload,
   X,
 } from "lucide-react";
 import {
+  downloadFile,
   getProjectFile,
   getProjectFiles,
   fileMediaKind,
+  uploadFile,
+  type FileScope,
   mergeSubdirectoryFiles,
   mintFilePreview,
   normalizeDirPath,
@@ -49,7 +58,10 @@ const READER_THEME = EditorView.theme({
 });
 
 export interface FileWorkspaceProps {
-  project: string;
+  project?: string;
+  /** Explicit root scope (project or the Settings console cwd); defaults to
+   *  the `project` slug when omitted. */
+  scope?: FileScope;
   lang: Lang;
   onClose: () => void;
   target?: FileTarget | null;
@@ -247,6 +259,7 @@ function ProjectTree({
 
 export default function FileWorkspace({
   project,
+  scope,
   lang,
   onClose,
   target,
@@ -255,6 +268,11 @@ export default function FileWorkspace({
   visible = true,
 }: FileWorkspaceProps) {
   const t = makeT(lang);
+  const fileScope = useMemo<FileScope>(
+    () => scope ?? { kind: "project", slug: project ?? "" },
+    [scope, project],
+  );
+  const storageKey = fileScope.kind === "console" ? "__console__" : fileScope.slug;
   const [treeState, setTreeState] = useState<{
     generation: number;
     data: ProjectFiles;
@@ -282,6 +300,9 @@ export default function FileWorkspace({
   } | null>(null);
   const [treeVisible, setTreeVisible] = useState(true);
   const [expanded, setExpanded] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const uploadRef = useRef<HTMLInputElement | null>(null);
   const [extensions, setExtensions] = useState<Extension[]>([]);
   const [copied, setCopied] = useState(false);
   const [appliedTarget, setAppliedTarget] = useState<FileTarget | null>(null);
@@ -320,7 +341,7 @@ export default function FileWorkspace({
     generationRef.current = nextGeneration;
     inFlightDirsRef.current.clear();
     failedDirsRef.current.clear();
-    getProjectFiles(project, controller.signal)
+    getProjectFiles(fileScope, controller.signal)
       .then((data) => {
         if (controller.signal.aborted || generationRef.current !== nextGeneration)
           return;
@@ -351,7 +372,7 @@ export default function FileWorkspace({
       controller.abort();
       dirAbortRef.current?.abort();
     };
-  }, [project, revision, refreshKey]);
+  }, [fileScope, revision, refreshKey]);
 
   const loadDir = useCallback(
     (dir: string) => {
@@ -372,7 +393,7 @@ export default function FileWorkspace({
         next.add(normalized);
         return next;
       });
-      getProjectFiles(project, { dir: queryDir, signal })
+      getProjectFiles(fileScope, { dir: queryDir, signal })
         .then((sub) => {
           if (signal?.aborted || generationRef.current !== startedGeneration)
             return;
@@ -409,7 +430,7 @@ export default function FileWorkspace({
           }
         });
     },
-    [project],
+    [fileScope],
   );
 
   if (target && tree && target !== appliedTarget) {
@@ -434,7 +455,7 @@ export default function FileWorkspace({
     // the source endpoint would reject large binary files as >2 MiB UTF-8.
     if (fileMediaKind(active)) return;
     const controller = new AbortController();
-    getProjectFile(project, active, controller.signal)
+    getProjectFile(fileScope, active, controller.signal)
       .then((data) => {
         setFile(data);
         setFileFailure(null);
@@ -454,7 +475,7 @@ export default function FileWorkspace({
         if (!controller.signal.aborted) setExtensions([]);
       });
     return () => controller.abort();
-  }, [project, active, revision, refreshKey]);
+  }, [fileScope, active, revision, refreshKey]);
 
   useEffect(() => {
     if (
@@ -465,7 +486,7 @@ export default function FileWorkspace({
     )
       return;
     const controller = new AbortController();
-    mintFilePreview(project, active, controller.signal)
+    mintFilePreview(fileScope, active, controller.signal)
       .then((data) => {
         setPreview({ path: active, url: data.url });
         setPreviewFailure(null);
@@ -475,7 +496,7 @@ export default function FileWorkspace({
           setPreviewFailure({ path: active, message: e.message });
       });
     return () => controller.abort();
-  }, [project, active, mode, revision, refreshKey, visible]);
+  }, [fileScope, active, mode, revision, refreshKey, visible]);
 
   // Only render responses for the selected path. A previous file's content
   // must never flash while the next request is in flight.
@@ -526,6 +547,38 @@ export default function FileWorkspace({
       setMode(supportsPreviewPath(last?.path ?? "") ? "preview" : "source");
     }
   };
+  const uploadFiles = useCallback(
+    async (files: FileList | File[] | null) => {
+      const list = Array.from(files ?? []);
+      if (list.length === 0 || uploading) return;
+      setUploading(true);
+      setActionError(null);
+      let lastPath: string | null = null;
+      try {
+        for (const file of list) {
+          const stored = await uploadFile(fileScope, file);
+          lastPath = stored.path;
+        }
+        setRevision((value) => value + 1);
+        if (lastPath) open(lastPath);
+      } catch (error) {
+        setActionError(error instanceof Error ? error.message : String(error));
+      } finally {
+        setUploading(false);
+        if (uploadRef.current) uploadRef.current.value = "";
+      }
+    },
+    [fileScope, open, uploading],
+  );
+  const downloadActive = useCallback(async () => {
+    if (!active) return;
+    setActionError(null);
+    try {
+      await downloadFile(fileScope, active);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    }
+  }, [active, fileScope]);
   const freshPreview = preview?.path === active ? preview.url : null;
   const previewError =
     previewFailure?.path === active ? previewFailure.message : null;
@@ -539,7 +592,7 @@ export default function FileWorkspace({
         onClick={onClose}
       />
       <aside
-        className={`files-workspace${expanded ? " files-expanded" : ""}`}
+        className={`files-workspace${expanded ? " files-expanded" : ""}${active ? " has-file" : ""}`}
         ref={panelRef}
         tabIndex={-1}
         aria-label={t("filesTitle")}
@@ -554,7 +607,7 @@ export default function FileWorkspace({
       >
         <header className="files-head">
           <button
-            className={`icon-btn sm${treeVisible ? " on" : ""}`}
+            className={`icon-btn sm files-tree-toggle${treeVisible ? " on" : ""}`}
             title={t("filesTree")}
             aria-label={t("filesTree")}
             aria-pressed={treeVisible}
@@ -564,8 +617,28 @@ export default function FileWorkspace({
           </button>
           <strong>{t("filesTitle")}</strong>
           <span className="files-project" title={tree?.root}>
-            {project}
+            {fileScope.kind === "console" ? (tree?.root ?? "console") : fileScope.slug}
           </span>
+          <input
+            ref={uploadRef}
+            type="file"
+            multiple
+            hidden
+            data-testid="files-upload-input"
+            onChange={(e) => void uploadFiles(e.currentTarget.files)}
+          />
+          <button
+            type="button"
+            className="icon-btn sm"
+            data-testid="files-upload"
+            title={uploading ? t("filesUploading") : t("filesUpload")}
+            aria-label={t("filesUpload")}
+            aria-busy={uploading}
+            disabled={uploading}
+            onClick={() => uploadRef.current?.click()}
+          >
+            {uploading ? <Loader2 className="ctx-spin" /> : <Upload />}
+          </button>
           <button
             className="icon-btn sm"
             title={t("filesRefresh")}
@@ -601,6 +674,11 @@ export default function FileWorkspace({
             </button>
           </div>
         ) : null}
+        {actionError ? (
+          <div className="files-error" role="alert" data-testid="files-action-error">
+            {actionError}
+          </div>
+        ) : null}
         {treeState?.hardTruncated ? (
           <div className="files-notice">{t("filesTruncated")}</div>
         ) : (tree?.unloaded_dirs?.length ?? 0) > 0 ? (
@@ -613,10 +691,10 @@ export default function FileWorkspace({
                 <div className="files-tree" data-testid="project-file-tree">
                   {treeState ? (
                     <ProjectTree
-                      key={project}
+                      key={storageKey}
                       data={treeState.data}
                       generation={treeState.generation}
-                      project={project}
+                      project={storageKey}
                       active={active}
                       open={open}
                       onLoadDir={loadDir}
@@ -665,15 +743,38 @@ export default function FileWorkspace({
               {active ? (
                 <>
                   <div className="files-filebar">
+                    <button
+                      type="button"
+                      className="files-mobile-back icon-btn sm"
+                      title={t("filesTree")}
+                      aria-label={t("filesTree")}
+                      onClick={() => setActive(null)}
+                    >
+                      <ChevronLeft />
+                    </button>
                     <span title={active}>{active}</span>
+                    <button
+                      type="button"
+                      className="icon-btn sm"
+                      data-testid="files-download"
+                      title={t("filesDownload")}
+                      aria-label={t("filesDownload")}
+                      onClick={() => void downloadActive()}
+                    >
+                      <Download />
+                    </button>
                     <button
                       className="icon-btn sm"
                       title={copied ? t("filesCopied") : t("filesCopyPath")}
                       aria-label={t("filesCopyPath")}
                       onClick={() => {
-                        void navigator.clipboard?.writeText(active).then(() => {
+                        void copyText(active).then((ok) => {
+                          if (!ok) {
+                            toastBus?.handler?.error(t("copyFailed"));
+                            return;
+                          }
                           setCopied(true);
-                          setTimeout(() => setCopied(false), 1200);
+                          window.setTimeout(() => setCopied(false), 1200);
                         });
                       }}
                     >

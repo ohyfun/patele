@@ -50,7 +50,11 @@ fn parse_new(args: &str) -> Result<NewSessionArgs> {
 #[test]
 fn new_command_keeps_its_vendor_role_flag_grammar() {
     let bare = parse_new("").unwrap();
-    assert_eq!(bare.vendor, AgentVendor::Pi, "omitted vendor ⇒ pi");
+    assert_eq!(
+        bare.vendor,
+        patele_harness::default_vendor(),
+        "omitted vendor ⇒ preferred installed backend (pi-bolt when present, else pi)"
+    );
     assert_eq!(bare.role, "", "no role token ⇒ roleless");
     assert_eq!(bare.permission_mode, PermissionMode::Skip);
     assert_eq!(bare.protocol, SessionProtocol::StreamJson);
@@ -59,6 +63,11 @@ fn new_command_keeps_its_vendor_role_flag_grammar() {
     let roled = parse_new("pi reviewer").unwrap();
     assert_eq!(roled.role, "reviewer");
     assert_eq!(roled.permission_mode, PermissionMode::Skip);
+
+    // Both Pi-compatible backends are addressable explicitly.
+    let bolt = parse_new("pi-bolt reviewer").unwrap();
+    assert_eq!(bolt.vendor, AgentVendor::PiBolt);
+    assert_eq!(bolt.role, "reviewer");
 
     // Pi RPC is canonical stream-json at the gateway boundary whatever
     // was typed — a `terminal` flag is a no-op, not an error.
@@ -2398,21 +2407,21 @@ async fn list_text(
 /// Regression: a real `legacy harness app-server` turn emits the agent message
 /// as a streaming `ItemUpdated` delta AND a final `ItemCompleted`
 /// carrying the full text (verified live: delta "391" + completed
-/// "391"). The chat pump (`async_event_text`) must forward ONLY the
-/// final — else every legacy harness reply is doubled. Pi's reply arrives
-/// solely as `ItemCompleted{AgentMessage}` (its `ItemUpdated` is
-/// `Reasoning`), so the streaming-delta drop is a no-op for Pi.
+/// "391"). The chat pump (`event_text`) must forward ONLY the final —
+/// else every legacy harness reply is doubled. Pi's reply arrives solely as
+/// `ItemCompleted{AgentMessage}` (its `ItemUpdated` is `Reasoning`), so the
+/// streaming-delta drop is a no-op for Pi.
 #[test]
-fn async_event_text_forwards_final_not_codex_streaming_delta() {
+fn event_text_forwards_final_not_codex_streaming_delta() {
     // The streaming delta must NOT become a chat message.
     assert_eq!(
-        async_event_text(&agent_msg(|item| ThreadEvent::ItemUpdated { item }, "391")),
+        event_text(&agent_msg(|item| ThreadEvent::ItemUpdated { item }, "391")),
         None,
         "codex streaming ItemUpdated delta must be suppressed"
     );
     // The final completed message is the one reply.
     assert_eq!(
-        async_event_text(&agent_msg(
+        event_text(&agent_msg(
             |item| ThreadEvent::ItemCompleted { item },
             "391"
         )),
@@ -2421,7 +2430,7 @@ fn async_event_text_forwards_final_not_codex_streaming_delta() {
     // The empty placeholder `item/completed` legacy harness emits first is not a
     // reply.
     assert_eq!(
-        async_event_text(&agent_msg(|item| ThreadEvent::ItemCompleted { item }, "")),
+        event_text(&agent_msg(|item| ThreadEvent::ItemCompleted { item }, "")),
         None,
     );
     // Pi's reasoning rides ItemUpdated too — also dropped (no chat
@@ -2432,7 +2441,7 @@ fn async_event_text_forwards_final_not_codex_streaming_delta() {
             details: ThreadItemDetails::Reasoning("thinking".into()),
         },
     };
-    assert_eq!(async_event_text(&reasoning), None);
+    assert_eq!(event_text(&reasoning), None);
 }
 
 // ----- fix #2: GatewayEvent broadcast tee (per-session SSE source) -----
@@ -8097,12 +8106,6 @@ async fn pump_appends_experience_turn_record() {
     let agents = project_dir.join(".claude").join("agents");
     std::fs::create_dir_all(&agents).unwrap();
     std::fs::write(agents.join("reviewer.md"), b"you are reviewer").unwrap();
-    let skill = project_dir
-        .join(".claude")
-        .join("skills")
-        .join("ci-watcher");
-    std::fs::create_dir_all(&skill).unwrap();
-    std::fs::write(skill.join("SKILL.md"), b"watch ci").unwrap();
 
     let paths = patele_core::PatelePaths {
         root: tmp.path().join("home"),
@@ -8130,13 +8133,6 @@ async fn pump_appends_experience_turn_record() {
         meta.role_sha.is_some(),
         "spawn must snapshot role_sha: {:?}",
         meta.role_sha
-    );
-    assert!(
-        meta.skills_sha
-            .as_ref()
-            .is_some_and(|m| m.contains_key("ci-watcher")),
-        "spawn must snapshot skills_sha: {:?}",
-        meta.skills_sha
     );
 
     gateway
@@ -8174,7 +8170,6 @@ async fn pump_appends_experience_turn_record() {
             assert_eq!(t.vendor, "pi");
             assert_eq!(t.role, "reviewer");
             assert_eq!(t.role_sha, meta.role_sha);
-            assert_eq!(t.skills_sha, meta.skills_sha);
             // FakeAdapter emits usage and a model id; pi has no price
             // table, so cost comes only from a vendor-reported figure and
             // stays None here (the turn still carries its usage).
@@ -12113,12 +12108,12 @@ async fn resume_stopped_session_rejects_cross_project_slug_before_spawn() {
         origin: SessionOrigin::Patele,
         title: None,
         title_source: None,
+        title_updated_at: None,
         tool_face: None,
         turn_count: 0,
         cost_usd: None,
         tokens_total: None,
         role_sha: None,
-        skills_sha: None,
         trigger: None,
         parent_sid: None,
         spawned_by_role: None,
@@ -12192,12 +12187,12 @@ async fn stopped_session_still_resolves_its_project_for_send_resume() {
         origin: SessionOrigin::Patele,
         title: None,
         title_source: None,
+        title_updated_at: None,
         tool_face: None,
         turn_count: 0,
         cost_usd: None,
         tokens_total: None,
         role_sha: None,
-        skills_sha: None,
         trigger: None,
         parent_sid: None,
         spawned_by_role: None,
@@ -20187,6 +20182,244 @@ async fn scheduled_slash_body_fires_as_literal_user_turn() {
     assert!(gateway.scheduled_items_for_sid(&sid).unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn cron_tasks_create_list_update_delete_and_fire_due_once() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    seed_role(tmp.path(), "reviewer");
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let mut gateway = Gateway::new(fake.clone(), "alpha", tmp.path());
+    let sid = gateway
+        .create_session_api(
+            "alpha".into(),
+            "reviewer".into(),
+            AgentVendor::Pi,
+            PermissionMode::Skip,
+        )
+        .await
+        .unwrap()
+        .sid;
+
+    // Invalid expression rejected before any id is minted.
+    assert!(gateway
+        .create_cron_task(&sid, "x".into(), "not a cron".into(), "user:web-api".into())
+        .is_err());
+
+    let task = gateway
+        .create_cron_task(
+            &sid,
+            "daily report".into(),
+            "0 9 * * *".into(),
+            "user:web-api".into(),
+        )
+        .unwrap();
+    assert_eq!(task.id, "t1");
+    assert!(task.enabled);
+    assert!(task.next_run_after(chrono::Utc::now()).is_some());
+    let persisted = crate::cron::read_cron(tmp.path(), &sid).unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].cron, "0 9 * * *");
+
+    // Update text + expression + disable.
+    let updated = gateway
+        .update_cron_task(
+            &sid,
+            "t1",
+            Some("edited report".into()),
+            Some("*/5 * * * *".into()),
+            Some(false),
+        )
+        .unwrap();
+    assert_eq!(updated.text, "edited report");
+    assert_eq!(updated.cron, "*/5 * * * *");
+    assert!(!updated.enabled);
+
+    // Re-enable and force it due: exactly one run reaches the adapter.
+    let enabled = gateway
+        .update_cron_task(&sid, "t1", None, None, Some(true))
+        .unwrap();
+    assert!(enabled.enabled);
+    gateway.cron_tasks.get_mut("t1").unwrap().task.last_run_at =
+        Some(chrono::Utc::now() - chrono::Duration::minutes(10));
+    let gateway = Arc::new(tokio::sync::Mutex::new(gateway));
+    Gateway::fire_due_cron_tasks_shared(Arc::clone(&gateway)).await;
+    Gateway::fire_due_cron_tasks_shared(Arc::clone(&gateway)).await;
+
+    let submissions = fake.submissions.lock().await.clone();
+    assert_eq!(
+        submissions
+            .iter()
+            .filter(|(_, text)| text == "edited report")
+            .count(),
+        1,
+        "the cron run fires once per owed occurrence: {submissions:?}"
+    );
+    let mut guard = gateway.lock().await;
+    let tasks = guard.cron_tasks_for_sid(&sid).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert!(tasks[0].last_run_at.is_some());
+    assert!(tasks[0].last_error.is_none());
+    guard.delete_cron_task(&sid, "t1").unwrap();
+    assert!(guard.cron_tasks_for_sid(&sid).unwrap().is_empty());
+    assert!(crate::cron::read_cron(tmp.path(), &sid).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn deferred_cron_task_creates_session_only_at_first_fire() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let mut gateway = Gateway::new(fake.clone(), "alpha", tmp.path());
+
+    let spawn = crate::cron::CronSpawnSpec {
+        vendor: "pi".into(),
+        model: None,
+        effort: None,
+    };
+    let task = gateway
+        .create_deferred_cron_task(
+            "alpha".into(),
+            "lazy ping".into(),
+            "0 9 * * *".into(),
+            "user:web-api".into(),
+            spawn,
+        )
+        .unwrap();
+    assert_eq!(task.id, "t1");
+    assert!(task.sid.is_empty());
+    assert!(
+        gateway.sessions.is_empty(),
+        "no empty session before first fire"
+    );
+    assert_eq!(crate::cron::read_pending_cron(tmp.path()).unwrap().len(), 1);
+    assert!(crate::cron::read_cron(tmp.path(), &task.id)
+        .unwrap()
+        .is_empty());
+
+    // Project-scoped edit works before a session exists.
+    let edited = gateway
+        .update_cron_task_for_project(
+            "alpha",
+            "t1",
+            Some("lazy ping edited".into()),
+            Some("*/5 * * * *".into()),
+            None,
+        )
+        .unwrap();
+    assert_eq!(edited.text, "lazy ping edited");
+    assert!(edited.sid.is_empty());
+    // Session-scoped address does not match a deferred task.
+    assert!(gateway
+        .update_cron_task("", "t1", Some("nope".into()), None, None)
+        .is_err());
+    assert!(gateway.delete_project_cron_task("other", "t1").is_err());
+
+    // Force due → first fire creates the session lazily, binds the task, and
+    // submits the turn once.
+    gateway.cron_tasks.get_mut("t1").unwrap().task.last_run_at =
+        Some(chrono::Utc::now() - chrono::Duration::minutes(10));
+    let gateway = Arc::new(tokio::sync::Mutex::new(gateway));
+    Gateway::fire_due_cron_tasks_shared(Arc::clone(&gateway)).await;
+
+    let submissions = fake.submissions.lock().await.clone();
+    assert!(
+        submissions
+            .iter()
+            .any(|(_, text)| text == "lazy ping edited"),
+        "deferred task fires at the first due time: {submissions:?}"
+    );
+    let mut guard = gateway.lock().await;
+    assert_eq!(
+        guard.sessions.len(),
+        1,
+        "exactly one session created lazily"
+    );
+    let tasks = guard.cron_tasks_all();
+    assert_eq!(tasks.len(), 1);
+    let bound = tasks[0].clone();
+    assert_eq!(bound.id, "t1");
+    assert!(!bound.sid.is_empty());
+    assert!(bound.last_run_at.is_some());
+    assert!(bound.last_error.is_none());
+    assert!(guard.sessions.contains_key(&bound.sid));
+    assert_eq!(
+        crate::cron::read_cron(tmp.path(), &bound.sid)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(crate::cron::read_pending_cron(tmp.path())
+        .unwrap()
+        .is_empty());
+    // Cleanup addressable by project now that it is bound? It is bound to a
+    // session, so project-scoped delete no longer matches.
+    assert!(guard.delete_project_cron_task("alpha", "t1").is_err());
+    guard.delete_cron_task(&bound.sid, "t1").unwrap();
+}
+
+#[tokio::test]
+async fn scheduled_edit_updates_pending_text_and_time_only() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    seed_role(tmp.path(), "reviewer");
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let mut gateway = Gateway::new(fake.clone(), "alpha", tmp.path());
+    let sid = gateway
+        .create_session_api(
+            "alpha".into(),
+            "reviewer".into(),
+            AgentVendor::Pi,
+            PermissionMode::Skip,
+        )
+        .await
+        .unwrap()
+        .sid;
+    let first = chrono::Utc::now() + chrono::Duration::minutes(5);
+    let item = gateway
+        .create_scheduled_message(&sid, "old text".into(), first, "user:web-api".into(), None)
+        .unwrap();
+
+    let new_time = chrono::Utc::now() + chrono::Duration::minutes(12);
+    let updated = gateway
+        .update_scheduled_message(&sid, &item.id, Some("edited text".into()), Some(new_time))
+        .unwrap();
+    assert_eq!(updated.id, item.id);
+    assert_eq!(updated.text, "edited text");
+    assert_eq!(updated.send_at, new_time);
+    assert_eq!(updated.status, crate::scheduled::ScheduledStatus::Pending);
+    // Persisted to the session's scheduled.json as well.
+    let persisted = crate::scheduled::read_scheduled(tmp.path(), &sid).unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].text, "edited text");
+    assert_eq!(persisted[0].send_at, new_time);
+
+    // Wrong sid cannot address the row.
+    assert!(gateway
+        .update_scheduled_message("s999", &item.id, Some("x".into()), None)
+        .is_err());
+    // Empty text and past time are refused.
+    assert!(gateway
+        .update_scheduled_message(&sid, &item.id, Some("  ".into()), None)
+        .is_err());
+    assert!(gateway
+        .update_scheduled_message(
+            &sid,
+            &item.id,
+            None,
+            Some(chrono::Utc::now() - chrono::Duration::seconds(1)),
+        )
+        .is_err());
+
+    // Failed rows are not editable (dismiss + reschedule instead).
+    gateway
+        .scheduled_items
+        .get_mut(&item.id)
+        .unwrap()
+        .item
+        .status = crate::scheduled::ScheduledStatus::Failed;
+    let err = gateway
+        .update_scheduled_message(&sid, &item.id, Some("nope".into()), None)
+        .unwrap_err();
+    assert!(err.to_string().contains("only pending"));
+}
+
 /// Issue #210 follow-up: a scheduled row whose submit panics after the
 /// line was delivered fires exactly once (it is failed, not retried), and
 /// the rows due after it in the same batch still fire.
@@ -20247,6 +20480,96 @@ async fn scheduled_fire_that_panics_fires_once_and_later_rows_still_fire() {
     assert!(
         !gateway.scheduled_items.contains_key(&ids[1]),
         "second completed"
+    );
+}
+
+/// A due scheduled row that cold-resumes a stopped/released session must not
+/// hold the gateway mutex across the vendor spawn: the Pi bridge calls `/mcp`
+/// while starting, and holding the lock deadlocked the handshake until its 90s
+/// timeout (the row then failed with "Pi RPC 握手超时" instead of delivering).
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn scheduled_fire_does_not_hold_gateway_lock_across_cold_resume() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let barrier = Arc::new(TestStartBarrier::default());
+    let adapters: Arc<std::sync::Mutex<Vec<Arc<FakeAdapter>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let factory: crate::daemon::AdapterFactory = {
+        let barrier = Arc::clone(&barrier);
+        let adapters = Arc::clone(&adapters);
+        Arc::new(move |vendor, _| {
+            let adapter =
+                Arc::new(FakeAdapter::new(vendor).with_start_barrier(Arc::clone(&barrier)));
+            adapters.lock().unwrap().push(Arc::clone(&adapter));
+            adapter as Arc<dyn HarnessAdapter + Send + Sync>
+        })
+    };
+    let mut gateway = Gateway::new_with_factory(factory, "alpha", tmp.path());
+    let sid = gateway
+        .create_session_api(
+            "alpha".into(),
+            String::new(),
+            AgentVendor::Pi,
+            PermissionMode::Skip,
+        )
+        .await
+        .unwrap()
+        .sid;
+    let item = gateway
+        .create_scheduled_message(
+            &sid,
+            "hello from the queue".into(),
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+            "user:web-api".into(),
+            None,
+        )
+        .unwrap();
+    gateway
+        .scheduled_items
+        .get_mut(&item.id)
+        .unwrap()
+        .item
+        .send_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    // Release the session so firing must cold-resume it on a fresh adapter.
+    gateway.stop_session_detached(&sid).await.unwrap();
+    barrier.arm();
+    let gateway = Arc::new(tokio::sync::Mutex::new(gateway));
+
+    let fire = tokio::spawn(Gateway::fire_due_scheduled_shared(Arc::clone(&gateway)));
+    barrier.wait_until_entered(1).await;
+
+    // While the vendor spawn is blocked, other gateway work can still run.
+    let probe = tokio::time::timeout(std::time::Duration::from_millis(500), gateway.lock()).await;
+    assert!(
+        probe.is_ok(),
+        "gateway lock must not be held across a scheduled cold resume"
+    );
+    drop(probe);
+
+    barrier.release_all();
+    tokio::time::timeout(std::time::Duration::from_secs(5), fire)
+        .await
+        .expect("scheduled fire must not hang")
+        .expect("scheduled fire task must not panic");
+
+    let all_adapters = adapters.lock().unwrap().clone();
+    assert!(
+        all_adapters.len() >= 2,
+        "the released session was cold-resumed on a fresh adapter"
+    );
+    let mut submissions = Vec::new();
+    for adapter in all_adapters {
+        submissions.extend(adapter.submissions.lock().await.clone());
+    }
+    assert!(
+        submissions
+            .iter()
+            .any(|(_, text)| text == "hello from the queue"),
+        "the scheduled body reached the resumed session: {submissions:?}"
+    );
+    let mut guard = gateway.lock().await;
+    assert!(
+        guard.scheduled_items_for_sid(&sid).unwrap().is_empty(),
+        "the fired row is completed, not failed"
     );
 }
 
@@ -21362,4 +21685,986 @@ async fn backfills_missing_pi_media_for_existing_live_transcript() {
         .join(&turns[1].attachments[0].id)
         .is_file());
     assert!(chat_dir.join("pi-import-v3").is_file());
+}
+
+fn title_sync_meta(sid: &str, slug: &str) -> SessionMeta {
+    SessionMeta {
+        model_pinned_generation: None,
+        mode: None,
+        tool_face: None,
+        managed_by: Default::default(),
+        stopped_at: None,
+        sid: sid.into(),
+        slug: slug.into(),
+        vendor: AgentVendor::Pi,
+        protocol: SessionProtocol::StreamJson,
+        role: String::new(),
+        permission_mode: PermissionMode::Skip,
+        owner: "user:web-api".into(),
+        vendor_uuid: format!("patele-{sid}"),
+        model: None,
+        observed_model: None,
+        effort: None,
+        host: "local".into(),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        last_active: "2026-01-01T00:00:00Z".into(),
+        origin: SessionOrigin::Patele,
+        title: None,
+        title_source: None,
+        title_updated_at: None,
+        turn_count: 0,
+        cost_usd: None,
+        tokens_total: None,
+        role_sha: None,
+        trigger: None,
+        parent_sid: None,
+        spawned_by_role: None,
+        delegation_depth: 0,
+    }
+}
+
+fn write_pi_state_sidecar(cwd: &std::path::Path, sid: &str, transcript: &std::path::Path) {
+    let dir = cwd.join(".patele").join("chat").join(sid);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("pi-state.json"),
+        serde_json::json!({ "sessionId": format!("patele-{sid}"), "sessionFile": transcript })
+            .to_string(),
+    )
+    .unwrap();
+}
+
+/// Title sync across the two front ends: a `/name` typed in the Pi CLI reaches
+/// the history list (and meta.json), and an explicit patele rename is mirrored
+/// into the Pi transcript even when the session is stopped (no live body to
+/// push an RPC to). The second pass is a no-op.
+#[tokio::test]
+async fn history_list_syncs_session_titles_between_pi_and_patele() {
+    let alpha_dir = tempfile::TempDir::new().unwrap();
+    let cwd = alpha_dir.path();
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let mut gateway = Gateway::new(fake, "alpha", cwd);
+
+    // s1 — renamed in Pi: the transcript carries a newer `session_info`.
+    let pi_file = cwd.join("pi-s1.jsonl");
+    let body = [
+        serde_json::json!({"type":"session","version":3,"id":"patele-s1","timestamp":"2026-01-01T00:00:00Z","cwd":cwd}),
+        serde_json::json!({"type":"session_info","id":"aaaa1111","parentId":null,"timestamp":"2026-02-01T00:00:00.000Z","name":"renamed in pi"}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&pi_file, body + "\n").unwrap();
+    let mut m1 = title_sync_meta("s1", "alpha");
+    m1.title = Some("old web title".into());
+    m1.title_source = Some(TitleSource::User);
+    m1.title_updated_at = Some("2026-01-01T00:00:00Z".into());
+    write_session_meta(cwd, &m1).unwrap();
+    write_pi_state_sidecar(cwd, "s1", &pi_file);
+
+    // s2 — renamed in patele while stopped; Pi's transcript has no name yet.
+    let pi_file2 = cwd.join("pi-s2.jsonl");
+    let body2 = [
+        serde_json::json!({"type":"session","version":3,"id":"patele-s2","timestamp":"2026-01-01T00:00:00Z","cwd":cwd}),
+        serde_json::json!({"type":"message","id":"leaf2222","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"hi"}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&pi_file2, body2 + "\n").unwrap();
+    let mut m2 = title_sync_meta("s2", "alpha");
+    m2.title = Some("web rename".into());
+    m2.title_source = Some(TitleSource::User);
+    m2.title_updated_at = Some("2026-03-01T00:00:00Z".into());
+    write_session_meta(cwd, &m2).unwrap();
+    write_pi_state_sidecar(cwd, "s2", &pi_file2);
+
+    let listed = gateway.list_history_sessions("alpha");
+    let s1 = listed.iter().find(|m| m.sid == "s1").expect("s1 listed");
+    let s2 = listed.iter().find(|m| m.sid == "s2").expect("s2 listed");
+    assert_eq!(s1.title.as_deref(), Some("renamed in pi"));
+    assert_eq!(s2.title.as_deref(), Some("web rename"));
+
+    // Pi's transcript now carries the patele-side name, and its own parser
+    // sees it.
+    let recorded = patele_harness::execution::pi_sessions::latest_pi_session_name(&pi_file2)
+        .expect("session_info appended");
+    assert_eq!(recorded.name.as_deref(), Some("web rename"));
+    assert_eq!(
+        patele_harness::execution::pi_sessions::parse_pi_session_file(&pi_file2)
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("web rename")
+    );
+
+    // meta.json on disk holds the reconciled title + stamp.
+    let on_disk = read_session_meta(cwd, "s1").unwrap();
+    assert_eq!(on_disk.title.as_deref(), Some("renamed in pi"));
+    assert_eq!(
+        on_disk.title_updated_at.as_deref(),
+        Some("2026-02-01T00:00:00.000Z")
+    );
+
+    // A second listing appends nothing more (no duplicate session_info lines).
+    let before = std::fs::read_to_string(&pi_file2).unwrap();
+    let again = gateway.list_history_sessions("alpha");
+    assert_eq!(std::fs::read_to_string(&pi_file2).unwrap(), before);
+    assert_eq!(
+        again
+            .iter()
+            .find(|m| m.sid == "s2")
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("web rename")
+    );
+}
+
+/// A rename typed in the Pi CLI reaches a LIVE session's title too: the web
+/// list route calls `reconcile_session_titles`, and `session_views()` then
+/// shows Pi's name.
+#[tokio::test]
+async fn live_session_title_syncs_from_the_pi_transcript() {
+    let alpha_dir = tempfile::TempDir::new().unwrap();
+    let cwd = alpha_dir.path();
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let mut gateway = Gateway::new(fake, "alpha", cwd);
+    let sid = gateway
+        .create_session_api(
+            "alpha".into(),
+            String::new(),
+            AgentVendor::Pi,
+            PermissionMode::Skip,
+        )
+        .await
+        .unwrap()
+        .sid;
+
+    let transcript = cwd.join("pi-live.jsonl");
+    let stamp = (chrono::Utc::now() + chrono::Duration::seconds(60))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let body = [
+        serde_json::json!({"type":"session","version":3,"id":format!("patele-{sid}"),"timestamp":"2026-01-01T00:00:00Z","cwd":cwd}),
+        serde_json::json!({"type":"session_info","id":"bbbb2222","parentId":null,"timestamp":stamp,"name":"live pi rename"}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&transcript, body + "\n").unwrap();
+    write_pi_state_sidecar(cwd, &sid, &transcript);
+    let mut meta = title_sync_meta(&sid, "alpha");
+    let existing = read_session_meta(cwd, &sid).unwrap();
+    meta.created_at = existing.created_at.clone();
+    meta.last_active = existing.last_active.clone();
+    meta.vendor_uuid = existing.vendor_uuid.clone();
+    write_session_meta(cwd, &meta).unwrap();
+    gateway.session_catalog.insert(cwd, &meta);
+
+    assert_eq!(gateway.reconcile_session_titles("alpha"), 1);
+    let view = gateway
+        .session_views()
+        .into_iter()
+        .find(|v| v.sid == sid)
+        .expect("live view");
+    assert_eq!(
+        view.title.as_deref(),
+        Some("live pi rename"),
+        "the live rail must show Pi's name"
+    );
+    assert_eq!(
+        read_session_meta(cwd, &sid).unwrap().title.as_deref(),
+        Some("live pi rename")
+    );
+    // Nothing left to reconcile.
+    assert_eq!(gateway.reconcile_session_titles("alpha"), 0);
+}
+
+/// A turn appended to a patele session's Pi transcript from the CLI (`pi
+/// --resume` / `pi-bolt`) reaches `turns.jsonl` on the next refresh, while
+/// patele's own web turns are never imported a second time.
+#[tokio::test]
+async fn pi_cli_appended_turns_are_imported_on_refresh_without_duplicating_web_turns() {
+    use patele_harness::execution::turns_mirror::{
+        append_turn, chat_dir, read_all_turns, TurnRecord,
+    };
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cwd = tmp.path();
+    let transcript = cwd.join("patele-s1.jsonl");
+    let entry = |kind: &str| -> serde_json::Value { serde_json::json!({ "type": kind }) };
+    // Header + the web turn (prompt + reply) the patele mirror already holds.
+    let mut lines: Vec<String> = vec![
+        serde_json::json!({
+            "type":"session","version":3,"id":"patele-s1","timestamp":"2026-01-01T00:00:00.000Z","cwd":cwd
+        })
+        .to_string(),
+        serde_json::json!({
+            "type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z",
+            "message":{"role":"user","content":[{"type":"text","text":"web prompt"}],"timestamp":1000}
+        })
+        .to_string(),
+        serde_json::json!({
+            "type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02.000Z",
+            "message":{"role":"assistant","content":[{"type":"text","text":"web reply"}],"provider":"anthropic","model":"m1","stopReason":"stop"}
+        })
+        .to_string(),
+    ];
+    let _ = entry;
+    std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+
+    let mut meta = title_sync_meta("s1", "alpha");
+    meta.created_at = "2026-01-01T00:00:00Z".into();
+    meta.last_active = "2026-01-01T00:00:00Z".into();
+    meta.turn_count = 0;
+    write_session_meta(cwd, &meta).unwrap();
+    write_pi_state_sidecar(cwd, "s1", &transcript);
+
+    let row = |id: &str, at: &str, user: &str, assistant: &str| TurnRecord {
+        turn_id: id.to_string(),
+        exec_turn_id: None,
+        continues_exec_turn: None,
+        ts: chrono::DateTime::parse_from_rfc3339(at)
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+        vendor: "pi".into(),
+        role: String::new(),
+        user: user.to_string(),
+        assistant: assistant.to_string(),
+        conclusion: None,
+        usage: serde_json::Value::Null,
+        status: None,
+        tool_calls: Vec::new(),
+        attachments: Vec::new(),
+        outcome: None,
+        error_kind: None,
+        error: None,
+    };
+    // patele wrote its prompt row + answer row for the web turn.
+    append_turn(
+        cwd,
+        "s1",
+        &row("input-1", "2026-01-01T00:00:01Z", "web prompt", ""),
+    )
+    .unwrap();
+    append_turn(
+        cwd,
+        "s1",
+        &row("s1-1", "2026-01-01T00:00:02Z", "", "web reply"),
+    )
+    .unwrap();
+
+    // Nothing appended on the Pi side yet → nothing imported.
+    assert_eq!(ensure_adopted_turns(cwd, "s1", &mut meta).imported_turns, 0);
+    assert_eq!(read_all_turns(cwd, "s1").unwrap().len(), 2);
+
+    // The user resumes the same session in the Pi CLI and types a turn.
+    let append_cli_turn = |lines: &mut Vec<String>,
+                           parent: &str,
+                           id: &str,
+                           user: &str,
+                           reply: &str,
+                           at: &str| {
+        lines.push(
+            serde_json::json!({
+                "type":"message","id":format!("u-{id}"),"parentId":parent,
+                "timestamp":at,
+                "message":{"role":"user","content":[{"type":"text","text":user}],"timestamp":2000}
+            })
+            .to_string(),
+        );
+        lines.push(
+                serde_json::json!({
+                    "type":"message","id":format!("a-{id}"),"parentId":format!("u-{id}"),
+                    "timestamp":at,
+                    "message":{"role":"assistant","content":[{"type":"text","text":reply}],"provider":"anthropic","model":"m1","stopReason":"stop"}
+                })
+                .to_string(),
+            );
+    };
+    append_cli_turn(
+        &mut lines,
+        "a1",
+        "2",
+        "cli prompt",
+        "cli reply",
+        "2026-01-02T00:00:00.000Z",
+    );
+    std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+
+    let report = ensure_adopted_turns(cwd, "s1", &mut meta);
+    assert_eq!(report.imported_turns, 1);
+    assert_eq!(
+        report.latest_turn_ts.map(|ts| ts.to_rfc3339()),
+        Some("2026-01-02T00:00:00+00:00".to_string())
+    );
+    let rows = read_all_turns(cwd, "s1").unwrap();
+    assert_eq!(rows.len(), 3, "web rows + imported CLI turn: {rows:?}");
+    let imported = rows.last().unwrap();
+    assert_eq!(imported.turn_id, "s1-pi-import-1");
+    assert_eq!(imported.user, "cli prompt");
+    assert_eq!(imported.assistant, "cli reply");
+    assert_eq!(imported.vendor, "pi");
+    assert_eq!(imported.role, "");
+
+    // Idempotent with the fingerprint cache in place…
+    assert_eq!(ensure_adopted_turns(cwd, "s1", &mut meta).imported_turns, 0);
+    // …and even when the sync state is lost (content matching still covers it).
+    std::fs::remove_file(chat_dir(cwd, "s1").join("pi-sync.json")).unwrap();
+    assert_eq!(ensure_adopted_turns(cwd, "s1", &mut meta).imported_turns, 0);
+    assert_eq!(read_all_turns(cwd, "s1").unwrap().len(), 3);
+
+    // A second CLI append is picked up as well (transcript fingerprint moved).
+    append_cli_turn(
+        &mut lines,
+        "a-2",
+        "3",
+        "second cli prompt",
+        "second reply",
+        "2026-01-03T00:00:00.000Z",
+    );
+    std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+    let report = ensure_adopted_turns(cwd, "s1", &mut meta);
+    assert_eq!(report.imported_turns, 1);
+    let rows = read_all_turns(cwd, "s1").unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.last().unwrap().user, "second cli prompt");
+}
+
+/// The history listing (`list_history_sessions`, what a web refresh calls)
+/// syncs the mirror and folds the imported activity into the session meta —
+/// turn count, last_active (rail ordering) and a first-turn auto title.
+#[tokio::test]
+async fn history_list_syncs_pi_cli_turns_and_updates_meta_bookkeeping() {
+    use patele_harness::execution::turns_mirror::read_all_turns;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cwd = tmp.path();
+    let transcript = cwd.join("patele-s1.jsonl");
+    let lines = [
+        serde_json::json!({
+            "type":"session","version":3,"id":"patele-s1","timestamp":"2026-01-01T00:00:00.000Z","cwd":cwd
+        }),
+        serde_json::json!({
+            "type":"message","id":"u1","parentId":null,"timestamp":"2026-01-05T00:00:00.000Z",
+            "message":{"role":"user","content":[{"type":"text","text":"started in the CLI"}],"timestamp":3000}
+        }),
+        serde_json::json!({
+            "type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-05T00:00:01.000Z",
+            "message":{"role":"assistant","content":[{"type":"text","text":"cli reply"}],"provider":"anthropic","model":"m1","stopReason":"stop"}
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&transcript, lines + "\n").unwrap();
+
+    let mut meta = title_sync_meta("s1", "alpha");
+    meta.created_at = "2026-01-01T00:00:00Z".into();
+    meta.last_active = "2026-01-01T00:00:00Z".into();
+    meta.turn_count = 0;
+    meta.title = None;
+    write_session_meta(cwd, &meta).unwrap();
+    write_pi_state_sidecar(cwd, "s1", &transcript);
+
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let mut gateway = Gateway::new(fake, "alpha", cwd);
+    let listed = gateway.list_history_sessions("alpha");
+    let listed_meta = listed.iter().find(|m| m.sid == "s1").expect("s1 listed");
+    assert_eq!(listed_meta.turn_count, 1);
+    assert_eq!(
+        listed_meta.last_active, "2026-01-05T00:00:00+00:00",
+        "last_active follows the imported Pi turn (rail ordering)"
+    );
+    assert_eq!(listed_meta.title.as_deref(), Some("started in the CLI"));
+    let rows = read_all_turns(cwd, "s1").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].user, "started in the CLI");
+    assert_eq!(rows[0].assistant, "cli reply");
+    // Persisted to meta.json too (a later load sees the same bookkeeping).
+    let on_disk = read_session_meta(cwd, "s1").unwrap();
+    assert_eq!(on_disk.turn_count, 1);
+    assert_eq!(on_disk.last_active, "2026-01-05T00:00:00+00:00");
+    // A second listing imports nothing new.
+    let again = gateway.list_history_sessions("alpha");
+    assert_eq!(again.iter().find(|m| m.sid == "s1").unwrap().turn_count, 1);
+    assert_eq!(read_all_turns(cwd, "s1").unwrap().len(), 1);
+}
+
+// ── multi-endpoint single-writer guard (external pi/pi-bolt CLI) ────────────
+
+struct FakePiBoltCli {
+    child: std::process::Child,
+}
+
+impl FakePiBoltCli {
+    /// A real process whose `/proc/<pid>/cmdline` looks like `pi-bolt
+    /// --session <file>` — an external CLI holding the session.
+    fn spawn(project: &std::path::Path, session_file: &std::path::Path) -> Self {
+        let child = std::process::Command::new("bash")
+            .arg("-c")
+            .arg("exec -a pi-bolt python3 -c 'import time; time.sleep(30)' --session \"$1\"")
+            .arg("bash")
+            .arg(session_file)
+            .current_dir(project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn fake pi-bolt CLI");
+        Self { child }
+    }
+}
+
+impl Drop for FakePiBoltCli {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn wait_for_external_holder(cwd: &std::path::Path, sid: &str, vendor_uuid: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if external_pi_cli_holder(cwd, sid, vendor_uuid).is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("external holder was not detected in time");
+}
+
+fn wait_for_no_external_holder(cwd: &std::path::Path, sid: &str, vendor_uuid: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if external_pi_cli_holder(cwd, sid, vendor_uuid).is_none() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("external holder was not cleared in time");
+}
+
+fn session_with_transcript_fixture(
+    cwd: &std::path::Path,
+    sid: &str,
+) -> (SessionMeta, std::path::PathBuf) {
+    let transcript = cwd.join(format!("patele-{sid}.jsonl"));
+    let lines = [
+        serde_json::json!({
+            "type":"session","version":3,"id":format!("patele-{sid}"),
+            "timestamp":"2026-01-01T00:00:00.000Z","cwd":cwd
+        }),
+        serde_json::json!({
+            "type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z",
+            "message":{"role":"user","content":[{"type":"text","text":"hi"}],"timestamp":1000}
+        }),
+        serde_json::json!({
+            "type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02.000Z",
+            "message":{"role":"assistant","content":[{"type":"text","text":"hello"}],"provider":"m","model":"m1","stopReason":"stop"}
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&transcript, lines + "\n").unwrap();
+    let mut meta = title_sync_meta(sid, "alpha");
+    meta.vendor_uuid = format!("patele-{sid}");
+    meta.created_at = "2026-01-01T00:00:00Z".into();
+    meta.last_active = "2026-01-01T00:00:00Z".into();
+    write_session_meta(cwd, &meta).unwrap();
+    write_pi_state_sidecar(cwd, sid, &transcript);
+    (meta, transcript)
+}
+
+/// While an external pi-bolt CLI holds the transcript, patele refuses to
+/// rebuild/resume the session — a second body would fork the append-only
+/// transcript. Once the CLI exits, the same call proceeds.
+#[tokio::test]
+async fn external_pi_cli_blocks_resume_and_delete_until_it_exits() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cwd = tmp.path();
+    let (meta, transcript) = session_with_transcript_fixture(cwd, "s1");
+    let external = FakePiBoltCli::spawn(cwd, &transcript);
+    wait_for_external_holder(cwd, "s1", &meta.vendor_uuid);
+
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let mut gateway = Gateway::new(fake, "alpha", cwd);
+    let reply_to = ChatKey::new("web", "web-api", "web-api");
+
+    // Resume/rebuild refused with the typed conflict error.
+    let err = match gateway.plan_session_rebuild("alpha", cwd.to_path_buf(), &meta, &reply_to) {
+        Ok(_) => panic!("expected the external-holder guard to refuse the rebuild"),
+        Err(err) => err,
+    };
+    let typed = err
+        .downcast_ref::<GatewayRequestError>()
+        .expect("typed gateway error");
+    assert_eq!(typed.error_code(), "external_session_active");
+    assert!(err.to_string().contains("pi/pi-bolt"), "{err}");
+
+    // Delete is refused too (and touches nothing on disk).
+    let gateway = Arc::new(tokio::sync::Mutex::new(gateway));
+    let err = Gateway::delete_session_shared(&gateway, "s1")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<GatewayRequestError>()
+            .map(GatewayRequestError::error_code),
+        Some("external_session_active")
+    );
+    assert!(
+        transcript.is_file(),
+        "refused delete must leave the transcript"
+    );
+    assert!(
+        cwd.join(".patele/chat/s1/meta.json").is_file(),
+        "refused delete must leave the session chat dir"
+    );
+
+    // CLI exits → the guard lifts and delete now removes BOTH sides: the
+    // patele chat dir and the Pi native transcript (so `pi --resume` no
+    // longer lists the deleted session).
+    drop(external);
+    wait_for_no_external_holder(cwd, "s1", &meta.vendor_uuid);
+    Gateway::delete_session_shared(&gateway, "s1")
+        .await
+        .expect("delete after CLI exits");
+    assert!(!transcript.exists(), "delete removes the Pi transcript");
+    assert!(!cwd.join(".patele/chat/s1").exists());
+    let tombstones =
+        std::fs::read_to_string(cwd.join(".patele/deleted-pi-sessions.json")).unwrap_or_default();
+    assert!(
+        tombstones.contains("patele-s1"),
+        "deleted id tombstoned: {tombstones}"
+    );
+}
+
+/// A live patele session refuses a web/MCP turn while an external pi-bolt CLI
+/// is writing the same transcript (single writer), and accepts it again after
+/// the CLI exits.
+#[tokio::test]
+async fn external_pi_cli_blocks_turn_submit_while_it_runs() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cwd = tmp.path();
+    let transcript = cwd.join("patele-s1.jsonl");
+    std::fs::write(
+        &transcript,
+        serde_json::json!({
+            "type":"session","version":3,"id":"patele-s1",
+            "timestamp":"2026-01-01T00:00:00.000Z","cwd":cwd
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let mut gateway = Gateway::new(fake, "alpha", cwd);
+    let sid = gateway
+        .create_session_api(
+            "alpha".into(),
+            String::new(),
+            AgentVendor::Pi,
+            PermissionMode::Skip,
+        )
+        .await
+        .unwrap()
+        .sid;
+    write_pi_state_sidecar(cwd, &sid, &transcript);
+    let vendor_uuid = title_sync_meta(&sid, "alpha").vendor_uuid;
+    // The catalog meta's vendor_uuid does not matter for path-based matching,
+    // but keep the guard lookup consistent.
+    let external = FakePiBoltCli::spawn(cwd, &transcript);
+    wait_for_external_holder(cwd, &sid, &vendor_uuid);
+
+    let gateway = Arc::new(tokio::sync::Mutex::new(gateway));
+    let err = Gateway::submit_to_sid_shared(
+        Arc::clone(&gateway),
+        &sid,
+        "hello".into(),
+        GatewayDeadline::start(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<GatewayRequestError>()
+            .map(GatewayRequestError::error_code),
+        Some("external_session_active"),
+        "{err:#}"
+    );
+
+    drop(external);
+    wait_for_no_external_holder(cwd, &sid, &vendor_uuid);
+    Gateway::submit_to_sid_shared(
+        Arc::clone(&gateway),
+        &sid,
+        "hello".into(),
+        GatewayDeadline::start(),
+    )
+    .await
+    .expect("submit after the external CLI exits");
+}
+
+/// A CLI turn that is still streaming (its user line is already in the
+/// transcript, the assistant line is not yet) is NOT imported as an
+/// empty-answer row; once the assistant line lands the complete turn is
+/// imported exactly once.
+#[test]
+fn pi_cli_turn_still_streaming_waits_then_imports_once_complete() {
+    use patele_harness::execution::turns_mirror::read_all_turns;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cwd = tmp.path();
+    let transcript = cwd.join("patele-s1.jsonl");
+    let header = serde_json::json!({
+        "type":"session","version":3,"id":"patele-s1",
+        "timestamp":"2026-01-01T00:00:00.000Z","cwd":cwd
+    })
+    .to_string();
+    let user_entry = serde_json::json!({
+        "type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z",
+        "message":{"role":"user","content":[{"type":"text","text":"cli prompt"}],"timestamp":1000}
+    })
+    .to_string();
+    let assistant_entry = serde_json::json!({
+        "type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:05.000Z",
+        "message":{"role":"assistant","content":[{"type":"text","text":"cli reply"}],"provider":"m","model":"m1","stopReason":"stop"}
+    })
+    .to_string();
+    std::fs::write(&transcript, format!("{header}\n")).unwrap();
+
+    let mut meta = title_sync_meta("s1", "alpha");
+    meta.vendor_uuid = "patele-s1".into();
+    meta.created_at = "2026-01-01T00:00:00Z".into();
+    meta.last_active = "2026-01-01T00:00:00Z".into();
+    meta.turn_count = 0;
+    write_session_meta(cwd, &meta).unwrap();
+    write_pi_state_sidecar(cwd, "s1", &transcript);
+
+    // Mid-turn: only the user line exists → nothing imported, no empty row.
+    std::fs::write(&transcript, format!("{header}\n{user_entry}\n")).unwrap();
+    let report = ensure_adopted_turns(cwd, "s1", &mut meta);
+    assert_eq!(report.imported_turns, 0, "mid-turn must not import");
+    assert!(read_all_turns(cwd, "s1").unwrap().is_empty());
+
+    // Assistant line lands → the complete turn is imported once.
+    std::fs::write(
+        &transcript,
+        format!("{header}\n{user_entry}\n{assistant_entry}\n"),
+    )
+    .unwrap();
+    let report = ensure_adopted_turns(cwd, "s1", &mut meta);
+    assert_eq!(report.imported_turns, 1);
+    let rows = read_all_turns(cwd, "s1").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].user, "cli prompt");
+    assert_eq!(rows[0].assistant, "cli reply");
+
+    // A second sync imports nothing twice.
+    let report = ensure_adopted_turns(cwd, "s1", &mut meta);
+    assert_eq!(report.imported_turns, 0);
+    assert_eq!(read_all_turns(cwd, "s1").unwrap().len(), 1);
+}
+
+/// A resident patele body whose Pi transcript gained turns from an external
+/// `pi`/`pi-bolt` CLI is stale: the next submit reconciles the mirror, imports
+/// the CLI turns and RELEASES the stale child (new generation) so the turn runs
+/// on a context resumed from the updated transcript — never on a stale leaf
+/// that would fork the session.
+#[tokio::test]
+async fn live_body_is_released_and_resumed_when_cli_appended_to_the_transcript() {
+    use patele_harness::execution::turns_mirror::read_all_turns;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cwd = tmp.path();
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let mut gateway = Gateway::new(fake, "alpha", cwd);
+    let sid = gateway
+        .create_session_api(
+            "alpha".into(),
+            String::new(),
+            AgentVendor::Pi,
+            PermissionMode::Skip,
+        )
+        .await
+        .unwrap()
+        .sid;
+    let before_generation = gateway.sessions.get(&sid).unwrap().generation;
+
+    // The session's Pi transcript: one turn the user typed in the Pi CLI.
+    let transcript = cwd.join(format!("patele-{sid}.jsonl"));
+    let lines = [
+        serde_json::json!({
+            "type":"session","version":3,"id":format!("patele-{sid}"),
+            "timestamp":"2026-01-01T00:00:00.000Z","cwd":cwd
+        }),
+        serde_json::json!({
+            "type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z",
+            "message":{"role":"user","content":[{"type":"text","text":"cli prompt"}],"timestamp":1000}
+        }),
+        serde_json::json!({
+            "type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02.000Z",
+            "message":{"role":"assistant","content":[{"type":"text","text":"cli reply"}],"provider":"m","model":"m1","stopReason":"stop"}
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&transcript, lines + "\n").unwrap();
+    let sidecar_dir = cwd.join(".patele/chat").join(&sid);
+    std::fs::create_dir_all(&sidecar_dir).unwrap();
+    std::fs::write(
+        sidecar_dir.join("pi-state.json"),
+        serde_json::json!({"sessionId": format!("patele-{sid}"), "sessionFile": transcript})
+            .to_string(),
+    )
+    .unwrap();
+
+    let gateway = Arc::new(tokio::sync::Mutex::new(gateway));
+    Gateway::submit_to_sid_shared(
+        Arc::clone(&gateway),
+        &sid,
+        "from web".into(),
+        GatewayDeadline::start(),
+    )
+    .await
+    .expect("submit after reconciling the CLI turn");
+
+    // The CLI turn landed in the mirror exactly once.
+    let rows = read_all_turns(cwd, &sid).unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.user == "cli prompt" && row.assistant == "cli reply")
+            .count(),
+        1,
+        "CLI turn imported once: {rows:?}"
+    );
+    // The stale resident body was released and the session cold-resumed fresh.
+    let generation = gateway
+        .lock()
+        .await
+        .sessions
+        .get(&sid)
+        .map(|session| session.generation);
+    assert!(
+        generation.is_some_and(|generation| generation > before_generation),
+        "stale body released + re-resumed (before {before_generation}, after {generation:?})"
+    );
+}
+
+/// Streaming assistant text deltas: `ItemUpdated{AgentMessage}` becomes a
+/// web-only `GatewayEventKind::Delta` on the broadcast fan-out (never on the
+/// IM delivery mpsc, never in turns.jsonl); the final `ItemCompleted` still
+/// produces the authoritative `Answer` afterwards.
+#[tokio::test]
+async fn streaming_deltas_are_broadcast_only_and_never_mirrored_to_turns() {
+    use patele_harness::execution::turns_mirror::read_all_turns;
+    use patele_harness::{ThreadItem, ThreadItemDetails};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let fake = Arc::new(FakeAdapter::new(AgentVendor::Pi));
+    let mut gateway = Gateway::new(fake.clone(), "alpha", tmp.path());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<GatewayEvent>();
+    gateway.set_event_sink(tx);
+    let mut broadcast = gateway.subscribe_events();
+    let sid = gateway
+        .create_session_api(
+            "alpha".into(),
+            String::new(),
+            AgentVendor::Pi,
+            PermissionMode::Skip,
+        )
+        .await
+        .unwrap()
+        .sid;
+    let identity = gateway.sessions[&sid].thread.identity.clone();
+
+    for delta in ["hel", "lo"] {
+        fake.events.lock().await.push_back((
+            identity.clone(),
+            ThreadEvent::ItemUpdated {
+                item: ThreadItem {
+                    id: format!("{sid}-stream"),
+                    details: ThreadItemDetails::AgentMessage(delta.to_string()),
+                },
+            },
+        ));
+    }
+    fake.wake(&identity);
+
+    let mut deltas = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while deltas.len() < 2 {
+            let ev = broadcast.recv().await.expect("broadcast event");
+            if matches!(ev.kind, GatewayEventKind::Delta) {
+                assert_eq!(ev.sid.as_deref(), Some(sid.as_str()));
+                deltas.push(ev.content);
+            }
+        }
+    })
+    .await
+    .expect("two delta frames broadcast");
+    assert_eq!(deltas, vec!["hel".to_string(), "lo".to_string()]);
+
+    // The IM delivery leg (mpsc) must never see a Delta event.
+    while let Ok(ev) = rx.try_recv() {
+        assert!(
+            !matches!(ev.kind, GatewayEventKind::Delta),
+            "Delta must be broadcast-only, not delivered to IM: {ev:?}"
+        );
+    }
+    // Deltas are display-only: nothing lands in turns.jsonl.
+    let rows = read_all_turns(tmp.path(), &sid).unwrap();
+    assert!(
+        rows.iter().all(|row| !row.assistant.contains("hel")),
+        "delta text must not be mirrored into turns: {rows:?}"
+    );
+}
+
+/// Web model switch → persisted web default → next new web session keeps it;
+/// existing session can switch backend (pi ↔ pi-bolt) preserving sid/model.
+#[tokio::test]
+async fn web_default_model_and_existing_session_backend_switch() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (paths, project_dir) = mirror_test_paths(&tmp);
+    seed_owned_project(&paths, "alpha", None);
+    let factory = Arc::new(|vendor, _protocol| {
+        Arc::new(FakeAdapter::new(vendor)) as Arc<dyn HarnessAdapter + Send + Sync>
+    });
+    let mut gateway = Gateway::new_with_factory(factory, "alpha", &project_dir);
+    gateway.enable_project_creation(paths.clone());
+    let sid = gateway
+        .create_session_api(
+            "alpha".into(),
+            String::new(),
+            AgentVendor::Pi,
+            PermissionMode::Skip,
+        )
+        .await
+        .unwrap()
+        .sid;
+    assert_eq!(
+        patele_harness::read_session_meta(&project_dir, &sid)
+            .unwrap()
+            .model,
+        None,
+        "no explicit model and no web default yet"
+    );
+
+    // Seed an OLD observed status.json (the retired thread's observation).
+    patele_harness::execution::session_status::write_status_file(
+        &project_dir,
+        &sid,
+        &patele_harness::ThreadStatus {
+            model: Some("old/model".to_string()),
+            generation: Some(1),
+            ..Default::default()
+        },
+    );
+    // A model switch in the web console persists a per-identity web default
+    // (the web route records it; `persist_model_pick` records the session).
+    gateway
+        .persist_model_pick(&sid, "acme/web-picked", Some(1))
+        .unwrap();
+    // `persist_model_pick` also mirrors the pick into status.json, so a later
+    // resume cannot be outranked by the retired thread's observation.
+    assert_eq!(
+        patele_harness::execution::session_status::read_status_file(&project_dir, &sid)
+            .and_then(|status| status.model)
+            .as_deref(),
+        Some("acme/web-picked")
+    );
+    patele_harness::model_catalog::record_web_default_model_in(
+        &paths.root,
+        "user:web-api",
+        "pi",
+        Some("acme/web-picked"),
+    )
+    .unwrap();
+    assert_eq!(
+        patele_harness::model_catalog::load_web_default_model_in(&paths.root, "user:web-api", "pi")
+            .as_deref(),
+        Some("acme/web-picked")
+    );
+    // A pick by another identity must not leak into this user's default.
+    assert_eq!(
+        patele_harness::model_catalog::load_web_default_model_in(&paths.root, "user:bob", "pi"),
+        None
+    );
+
+    // The next new web session (no explicit model) inherits it.
+    let sid2 = gateway
+        .create_session_api_tuned(
+            "alpha".into(),
+            String::new(),
+            AgentVendor::Pi,
+            PermissionMode::Skip,
+            SessionProtocol::StreamJson,
+            "web-api".into(),
+            SpawnTuning::default(),
+        )
+        .await
+        .unwrap()
+        .sid;
+    assert_eq!(
+        patele_harness::read_session_meta(&project_dir, &sid2)
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("acme/web-picked"),
+        "new session keeps the model switched in web"
+    );
+
+    // Live session switches backend Pi → PiBolt, preserving sid + model.
+    let gateway = Arc::new(tokio::sync::Mutex::new(gateway));
+    let switched = Gateway::set_session_vendor_shared(
+        Arc::clone(&gateway),
+        &sid,
+        AgentVendor::PiBolt,
+        GatewayDeadline::start(),
+    )
+    .await
+    .expect("live backend switch");
+    assert_eq!(switched.vendor, "pi-bolt");
+    assert!(
+        switched.applied,
+        "resident body respawned on the new backend"
+    );
+    assert_eq!(
+        gateway.lock().await.sessions.get(&sid).map(|s| s.vendor),
+        Some(AgentVendor::PiBolt)
+    );
+    let meta = patele_harness::read_session_meta(&project_dir, &sid).unwrap();
+    assert_eq!(meta.vendor, AgentVendor::PiBolt);
+    assert_eq!(meta.model.as_deref(), Some("acme/web-picked"));
+
+    // Stopped session records the backend choice for the next resume.
+    gateway
+        .lock()
+        .await
+        .stop_session_detached(&sid)
+        .await
+        .unwrap();
+    let switched = Gateway::set_session_vendor_shared(
+        Arc::clone(&gateway),
+        &sid,
+        AgentVendor::Pi,
+        GatewayDeadline::start(),
+    )
+    .await
+    .expect("stopped backend switch");
+    assert_eq!(switched.vendor, "pi");
+    assert!(!switched.applied);
+    assert_eq!(
+        patele_harness::read_session_meta(&project_dir, &sid)
+            .unwrap()
+            .vendor,
+        AgentVendor::Pi
+    );
 }

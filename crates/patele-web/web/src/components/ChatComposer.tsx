@@ -10,37 +10,25 @@
 //     ladder, and the picked token rides the spawn verbatim
 //   - Send morphs into a red Stop while a turn is in flight with an empty
 //     draft (interrupt keeps the session — never a kill).
-//   - attach menu (＋): upload files/photos + attach skills in TWO sections —
-//     the project-local list and the user-level global library
-//     (`GET /api/v1/skills`; a library pick rides the turn as
-//     `{kind:"skill", scope:"global"}`, never an install). Picked
-//     files upload immediately (chips show progress), paste/drag-drop attach
-//     too, and Send names the stored paths in the turn's `attachments[]` —
-//     the server weaves them into the turn text (vendor-generic IM grammar).
+//   - attach menu (＋): upload files/photos. Picked files upload immediately
+//     (chips show progress), paste/drag-drop attach too, and Send names the
+//     stored paths in the turn's `attachments[]` — the server weaves them into
+//     the turn text (vendor-generic IM grammar).
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
-  ChevronRight,
   Clock,
   FileText,
   Image as ImageIcon,
   Loader2,
   Plus,
-  Sparkles,
   Square,
   X,
 } from "lucide-react";
 import { toastBus } from "../lib/toastBus";
 import { makeT, type Lang } from "../lib/i18n";
-import {
-  listLibrarySkills,
-  listProjectSkills,
-  uploadAttachment,
-  type LibrarySkillSummary,
-  type SkillSummary,
-  type TurnAttachment,
-} from "../lib/attachmentsApi";
+import { uploadAttachment, type TurnAttachment } from "../lib/attachmentsApi";
 import { useVendorCatalog, vendorCatalogStore } from "../hooks/useVendorCatalog";
 import type { VendorCatalog } from "../lib/modelsApi";
 import {
@@ -77,8 +65,6 @@ export function shouldSubmitOnEnter(e: {
 
 /** Inputs that resolve to a daemon `when` string for delayed send. */
 export type ScheduleTimeDraft = {
-  /** Quick chip such as `+30m` / `+1h`; wins over free-form numbers when set. */
-  chip?: string;
   /** Free-form minutes (integer ≥ 0). Combined with hours as total delay. */
   minutes?: string;
   /** Free-form hours (integer ≥ 0). */
@@ -127,9 +113,6 @@ export function buildScheduleWhen(
   draft: ScheduleTimeDraft,
   nowMs: number = Date.now(),
 ): string | null {
-  const chip = draft.chip?.trim() ?? "";
-  if (/^\+\d+[mh]$/.test(chip)) return chip;
-
   const hours = parseNonNegInt(draft.hours);
   const minutes = parseNonNegInt(draft.minutes);
   if (hours !== null || minutes !== null) {
@@ -178,133 +161,30 @@ export function scheduleWireWhen(value: string, nowMs: number = Date.now()): str
   return value;
 }
 
-/** One composer chip: a picked file mid-upload / stored, or an attached
- *  skill. `path` is set once the server stored the file (skills carry the
- *  id in `name` and never upload). `scope === "global"` marks a skill picked
- *  from the user-level global library (project skills leave it undefined). */
+/** One composer chip: a picked file mid-upload / stored. `path` is set once
+ *  the server stored the file. */
 export interface ComposerAttachment {
   id: string;
-  kind: "image" | "file" | "skill";
+  kind: "image" | "file";
   name: string;
   path?: string;
   status: "uploading" | "ready" | "error";
-  scope?: "global";
 }
 
 /** Pure: the turn-POST `attachments[]` payload for the current chips.
  *  Only `ready` chips ride the turn; call [`attachmentsBlockSend`] first
- *  to keep the draft while uploads are still in flight. A global-library
- *  skill carries `scope:"global"`; a project skill stays byte-compatible
- *  (`{kind, name}`, no scope). */
+ *  to keep the draft while uploads are still in flight. */
 // eslint-disable-next-line react-refresh/only-export-components -- pure helper co-located with the composer so it's unit-testable in node.
 export function attachmentsPayload(items: ComposerAttachment[]): TurnAttachment[] {
   return items
     .filter((a) => a.status === "ready")
-    .map((a) =>
-      a.kind === "skill"
-        ? a.scope === "global"
-          ? { kind: "skill" as const, name: a.name, scope: "global" as const }
-          : { kind: "skill" as const, name: a.name }
-        : { kind: a.kind, path: a.path, name: a.name },
-    );
+    .map((a) => ({ kind: a.kind, path: a.path, name: a.name }));
 }
 
 /** Pure: true while any chip is still uploading (Send must wait). */
 // eslint-disable-next-line react-refresh/only-export-components -- pure helper co-located with the composer so it's unit-testable in node.
 export function attachmentsBlockSend(items: ComposerAttachment[]): boolean {
   return items.some((a) => a.status === "uploading");
-}
-
-/** The attach-menu skill lists: project-local and user-level global library. */
-// eslint-disable-next-line react-refresh/only-export-components -- pure helper co-located with the composer so it's unit-testable in node.
-export function fetchSkillLists(slug: string): {
-  project: Promise<SkillSummary[]>;
-  global: Promise<LibrarySkillSummary[]>;
-} {
-  return {
-    project: listProjectSkills(slug),
-    global: listLibrarySkills(),
-  };
-}
-
-/** The attach menu's skill area — two sections: the project-local list
- *  (existing behavior) and the user-level Global library.
- *  Picking a library skill attaches `{kind:"skill", scope:"global"}` — it
- *  never installs anything. Extracted as a pure presentational component so
- *  the admin/non-admin split is render-testable in the node vitest env. */
-export function SkillMenuSections({
-  lang,
-  skills,
-  globalSkills,
-  attachments,
-  onToggleSkill,
-}: {
-  lang: Lang;
-  /** `null` = still loading. */
-  skills: SkillSummary[] | null;
-  /** `null` = still loading. */
-  globalSkills: LibrarySkillSummary[] | null;
-  attachments: ComposerAttachment[];
-  onToggleSkill: (name: string, scope: "project" | "global") => void;
-}) {
-  const t = makeT(lang);
-  return (
-    <>
-      <div className="sel-group" data-testid="skill-section-project">
-        {t("project")}
-      </div>
-      {skills === null ? (
-        <div className="sel-item muted skill-row">…</div>
-      ) : skills.length === 0 ? (
-        <div className="sel-item muted skill-row">{t("noSkills")}</div>
-      ) : (
-        skills.map((s) => {
-          const on = attachments.some(
-            (a) => a.kind === "skill" && a.name === s.skill && a.scope !== "global",
-          );
-          return (
-            <button
-              key={s.skill}
-              type="button"
-              className={`sel-item skill-row ${on ? "selected" : ""}`}
-              onClick={() => onToggleSkill(s.skill, "project")}
-              title={s.description || s.skill}
-            >
-              {s.skill}
-              <span className="check">✓</span>
-            </button>
-          );
-        })
-      )}
-      <div className="sel-group" data-testid="skill-section-global">
-        {t("attachSkillGlobal")}
-      </div>
-      {globalSkills === null ? (
-        <div className="sel-item muted skill-row">…</div>
-      ) : globalSkills.length === 0 ? (
-        <div className="sel-item muted skill-row">{t("noGlobalSkills")}</div>
-      ) : (
-        globalSkills.map((g) => {
-          const on = attachments.some(
-            (a) => a.kind === "skill" && a.name === g.id && a.scope === "global",
-          );
-          return (
-            <button
-              key={g.id}
-              type="button"
-              className={`sel-item skill-row ${on ? "selected" : ""}`}
-              data-testid={`skill-global-${g.id}`}
-              onClick={() => onToggleSkill(g.id, "global")}
-              title={g.description || g.id}
-            >
-              {g.id}
-              <span className="check">✓</span>
-            </button>
-          );
-        })
-      )}
-    </>
-  );
 }
 
 /** Per-surface draft key — an unsent message survives a reload / a session
@@ -386,14 +266,26 @@ export function ChatComposer({
   locked,
   onSwitchModel,
   onSwitchEffort,
+  onSwitchVendor,
   allowedVendors,
   catalog: catalogOverride,
   topSlot,
+  afterInputSlot,
+  allowAttachments = true,
+  strictSend = false,
+  sendGate = true,
+  lockControls = false,
+  actionButton,
+  sendIcon,
+  sendTitle,
   sendTestId = "composer-send",
+  textareaTestId = "composer-textarea",
   uploadSlug,
   prefill,
   onSchedule,
   scheduleTimezone,
+  minimal = false,
+  leadingSlot,
 }: {
   /** localStorage draft scope — `"home"` or the sid. */
   draftKey: string;
@@ -428,6 +320,8 @@ export function ChatComposer({
    *  `locked` still freezes the menu. */
   onSwitchModel?: (model: string) => void;
   onSwitchEffort?: (effort: string) => void;
+  /** Conversation: switch the session's backend (pi-bolt ↔ pi) in place. */
+  onSwitchVendor?: (vendor: VendorId) => void;
   /** Vendors installed on the target host (Home 主机绑定 vendor) — the menu
    *  only offers these. Omit to offer the full registry. */
   allowedVendors?: VendorId[];
@@ -437,9 +331,27 @@ export function ChatComposer({
   catalog?: VendorCatalog;
   /** Home's inline new-project row renders inside the composer card. */
   topSlot?: React.ReactNode;
+  /** Slot rendered directly below the textarea (inside the composer card) —
+   *  the Schedule-task cron builder lives here. */
+  afterInputSlot?: React.ReactNode;
+  /** Schedule-task mode: no attachments (a cron task sends plain text). */
+  allowAttachments?: boolean;
+  /** External precondition for the send button (e.g. cron/session chosen):
+   *  false disables the button and swallows submit. */
+  sendGate?: boolean;
+  /** Also disable send while the input is empty (Schedule-task mode). */
+  strictSend?: boolean;
+  /** Disable vendor/model/effort pickers (Schedule-task view mode). */
+  lockControls?: boolean;
+  /** Replace the send/stop button area with a custom action (e.g. the
+   *  Schedule-task view's 「编辑」 pill). */
+  actionButton?: React.ReactNode;
+  /** Override the send button icon/title (Schedule-task edit = Save). */
+  sendIcon?: React.ReactNode;
+  sendTitle?: string;
   sendTestId?: string;
-  /** Project slug uploads + the skill picker target. Omit (e.g. while the
-   *  Home new-project row is open) to disable attaching with a hint. */
+  /** Project slug uploads target. Omit (e.g. while the Home new-project row
+   *  is open) to disable attaching with a hint. */
   uploadSlug?: string;
   /** Home 快速开始 templates: bump `nonce` to replace the draft text with
    *  `text` and focus the textarea (nonce 0 = no prefill). */
@@ -449,6 +361,14 @@ export function ChatComposer({
   onSchedule?: (text: string, when: string) => SendOutcome;
   /** Label reported by the daemon (`PDT (UTC-07:00)`, etc.). */
   scheduleTimezone?: string;
+  /** Console mode: only the textarea + toolbar actions + send/stop button —
+   *  no model/vendor/schedule/attach controls. */
+  minimal?: boolean;
+  /** Extra toolbar button(s) rendered on the left of `.composer-row` (the
+   *  console's Clear button sits where chat's schedule clock sits). */
+  leadingSlot?: React.ReactNode;
+  /** Override the textarea's data-testid (default `composer-textarea`). */
+  textareaTestId?: string;
 }) {
   const t = makeT(lang);
   const fetchedCatalog = useVendorCatalog();
@@ -457,13 +377,8 @@ export function ChatComposer({
   const [menuOpen, setMenuOpen] = useState(false);
   const [vendorOpen, setVendorOpen] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
-  const [skillsOpen, setSkillsOpen] = useState(false);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
-  const [skills, setSkills] = useState<SkillSummary[] | null>(null);
-  const [globalSkills, setGlobalSkills] = useState<LibrarySkillSummary[] | null>(null);
   const [scheduleMode, setScheduleMode] = useState(false);
-  /** Quick chip (`+30m`) — exclusive with free-form numbers / absolute. */
-  const [scheduleChip, setScheduleChip] = useState("");
   const [scheduleMinutes, setScheduleMinutes] = useState("");
   const [scheduleHours, setScheduleHours] = useState("");
   /** `datetime-local` value in the browser wall clock. */
@@ -478,25 +393,72 @@ export function ChatComposer({
   const attachRef = useRef<HTMLDivElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
-  // Persist (or clear) this surface's draft on every change.
+  // Escape closes any open composer menu (keeps keyboard users from being
+  // trapped in a popover).
   useEffect(() => {
+    if (!menuOpen && !vendorOpen && !attachOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setMenuOpen(false);
+      setVendorOpen(false);
+      setAttachOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [menuOpen, vendorOpen, attachOpen]);
+
+  // Persist this surface's draft (debounced: typing should not hit
+  // localStorage on every keystroke). Clearing is immediate; unmount flushes
+  // the latest text so switching surfaces never drops a draft.
+  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestDraftRef = useRef(text);
+  useEffect(() => {
+    latestDraftRef.current = text;
     try {
-      if (text) localStorage.setItem(draftStorageKey(draftKey), text);
-      else localStorage.removeItem(draftStorageKey(draftKey));
+      if (!text) {
+        if (draftTimerRef.current) {
+          clearTimeout(draftTimerRef.current);
+          draftTimerRef.current = null;
+        }
+        localStorage.removeItem(draftStorageKey(draftKey));
+        return;
+      }
+      if (draftTimerRef.current) clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = setTimeout(() => {
+        draftTimerRef.current = null;
+        try {
+          localStorage.setItem(draftStorageKey(draftKey), latestDraftRef.current);
+        } catch {
+          /* storage disabled — in-memory draft still works */
+        }
+      }, 200);
     } catch {
       /* storage disabled — in-memory draft still works */
     }
   }, [draftKey, text]);
+  useEffect(
+    () => () => {
+      if (draftTimerRef.current) {
+        clearTimeout(draftTimerRef.current);
+        draftTimerRef.current = null;
+        try {
+          const latest = latestDraftRef.current;
+          if (latest) localStorage.setItem(draftStorageKey(draftKey), latest);
+        } catch {
+          /* ignore */
+        }
+      }
+    },
+    [draftKey],
+  );
 
   // Uploads are project-scoped: switching the target project orphans any
-  // already-stored files, so reset the chips + the skills cache instead of
-  // letting the next send 400 on a cross-project path. Render-phase derived
-  // reset (the React-endorsed alternative to setState-in-effect).
+  // already-stored files, so reset the chips instead of letting the next send
+  // 400 on a cross-project path. Render-phase derived reset (the React-endorsed
+  // alternative to setState-in-effect).
   const [attachSlug, setAttachSlug] = useState(uploadSlug);
   if (attachSlug !== uploadSlug) {
     setAttachSlug(uploadSlug);
-    setSkills(null);
-    setGlobalSkills(null);
     if (attachments.length > 0) setAttachments([]);
   }
 
@@ -523,8 +485,30 @@ export function ChatComposer({
     ta.style.height = "auto";
     ta.style.height = `${Math.min(max, Math.max(min, ta.scrollHeight))}px`;
   }, []);
+  const growFrameRef = useRef<number | null>(null);
+  const growCancelRef = useRef<(() => void) | null>(null);
   useEffect(() => {
-    autoGrow();
+    growCancelRef.current?.();
+    if (typeof window === "undefined") return;
+    if (typeof window.requestAnimationFrame === "function") {
+      const frame = window.requestAnimationFrame(() => {
+        growFrameRef.current = null;
+        growCancelRef.current = null;
+        autoGrow();
+      });
+      growFrameRef.current = frame;
+      growCancelRef.current = () => window.cancelAnimationFrame(frame);
+    } else {
+      const timer = window.setTimeout(() => {
+        growCancelRef.current = null;
+        autoGrow();
+      }, 0);
+      growCancelRef.current = () => window.clearTimeout(timer);
+    }
+    return () => {
+      growCancelRef.current?.();
+      growCancelRef.current = null;
+    };
   }, [text, autoGrow]);
 
   // Close any menu on an outside click; a click inside one menu still closes
@@ -539,7 +523,6 @@ export function ChatComposer({
       setMenuOpen(false);
       setVendorOpen(false);
       setAttachOpen(false);
-      setSkillsOpen(false);
     };
     document.addEventListener("click", close);
     return () => document.removeEventListener("click", close);
@@ -586,28 +569,6 @@ export function ChatComposer({
     [uploadSlug, scheduleMode, t],
   );
 
-  const toggleSkill = useCallback((skill: string, scope: "project" | "global" = "project") => {
-    setAttachments((current) => {
-      const existing = current.find(
-        (a) =>
-          a.kind === "skill" &&
-          a.name === skill &&
-          (scope === "global" ? a.scope === "global" : a.scope !== "global"),
-      );
-      if (existing) return current.filter((a) => a.id !== existing.id);
-      return [
-        ...current,
-        {
-          id: nextAttachmentId(),
-          kind: "skill",
-          name: skill,
-          status: "ready",
-          ...(scope === "global" ? { scope: "global" as const } : {}),
-        },
-      ];
-    });
-  }, []);
-
   const removeAttachment = useCallback((id: string) => {
     setAttachments((current) => current.filter((a) => a.id !== id));
   }, []);
@@ -617,39 +578,13 @@ export function ChatComposer({
       toastBus.handler?.info(t("attachNeedProject"));
       return;
     }
-    setSkillsOpen(false);
     setAttachOpen((open) => !open);
   }, [uploadSlug, t]);
-
-  /** Expand/collapse the folded skills submenu; fetch the lists lazily on
-   *  first expand (the render-phase reset clears both caches on a project switch). */
-  const toggleSkillsOpen = useCallback(() => {
-    setSkillsOpen((open) => {
-      const next = !open;
-      if (next && uploadSlug && (skills === null || globalSkills === null)) {
-        const lists = fetchSkillLists(uploadSlug);
-        // One list may already be cached — refresh only the stale one, and
-        // settle the other so its promise can't go unhandled.
-        if (skills === null) {
-          lists.project.then(setSkills).catch(() => setSkills([]));
-        } else {
-          lists.project.catch(() => {});
-        }
-        if (globalSkills === null) {
-          lists.global.then(setGlobalSkills).catch(() => setGlobalSkills([]));
-        } else {
-          lists.global.catch(() => {});
-        }
-      }
-      return next;
-    });
-  }, [skills, globalSkills, uploadSlug]);
 
   // ---- send ------------------------------------------------------------------
 
   const resolvedScheduleWhen = scheduleMode
     ? buildScheduleWhen({
-        chip: scheduleChip,
         minutes: scheduleMinutes,
         hours: scheduleHours,
         absolute: scheduleAbsolute,
@@ -657,7 +592,6 @@ export function ChatComposer({
     : null;
 
   const clearScheduleFields = useCallback(() => {
-    setScheduleChip("");
     setScheduleMinutes("");
     setScheduleHours("");
     setScheduleAbsolute("");
@@ -706,6 +640,8 @@ export function ChatComposer({
 
   const send = useCallback(() => {
     if (sendingRef.current) return;
+    if (!sendGate) return;
+    if (strictSend && !text.trim() && attachments.length === 0) return;
     const trimmed = text.trim();
     const sent = { text, attachmentIds: attachments.map((a) => a.id) };
     if (scheduleMode) {
@@ -714,7 +650,6 @@ export function ChatComposer({
         return;
       }
       const when = buildScheduleWhen({
-        chip: scheduleChip,
         minutes: scheduleMinutes,
         hours: scheduleHours,
         absolute: scheduleAbsolute,
@@ -744,13 +679,14 @@ export function ChatComposer({
     onSend,
     onSchedule,
     scheduleMode,
-    scheduleChip,
     scheduleMinutes,
     scheduleHours,
     scheduleAbsolute,
     clearScheduleFields,
     settleSend,
     t,
+    strictSend,
+    sendGate,
   ]);
 
   const onKeyDown = useCallback(
@@ -802,12 +738,17 @@ export function ChatComposer({
 
   const pickVendor = (vendor: VendorId) => {
     setVendorOpen(false);
-    if (locked) {
+    const intent = livePickIntent(!!locked, !!onSwitchVendor);
+    if (intent === "locked") {
       toastBus.handler?.info(
         lang === "en"
           ? "The harness is fixed for this session — start a new session to change it."
           : "本会话的 vendor 已固定 —— 新建会话可更换。",
       );
+      return;
+    }
+    if (intent === "switch") {
+      onSwitchVendor?.(vendor);
       return;
     }
     onDraftChange(switchDraftVendor(draft, vendor));
@@ -834,6 +775,7 @@ export function ChatComposer({
   const pickProtocol = (id: string) => {
     if (locked) {
       setMenuOpen(false);
+      toastBus.handler?.info(t("lockedPick"));
       return;
     }
     onDraftChange({ ...draft, protocol: id });
@@ -852,7 +794,7 @@ export function ChatComposer({
     ? VENDORS.filter((v) => allowedVendors.includes(v.id))
     : VENDORS;
   const effortText = effortRowLabel(effortLabel ?? draft.effort);
-  const showStop = !!busy && !scheduleMode && !text.trim() && !!onStop;
+  const showStop = !!busy && !!onStop && (minimal || (!scheduleMode && !text.trim()));
   const protocols = visibleProtocols(draft.vendor);
   // Effort rows for the SELECTED vendor. Only the default row ⇒ this vendor
   // declares no effort axis ⇒ no section at all: a menu whose every entry
@@ -875,16 +817,16 @@ export function ChatComposer({
     <div
       className={`composer ${sendable ? "has-text" : ""}`}
       onDragOver={(e) => {
-        if (e.dataTransfer?.types?.includes("Files")) e.preventDefault();
+        if (!minimal && allowAttachments && e.dataTransfer?.types?.includes("Files")) e.preventDefault();
       }}
       onDrop={(e) => {
-        if (!e.dataTransfer?.files?.length) return;
+        if (minimal || !allowAttachments || !e.dataTransfer?.files?.length) return;
         e.preventDefault();
         attachFiles(e.dataTransfer.files);
       }}
     >
-      {topSlot}
-      {scheduleMode ? (
+      {minimal ? null : topSlot}
+      {!minimal && scheduleMode ? (
         <div className="schedule-controls" data-testid="schedule-controls">
           <div className="schedule-row">
             <span className="schedule-label">{t("scheduleIn")}</span>
@@ -900,7 +842,6 @@ export function ChatComposer({
                 value={scheduleMinutes}
                 onChange={(e) => {
                   setScheduleMinutes(e.currentTarget.value);
-                  setScheduleChip("");
                   setScheduleAbsolute("");
                 }}
               />
@@ -918,28 +859,11 @@ export function ChatComposer({
                 value={scheduleHours}
                 onChange={(e) => {
                   setScheduleHours(e.currentTarget.value);
-                  setScheduleChip("");
                   setScheduleAbsolute("");
                 }}
               />
               <span>{t("scheduleHours")}</span>
             </label>
-            {(["+15m", "+30m", "+1h", "+2h"] as const).map((chip) => (
-              <button
-                key={chip}
-                type="button"
-                className={scheduleChip === chip ? "selected" : ""}
-                data-testid={`schedule-chip-${chip}`}
-                onClick={() => {
-                  setScheduleChip(chip);
-                  setScheduleMinutes("");
-                  setScheduleHours("");
-                  setScheduleAbsolute("");
-                }}
-              >
-                {chip}
-              </button>
-            ))}
           </div>
           <div className="schedule-row">
             <span className="schedule-label">{t("scheduleOrAt")}</span>
@@ -950,7 +874,6 @@ export function ChatComposer({
               aria-label={t("scheduleDateTime")}
               onChange={(event) => {
                 setScheduleAbsolute(event.currentTarget.value);
-                setScheduleChip("");
                 setScheduleMinutes("");
                 setScheduleHours("");
               }}
@@ -972,18 +895,16 @@ export function ChatComposer({
           </div>
         </div>
       ) : null}
-      {attachments.length > 0 ? (
+      {!minimal && attachments.length > 0 ? (
         <div className="att-chips" data-testid="att-chips">
           {attachments.map((a) => (
             <span
               key={a.id}
               className={`att-chip ${a.kind} ${a.status}`}
-              title={a.kind === "skill" ? `skill: ${a.name}` : a.name}
+              title={a.name}
             >
               {a.status === "uploading" ? (
                 <Loader2 className="spin" />
-              ) : a.kind === "skill" ? (
-                <Sparkles />
               ) : a.kind === "image" ? (
                 <ImageIcon />
               ) : (
@@ -993,7 +914,7 @@ export function ChatComposer({
               <button
                 type="button"
                 className="att-x"
-                aria-label={`remove ${a.name}`}
+                aria-label={`${t("removeAttachment")}: ${a.name}`}
                 onClick={() => removeAttachment(a.id)}
               >
                 <X />
@@ -1004,7 +925,7 @@ export function ChatComposer({
       ) : null}
       <textarea
         ref={taRef}
-        data-testid="composer-textarea"
+        data-testid={textareaTestId}
         rows={1}
         value={text}
         disabled={disabled}
@@ -1012,6 +933,7 @@ export function ChatComposer({
         onChange={(e) => setText(e.target.value)}
         onKeyDown={onKeyDown}
         onPaste={(e) => {
+          if (minimal || !allowAttachments) return;
           if (e.clipboardData?.files?.length) {
             e.preventDefault();
             attachFiles(e.clipboardData.files);
@@ -1024,6 +946,7 @@ export function ChatComposer({
           composingRef.current = false;
         }}
       />
+      {afterInputSlot}
       <input
         ref={fileRef}
         type="file"
@@ -1036,7 +959,8 @@ export function ChatComposer({
         }}
       />
       <div className="composer-row">
-        {onSchedule ? (
+        {minimal ? leadingSlot : null}
+        {!minimal && onSchedule ? (
           <button
             type="button"
             className={`icon-btn ${scheduleMode ? "schedule-on" : ""}`}
@@ -1059,13 +983,13 @@ export function ChatComposer({
             <Clock />
           </button>
         ) : null}
-        {!scheduleMode ? <div className={`sel ${attachOpen ? "open" : ""}`} ref={attachRef}>
+        {!minimal && !scheduleMode && allowAttachments ? <div className={`sel ${attachOpen ? "open" : ""}`} ref={attachRef}>
           <button
             type="button"
             className="icon-btn"
             data-testid="attach-btn"
             title={t("attachTip")}
-            aria-label="attach"
+            aria-label={t("attachTip")}
             onClick={(e) => {
               e.stopPropagation();
               openAttachMenu();
@@ -1090,36 +1014,17 @@ export function ChatComposer({
               <ImageIcon />
               {t("attachFiles")}
             </button>
-            {/* Skills fold into a collapsed submenu row
-                "Skills ›"); names only — the long model-trigger descriptions
-                stay off the menu (hover a name for the full text). */}
-            <button
-              type="button"
-              className="sel-item"
-              data-testid="attach-skills"
-              onClick={toggleSkillsOpen}
-            >
-              <Sparkles />
-              {t("attachSkillGroup")}
-              <ChevronRight className={`chev ${skillsOpen ? "open" : ""}`} />
-            </button>
-            {skillsOpen ? (
-              <SkillMenuSections
-                lang={lang}
-                skills={skills}
-                globalSkills={globalSkills}
-                attachments={attachments}
-                onToggleSkill={toggleSkill}
-              />
-            ) : null}
           </div>
         </div> : null}
         <div className="right">
+          {!minimal ? (
+            <>
           <div className={`sel vendor-sel ${vendorOpen ? "open" : ""}`} ref={vendorRef}>
             <button
               type="button"
               className="model-btn vendor-btn"
               data-testid="vendor-btn"
+              disabled={lockControls}
               title={spec.label}
               aria-label={spec.label}
               aria-haspopup="menu"
@@ -1155,6 +1060,10 @@ export function ChatComposer({
               type="button"
               className="model-btn"
               data-testid="model-btn"
+              disabled={lockControls}
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              aria-label={modelText}
               onClick={(e) => {
                 e.stopPropagation();
                 setVendorOpen(false);
@@ -1165,7 +1074,7 @@ export function ChatComposer({
               <span className="model-label" title={modelText}>{modelText}</span>
               <span className="eff">{effortText}</span>
             </button>
-            <div className="sel-menu drop-up align-right" style={{ minWidth: 280 }} data-testid="model-menu">
+            <div className="sel-menu drop-up align-right" style={{ minWidth: 280 }} data-testid="model-menu" role="menu">
               <div className="sel-group">{`${t("model")}(${spec.label})`}</div>
               {modelRowsFor(draft.vendor, catalog).map((m) => {
                 const display = catalog?.[spec.id]?.models.find((entry) => entry.id === m)?.display_name;
@@ -1223,13 +1132,18 @@ export function ChatComposer({
               ))}
             </div>
           </div>
-          {showStop ? (
+            </>
+          ) : null}
+          {actionButton ? (
+            actionButton
+          ) : showStop ? (
             <button
               type="button"
               data-testid="composer-stop"
               className="send-btn stop"
               onClick={onStop}
               title={t("stopTurnTip")}
+              aria-label={t("stopTurnTip")}
             >
               <Square />
             </button>
@@ -1239,10 +1153,18 @@ export function ChatComposer({
               data-testid={sendTestId}
               className="send-btn"
               onClick={send}
-              disabled={disabled || sending || (scheduleMode && !resolvedScheduleWhen)}
-              title={scheduleMode ? t("scheduleSend") : t("sendTip")}
+              disabled={
+                disabled ||
+                sending ||
+                (minimal && !!busy) ||
+                (scheduleMode && !resolvedScheduleWhen) ||
+                !sendGate ||
+                (strictSend && !sendable)
+              }
+              title={sendTitle ?? (scheduleMode ? t("scheduleSend") : t("sendTip"))}
+              aria-label={sendTitle ?? (scheduleMode ? t("scheduleSend") : t("sendTip"))}
             >
-              {scheduleMode ? <Clock /> : <ArrowUp />}
+              {sendIcon ?? (scheduleMode ? <Clock /> : <ArrowUp />)}
             </button>
           )}
         </div>

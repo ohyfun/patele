@@ -9,10 +9,11 @@
 //! tracks dispatch on the new shape).
 //!
 //! Persistence guarantees:
-//! - **Atomic write**: serialize → write `<path>.tmp` → rename to `<path>`.
-//!   POSIX `rename(2)` makes the new contents observable atomically.
-//! - **One-deep backup**: before each save, the prior `<path>` is rotated to
-//!   `<path>.bak` via rename. Load falls back automatically on parse failure.
+//! - **Atomic write**: serialize → write `<path>.tmp.<pid>.<seq>` → rename to
+//!   `<path>`. POSIX `rename(2)` makes the new contents observable atomically.
+//! - **One-deep backup**: before each save, the prior `<path>` is copied to
+//!   `<path>.bak` (never renamed away, so `path` is never absent). Load falls
+//!   back automatically on parse failure.
 //! - **Strict deserialize**: enums (`parallelism`) reject
 //!   unknown values.
 
@@ -218,10 +219,17 @@ impl ProjectState {
         }
     }
 
-    /// Atomically persist to `path`. Rotates any existing file to `<path>.bak`
-    /// before writing, so a load can recover the prior state if a crash
-    /// interleaves with this call.
+    /// Atomically persist to `path`. Keeps the prior content as `<path>.bak`
+    /// so a load can recover it if a crash interleaves with this call.
+    ///
+    /// Order matters: the new bytes land in a unique temp file first, the prior
+    /// file is COPIED (not renamed) to `.bak`, and `path` is replaced by one
+    /// `rename(2)`. Rotating with a rename left a window where `state.json` was
+    /// missing entirely — a crash there made the project look orphaned (and its
+    /// registries/ACL reads fail) even though `.bak` was on disk.
     pub fn save(&self, path: &Path) -> Result<()> {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
         let json = serde_json::to_string_pretty(self).context("serialize ProjectState")?;
 
         if let Some(parent) = path.parent() {
@@ -231,17 +239,27 @@ impl ProjectState {
             }
         }
 
-        if path.exists() {
-            let bak = with_appended_extension(path, ".bak");
-            std::fs::rename(path, &bak)
-                .with_context(|| format!("rotate {} → {}", path.display(), bak.display()))?;
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = with_appended_extension(path, &format!(".tmp.{}.{seq}", std::process::id()));
+        if let Err(err) = std::fs::write(&tmp, json.as_bytes()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("write {}", tmp.display()));
         }
 
-        let tmp = with_appended_extension(path, ".tmp");
-        std::fs::write(&tmp, json.as_bytes())
-            .with_context(|| format!("write {}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("rename {} → {}", tmp.display(), path.display()))?;
+        if path.exists() {
+            let bak = with_appended_extension(path, ".bak");
+            if let Err(err) = std::fs::copy(path, &bak) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err)
+                    .with_context(|| format!("backup {} → {}", path.display(), bak.display()));
+            }
+        }
+
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err)
+                .with_context(|| format!("rename {} → {}", tmp.display(), path.display()));
+        }
 
         Ok(())
     }

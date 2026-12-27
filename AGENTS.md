@@ -9,15 +9,15 @@
 
 patele = Pi 编程会话的桥接与治理层:常驻 daemon(Telegram gateway + web + MCP)把 IM/web chat 路由到按需 spawn/resume 的 Pi session;任意 session 经 6 个 MCP 工具委派任意其他 session(A2A)。**铁律:只做单会话做不到的(身份/路由/账本/观测 + 跨机执行),永不做厂商能力。**
 
-- **核心模型 `chat ⇄ project ⇄ session`**:session 是一等实体(持久 sid `s<N>`,单调、扛重启、不复用);role / harness(仅 `pi`,`AgentVendor` 单变体)/ provider(model)/ protocol 都是 session 属性,同一 role 可并存多 session;host 是 project 属性,session 继承;roleless(空 role,裸 pi 自读项目 `AGENTS.md`)合法且是默认。
+- **核心模型 `chat ⇄ project ⇄ session`**:session 是一等实体(持久 sid `s<N>`,单调、扛重启、不复用);role / harness(`pi-bolt` 默认、未安装回退 `pi`;`AgentVendor` 两个 wire 兼容后端)/ provider(model)/ protocol 都是 session 属性,同一 role 可并存多 session;host 是 project 属性,session 继承;roleless(空 role,裸 pi 自读项目 `AGENTS.md`)合法且是默认。
 - **协议轴**:pi 走 `--mode rpc`(`LocalOnly`);`terminal`(tmux/rmux)维护期、规划淘汰(§三)。adapter 归一 `CanonicalEvent`,gateway `spawn_event_pump` 单点消费。
 - **数据面**:业务事件 = `progress.jsonl`(schema 权威 `harness/progress_bridge`,`core` 只 re-export);对话原文 = `<project>/.patele/chat/<sid>/turns.jsonl`(按 sid;live daemon 唯一 writer = gateway);成本/委派树全入账本。
 - **接口面**:6 个 MCP 工具 `mcp__patele__{status,chat_send_file,agent,agent_read,agent_stop,pi_agent_status}` + `POST /mcp` streamable HTTP + REST `/api/v1`(OpenAPI = `/api/docs`)+ Telegram 斜杠命令 + chat-shell web(per-session Chat|终端);清单/参数/语义以代码与工具自描述为准。
-- **内容面**:引擎零内置 persona/skill/提示词;role = 项目 `.claude/agents/<role>.md`(vendor 原生 `--agent` 自读);skill = 全局库 `~/.patele/skills`(会话显式 attach)+ 项目 `.agents/skills`(`.claude/skills` 软链);一切内容从 patele-hub 装(sha256 校验、never-execute)或用户自建。
+- **内容面**:引擎零内置 persona/提示词;role = 项目 `.claude/agents/<role>.md`(vendor 原生 `--agent` 自读);用户项目自己的文件 patele 只读不改;无全局技能库、无 skill attach、无 plugin marketplace。
 - **执行面**:daemon 不 tick、无 orchestrator 循环,只响应消息/排程;会话 = resume-by-sid + 空闲释放 + 容量挤停;编排智能 100% 用户空间(`patele-flow`/workflow.yaml 占位 deferred)。
 - **安装面 = 一个二进制引擎**:CLI(`curl install.sh | sh` → `patele daemon start`;受管 pi 会话经会话 bridge 获得 MCP 凭据),与 Web 控制台/Telegram 共用同一 `$PATELE_HOME` 与**同一个 daemon**(`/health` 身份字段 + `run/daemon-endpoint.json` pid 门)。
 
-> 已退役概念(勿从旧文档 / git 史复活):orchestrator tick、模式 1/2/3、flex、session=role(`(project,role)` dedup)、fresh-1M-context、cto 内置工作流、agent-team init、前台 `patele start`、stdio `internal mcp-serve`、`.loop/` 治理与「规划会话写权」。验证优先用确定性 fake(`PATELE_PI_BIN`),不退 baseline。
+> 已退役概念(勿从旧文档 / git 史复活):orchestrator tick、模式 1/2/3、flex、session=role(`(project,role)` dedup)、fresh-1M-context、cto 内置工作流、agent-team init、前台 `patele start`、stdio `internal mcp-serve`、`.loop/` 治理与「规划会话写权」、全局 skill 库 / skill attach / patele-hub 插件市场。验证优先用确定性 fake(`PATELE_PI_BIN`),不退 baseline。
 
 ## 一、需求与版本管理(两条来源,都住 gitignored `docs-local/`)
 
@@ -64,12 +64,12 @@ patele = Pi 编程会话的桥接与治理层:常驻 daemon(Telegram gateway + w
 | **不改写已有项目 `CLAUDE.md`/`AGENTS.md`** | 项目知识层归 vendor 原生 + 项目自己;唯一放宽:对真空项目(两文件都不存在)只 scaffold `AGENTS.md`,不写 `CLAUDE.md`,绝不覆盖已有内容;`.patele/` 幂等加进项目 `.gitignore` |
 | **配置足迹 = 只写自家注册与显式设置** | pi 不写任何 vendor 全局配置;创建项目不写项目私有设置,仅清理旧 patele hook/Telegram 插件钉;显式插件/effort 设置只动 `.claude/settings.local.json` 自己的键,绝不碰用户 `.claude/settings.json` |
 | **`patele-core` 零 team 名字面量** | core = primitives leaf,team 名不入 core |
-| **repo 零提示词类型内容(零例外)** | agent/persona/skill/workflow 的内容一律不进 patele repo;住 patele-hub 或用户空间,patele 只读 index、按 sha 取内容;用户项目里既有 `.claude/agents/*.md` 是用户文件,不删不改 |
+| **repo 零提示词类型内容(零例外)** | agent/persona/workflow 的内容一律不进 patele repo;住用户空间;用户项目里既有 `.claude/agents/*.md` 是用户文件,不删不改 |
 | **跨项目记忆走项目知识文件** | 项目 `AGENTS.md` / `CLAUDE.md` —— patele 只读,不写不改 |
 | **init 布局** | CLI/Web/IM/卫星统一走 `create_project`:项目 `.patele/` 只种 `state.json`,不种 `workflow.yaml`(`workflow.yaml`/`routing.md` 用户可选自建,读侧照用);`~/.patele` 规范布局 = `patele_core::canonical_home_dirs()`(doctor 查 home-drift) |
 | **新建项目 slug = `slugify(目录名)` + 撞名数字累加** | `patele init` 可在任意现有目录就地初始化;`--slug` 显式覆盖 |
 
-**vendor 红线**:不 vendor pi 二进制(`references/` 仅协议参考;spawn 走 `$PATH` + `PATELE_PI_BIN` override);`AgentVendor` 仅 `Pi`,spawn 必须显式。
+**vendor 红线**:不 vendor pi/pi-bolt 二进制(`references/` 仅协议参考;spawn 走 `$PATH` + `PATELE_PI_BOLT_BIN`/`PATELE_PI_BIN` override);`AgentVendor` 仅 `PiBolt`+`Pi` 两个 wire 兼容后端,默认 `PiBolt`(无则回退 `Pi`,显式 `PATELE_PI_BIN` 时 pin `pi`),spawn 必须显式。
 
 ## 四、PR / 实现纪律
 

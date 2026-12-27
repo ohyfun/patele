@@ -5,6 +5,35 @@
 import { reportError } from "./toastBus";
 import { BACKGROUND_REQUEST_HEADER } from "./backgroundRequest";
 
+export const LANGUAGE_HEADER = "X-Patele-Lang";
+
+/** Current UI language from the persisted settings (defaults to zh). */
+function currentLanguage(): "zh" | "en" {
+  try {
+    const raw = localStorage.getItem("aoe-web-settings");
+    if (raw) {
+      const parsed = JSON.parse(raw) as { language?: unknown };
+      if (parsed.language === "en") return "en";
+    }
+  } catch {
+    /* storage unavailable → default */
+  }
+  return "zh";
+}
+
+function withLanguageHeader(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+): RequestInit {
+  const base =
+    typeof input === "object" && "headers" in input && input.headers
+      ? input.headers
+      : undefined;
+  const headers = new Headers(init?.headers ?? base);
+  if (!headers.has(LANGUAGE_HEADER)) headers.set(LANGUAGE_HEADER, currentLanguage());
+  return { ...(init ?? {}), headers };
+}
+
 /** Dispatched on `window` when a `/api/*` call comes back 401 — the session is
  *  gone (restart with a cleared store, revoked login, …). App.tsx listens and
  *  swaps the shell for the login form. */
@@ -49,8 +78,10 @@ export function installFetchErrorToasts(): void {
     const isEventStream = acceptIsEventStream(init);
     const isBackground = requestIsBackground(init);
 
+    const requestInit = isApi ? withLanguageHeader(input, init) : init;
+
     try {
-      const res = await original(input, init);
+      const res = await original(input, requestInit);
       if (res.status === 401 && isApi && path !== LOGIN_PATH) {
         handleAuthRequired();
       }

@@ -635,15 +635,29 @@ pub(crate) fn build_notification_text_with_outcome(
 /// Lowercase wire name of a vendor — the key `cost_24h_by_vendor` uses and the
 /// `delegation_*` progress `vendor` field.
 pub fn vendor_key(vendor: AgentVendor) -> &'static str {
-    match vendor {
-        AgentVendor::Pi => "pi",
-    }
+    vendor.wire_name()
 }
 
 fn vendor_to_cost(vendor: AgentVendor) -> patele_cost::Vendor {
-    match vendor {
-        AgentVendor::Pi => patele_cost::Vendor::Pi,
-    }
+    vendor.cost_vendor()
+}
+
+/// Trailing-24h spend that counts against `vendor`'s budget cap: every wire
+/// vendor that bills in the same price bucket as `vendor`. Both Pi-compatible
+/// backends (`pi-bolt` + `pi`) map to the Pi price table, so spend recorded
+/// under either wire name consumes the one `budgets.pi` cap instead of
+/// bypassing it under a second key.
+pub fn cost_24h_for_vendor(
+    by_vendor: &std::collections::BTreeMap<String, f64>,
+    vendor: AgentVendor,
+) -> f64 {
+    by_vendor
+        .iter()
+        .filter(|(key, _)| {
+            AgentVendor::parse_wire(key).is_some_and(|v| v.cost_vendor() == vendor.cost_vendor())
+        })
+        .map(|(_, cost)| *cost)
+        .sum()
 }
 
 // ── idempotency cache ───────────────────────────────────────────────────────
@@ -1245,5 +1259,20 @@ mod tests {
         assert_eq!(DenyReason::Depth.tag(), "depth");
         assert_eq!(DenyReason::Budget.tag(), "budget");
         assert_eq!(DenyReason::Cycle.tag(), "cycle");
+    }
+
+    #[test]
+    fn cost_24h_for_vendor_sums_wire_backends_sharing_a_price_bucket() {
+        let mut by_vendor = std::collections::BTreeMap::new();
+        by_vendor.insert("pi".to_string(), 1.25);
+        by_vendor.insert("pi-bolt".to_string(), 0.75);
+        // Both Pi-compatible backends consume the one budgets.pi cap, so
+        // either vendor's check sees the combined 2.00 spend.
+        assert_eq!(cost_24h_for_vendor(&by_vendor, AgentVendor::Pi), 2.0);
+        assert_eq!(cost_24h_for_vendor(&by_vendor, AgentVendor::PiBolt), 2.0);
+        // Unknown keys never count against a known vendor's cap.
+        let mut other = std::collections::BTreeMap::new();
+        other.insert("claude".to_string(), 9.0);
+        assert_eq!(cost_24h_for_vendor(&other, AgentVendor::PiBolt), 0.0);
     }
 }

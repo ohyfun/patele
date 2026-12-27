@@ -99,16 +99,28 @@ impl ToolSurfaceMode {
     }
 }
 
-/// Every vendor harness patele probes. This fork drives **pi only** —
-/// extend here to add one back.
-pub const AGENT_PROBE_SPECS: &[AgentProbeSpec] = &[AgentProbeSpec {
-    vendor: "pi",
-    harness_id: "pi",
-    bin_env: patele_harness::PI_BIN_ENV,
-    default_bin: "pi",
-    tool_surface: ToolSurfaceMode::ManagedSessionBridge,
-    manual_install_url: Some("https://pi.dev/"),
-}];
+/// Every vendor harness patele probes, in preference order (the preferred
+/// default backend first). Two Pi-compatible binaries share one protocol,
+/// agent dir and session format: **Pi-Bolt** (the faster rewrite, default
+/// when installed) and upstream **Pi** (fallback).
+pub const AGENT_PROBE_SPECS: &[AgentProbeSpec] = &[
+    AgentProbeSpec {
+        vendor: "pi-bolt",
+        harness_id: "pi-bolt",
+        bin_env: patele_harness::PI_BOLT_BIN_ENV,
+        default_bin: patele_harness::PI_BOLT_BIN_NAME,
+        tool_surface: ToolSurfaceMode::ManagedSessionBridge,
+        manual_install_url: Some("https://pi.dev/"),
+    },
+    AgentProbeSpec {
+        vendor: "pi",
+        harness_id: "pi",
+        bin_env: patele_harness::PI_BIN_ENV,
+        default_bin: patele_harness::PI_BIN_NAME,
+        tool_surface: ToolSurfaceMode::ManagedSessionBridge,
+        manual_install_url: Some("https://pi.dev/"),
+    },
+];
 
 impl AgentProbeSpec {
     /// Look up a probe spec by its vendor token (`pi` / `legacy harness` / …).
@@ -143,12 +155,11 @@ impl AgentProbeSpec {
 /// Resolve a vendor's binary path: the `PATELE_*_BIN` override, else the
 /// `PATH` name. The single resolver every probe call site shares.
 pub fn resolve_bin(spec: &AgentProbeSpec) -> String {
-    // The pi spec shares the harness's single resolution (`PATELE_PI_BIN` →
-    // `pi` on PATH → `~/.local/bin/pi`), so the probe/doctor/availability
-    // answers agree with what the daemon actually spawns. A future vendor
-    // (if ever re-added) keeps the plain env-or-default rule.
-    if spec.bin_env == patele_harness::PI_BIN_ENV {
-        return patele_harness::pi_bin();
+    // Every known vendor shares the harness's resolution (`PATELE_*_BIN` →
+    // name on PATH → `~/.local/bin/<name>`), so the probe/doctor/availability
+    // answers agree with what the daemon actually spawns.
+    if let Some(vendor) = patele_harness::AgentVendor::parse_wire(spec.vendor) {
+        return patele_harness::vendor_bin(vendor);
     }
     std::env::var(spec.bin_env).unwrap_or_else(|_| spec.default_bin.to_string())
 }
@@ -159,6 +170,9 @@ pub fn resolve_bin(spec: &AgentProbeSpec) -> String {
 /// path exists. Otherwise the default binary name is scanned on `PATH`; Unix
 /// candidates must be regular files with at least one executable bit.
 pub fn bin_resolvable(spec: &AgentProbeSpec) -> bool {
+    if let Some(vendor) = patele_harness::AgentVendor::parse_wire(spec.vendor) {
+        return patele_harness::vendor_available(vendor);
+    }
     if let Some(path) = std::env::var_os(spec.bin_env) {
         return path_is_executable(std::path::Path::new(&path));
     }
@@ -1069,9 +1083,13 @@ mod tests {
     }
 
     #[test]
-    fn agent_probe_specs_covers_pi_only() {
+    fn agent_probe_specs_covers_both_pi_backends() {
         let vendors: Vec<&str> = AGENT_PROBE_SPECS.iter().map(|s| s.vendor).collect();
-        assert_eq!(vendors, vec!["pi"]);
+        assert_eq!(
+            vendors,
+            vec!["pi-bolt", "pi"],
+            "preferred default (pi-bolt) first, upstream pi fallback second"
+        );
     }
 
     #[test]
@@ -1082,6 +1100,12 @@ mod tests {
         let by = |v: &str| AgentProbeSpec::by_vendor(v).unwrap();
         assert_eq!(by("pi").harness_id, "pi");
         assert_eq!(by("pi").tool_surface, ToolSurfaceMode::ManagedSessionBridge);
+        assert_eq!(by("pi-bolt").harness_id, "pi-bolt");
+        assert_eq!(
+            by("pi-bolt").tool_surface,
+            ToolSurfaceMode::ManagedSessionBridge
+        );
+        assert_eq!(by("pi-bolt").default_bin, "pi-bolt");
         assert!(AgentProbeSpec::by_vendor("claude").is_none());
         assert!(AgentProbeSpec::by_vendor("dsh").is_none());
         for spec in AGENT_PROBE_SPECS {
@@ -1150,9 +1174,10 @@ mod tests {
         let avail = probe_availability(true);
         assert_eq!(avail.len(), AGENT_PROBE_SPECS.len());
         let vendors: Vec<&str> = avail.iter().map(|a| a.vendor).collect();
-        assert_eq!(vendors, vec!["pi"]);
+        assert_eq!(vendors, vec!["pi-bolt", "pi"]);
         // harness_id is carried through from the spec.
-        assert_eq!(avail[0].harness_id, "pi");
+        assert_eq!(avail[0].harness_id, "pi-bolt");
+        assert_eq!(avail[1].harness_id, "pi");
     }
 
     #[test]

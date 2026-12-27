@@ -9,8 +9,6 @@
 //! | `POST /auth/logout` | drops the session (the cookie is cleared too) |
 //! | `GET  /auth/me` | who am I + do I still have to change my password |
 //! | `POST /auth/password` | change my own password (current one required) |
-//! | `POST /auth/token` | (re)issue MY personal API token — shown once |
-//! | `DELETE /auth/token` | revoke it (scripts stop working immediately) |
 //!
 //! Design notes, all deliberate:
 //! - Passwords are Argon2id (`accounts::hash_password`); a wrong password and an
@@ -112,8 +110,11 @@ pub(crate) async fn handle_login(
         )
             .into_response();
     }
-    let client = client_tag(&headers);
-    let throttle_key = format!("{}|{}", username.to_ascii_lowercase(), client);
+    // Throttle per ACCOUNT, not per client-supplied header: `X-Forwarded-For` is
+    // attacker-controlled, so keying on it let a stored credential guess rotate
+    // the header forever.
+    let _ = &headers;
+    let throttle_key = username.to_ascii_lowercase();
     if app.auth.limiter.blocked(&throttle_key) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -252,6 +253,7 @@ pub struct ChangePasswordForm {
 )]
 pub(crate) async fn handle_change_password(
     State(app): State<AppState>,
+    jar: CookieJar,
     Extension(identity): Extension<crate::auth::Identity>,
     account: Option<Extension<crate::auth::AuthenticatedAccount>>,
     Json(body): Json<ChangePasswordForm>,
@@ -315,130 +317,16 @@ pub(crate) async fn handle_change_password(
         )
             .into_response();
     }
-    // Every other tab is signed out: the account's key just changed.
-    app.auth.sessions.destroy_user(&tenant.id);
+    // Every OTHER tab is signed out: the account's secret just changed. The
+    // caller's own session (their cookie) stays valid — otherwise the tab they
+    // changed the password in was immediately logged out.
+    let current_token = jar
+        .get(crate::accounts::SESSION_COOKIE)
+        .map(|cookie| cookie.value().to_string());
+    app.auth
+        .sessions
+        .destroy_user_except(&tenant.id, current_token.as_deref());
     Json(json!({"changed": true})).into_response()
-}
-
-/// `POST /api/v1/auth/token` — (re)issue the caller's personal API token.
-///
-/// Returned ONCE (the server keeps it, the response is the only reveal).
-/// Rotating invalidates the previous value immediately: that is what "revoke"
-/// means for a script.
-#[utoipa::path(
-    post,
-    path = "/api/v1/auth/token",
-    tag = "auth",
-    responses(
-        (status = 200, description = "`{wire_token}` — the only reveal", body = serde_json::Value),
-        (status = 401, description = "Not signed in"),
-    ),
-)]
-pub(crate) async fn handle_issue_api_token(
-    State(app): State<AppState>,
-    Extension(identity): Extension<crate::auth::Identity>,
-    account: Option<Extension<crate::auth::AuthenticatedAccount>>,
-) -> Response {
-    if !app.auth.enabled {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "auth is disabled"})),
-        )
-            .into_response();
-    }
-    let users_dir = app.paths.users_dir();
-    let mut registry = TenantRegistry::load(&users_dir);
-    let target = account
-        .map(|Extension(row)| row.0)
-        .or_else(|| resolve_account_id(&app, &identity, &registry));
-    let Some(id) = target else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "unknown account"})),
-        )
-            .into_response();
-    };
-    let Some(token) = registry.rotate_token(&id) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "unknown account"})),
-        )
-            .into_response();
-    };
-    if let Err(err) = registry.save_one(&users_dir, &id) {
-        tracing::warn!(user = %id, %err, "api token: persist failed");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "could not store the token"})),
-        )
-            .into_response();
-    }
-    // The bootstrap admin's row IS the admin API token the CLI file holds:
-    // rotate the live cell + the file too, or the old value would keep working
-    // against `auth.current_token()` and the CLI would fall out of sync.
-    if identity.is_admin {
-        let is_first_admin = registry
-            .list()
-            .iter()
-            .find(|t| t.role == UserRole::Admin)
-            .map(|t| t.id == id)
-            .unwrap_or(false);
-        if is_first_admin {
-            let token_path = app.paths.web_token_path();
-            if let Some(parent) = token_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if std::fs::write(&token_path, token.as_bytes()).is_ok() {
-                app.auth.rotate(token.clone());
-            }
-        }
-    }
-    Json(json!({ "wire_token": format!("{}{}", crate::auth::TOKEN_PREFIX, token) })).into_response()
-}
-
-/// `DELETE /api/v1/auth/token` — revoke the caller's API token.
-#[utoipa::path(
-    delete,
-    path = "/api/v1/auth/token",
-    tag = "auth",
-    responses((status = 200, description = "Revoked", body = serde_json::Value)),
-)]
-pub(crate) async fn handle_revoke_api_token(
-    State(app): State<AppState>,
-    Extension(identity): Extension<crate::auth::Identity>,
-    account: Option<Extension<crate::auth::AuthenticatedAccount>>,
-) -> Response {
-    if !app.auth.enabled {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "auth is disabled"})),
-        )
-            .into_response();
-    }
-    let users_dir = app.paths.users_dir();
-    let mut registry = TenantRegistry::load(&users_dir);
-    let row = account
-        .map(|Extension(row)| row.0)
-        .or_else(|| resolve_account_id(&app, &identity, &registry));
-    let Some(id) = row else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "unknown account"})),
-        )
-            .into_response();
-    };
-    if let Some(tenant) = registry.tenants.iter_mut().find(|t| t.id == id) {
-        tenant.web_token.clear();
-    }
-    if let Err(err) = registry.save_one(&users_dir, &id) {
-        tracing::warn!(user = %id, %err, "api token revoke: persist failed");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "could not store the token"})),
-        )
-            .into_response();
-    }
-    Json(json!({"revoked": true})).into_response()
 }
 
 /// Which account row does this caller act on? A session/tenant token names one
@@ -460,18 +348,6 @@ fn resolve_account_id(
             .map(|t| t.id.clone());
     }
     None
-}
-
-/// A coarse client tag for the login throttle — the forwarded-for hop when a
-/// proxy sets it, else "local". Never stored, only used as a counter key.
-fn client_tag(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "local".to_string())
 }
 
 /// Helper for the users routes: the identity an account resolves to. Kept here

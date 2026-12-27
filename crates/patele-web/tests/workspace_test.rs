@@ -415,3 +415,120 @@ async fn workspace_isolation_and_admin_external_metadata_survive_restart() {
         .unwrap();
     assert_eq!(r.status(), 404, "isolation holds after restart");
 }
+
+/// Creating or re-registering a workspace must never move, restamp or delete an
+/// existing one: every earlier workspace stays registered, keeps its owner and
+/// keeps its files byte-for-byte. This is the "丢工作区" regression guard.
+#[tokio::test]
+async fn creating_a_workspace_leaves_existing_workspaces_intact() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    std::fs::create_dir_all(&paths.root).unwrap();
+    let workspace_root = paths.root.join("workspace");
+    let state = AppState::with_auth(paths.clone(), AuthState::enabled(ADMIN_HEX.into()));
+    let addr = spawn(state).await;
+    let c = client();
+    let base = format!("http://{addr}");
+
+    let created: Value = c
+        .post(format!("{base}/api/v1/projects"))
+        .header("Authorization", bearer(ADMIN_HEX))
+        .json(&json!({"slug": "first", "path": "first"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let first_dir = workspace_root.join("admin").join("first");
+    assert_eq!(created["path"], first_dir.display().to_string());
+    let first_state_path = first_dir.join(".patele/state.json");
+    let first_state_before = std::fs::read(&first_state_path).unwrap();
+    // User data + chat history living in the first workspace.
+    std::fs::write(first_dir.join("notes.txt"), "keep me").unwrap();
+    std::fs::create_dir_all(first_dir.join(".patele/chat/s1")).unwrap();
+    std::fs::write(first_dir.join(".patele/chat/s1/turns.jsonl"), "{}\n").unwrap();
+
+    // A second workspace.
+    let second: Value = c
+        .post(format!("{base}/api/v1/projects"))
+        .header("Authorization", bearer(ADMIN_HEX))
+        .json(&json!({"slug": "second", "path": "second"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        second["path"],
+        workspace_root
+            .join("admin")
+            .join("second")
+            .display()
+            .to_string()
+    );
+
+    // Both are still listed.
+    let list: Value = c
+        .get(format!("{base}/api/v1/projects"))
+        .header("Authorization", bearer(ADMIN_HEX))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut slugs: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["slug"].as_str())
+        .collect();
+    slugs.sort();
+    assert_eq!(slugs, vec!["first", "second"], "list: {list}");
+
+    // The first workspace is untouched, byte for byte.
+    assert_eq!(
+        std::fs::read(&first_state_path).unwrap(),
+        first_state_before,
+        "creating a second workspace must not rewrite the first's state.json"
+    );
+    assert_eq!(
+        std::fs::read_to_string(first_dir.join("notes.txt")).unwrap(),
+        "keep me"
+    );
+    assert_eq!(
+        std::fs::read_to_string(first_dir.join(".patele/chat/s1/turns.jsonl")).unwrap(),
+        "{}\n"
+    );
+
+    // Re-registering the SAME directory under another slug resolves to the
+    // existing project (200) and leaves its state alone.
+    let dup = c
+        .post(format!("{base}/api/v1/projects"))
+        .header("Authorization", bearer(ADMIN_HEX))
+        .json(&json!({"slug": "first-copy", "path": "first"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup.status(), 200, "same directory resolves to its project");
+    let dup_body: Value = dup.json().await.unwrap();
+    assert_eq!(dup_body["slug"], "first");
+    assert_eq!(
+        std::fs::read(&first_state_path).unwrap(),
+        first_state_before,
+        "re-registering the same directory must not restamp state.json"
+    );
+    let cfg = patele_core::config::load(&paths.root).unwrap();
+    assert_eq!(
+        cfg.projects.len(),
+        2,
+        "no duplicate entry may be added for the same directory: {:?}",
+        cfg.projects
+    );
+}

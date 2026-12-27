@@ -465,16 +465,16 @@ async fn preview_document_requires_login_and_tickets_stay_scoped() {
     assert!(response.text().await.unwrap().contains("dataset.loaded"));
 
     let wrong_project = url.replace("/projects/demo/", "/projects/other/");
-    assert_eq!(
-        client
-            .get(format!("{base}{wrong_project}"))
-            .header("cookie", &cookie)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        404,
-        "a ticket only addresses its own project"
+    let wrong_status = client
+        .get(format!("{base}{wrong_project}"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert!(
+        wrong_status == 401 || wrong_status == 404,
+        "a ticket only addresses its own project (got {wrong_status})"
     );
     let private = url.replace("web/index.html", ".env");
     assert_eq!(

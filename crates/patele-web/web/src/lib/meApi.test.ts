@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { getMe, resetToken } from "./meApi";
+import { clearMeCache, getMe, getMeCached } from "./meApi";
 
 const realFetch = globalThis.fetch;
 
@@ -15,6 +15,7 @@ function jsonResponse(status: number, body: unknown): Response {
 
 describe("meApi", () => {
   beforeEach(() => {
+    clearMeCache();
     globalThis.fetch = vi.fn();
   });
   afterEach(() => {
@@ -42,22 +43,17 @@ describe("meApi", () => {
     await expect(getMe()).rejects.toThrow("HTTP 500");
   });
 
-  it("resetToken POSTs /api/v1/me/reset-token and returns the NEW wire token", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValueOnce(
-      jsonResponse(200, { wire_token: "patele:deadbeef" }),
-    );
-    const got = await resetToken();
-    expect(globalThis.fetch).toHaveBeenCalledWith(
-      "/api/v1/me/reset-token",
-      expect.objectContaining({ method: "POST", credentials: "same-origin" }),
-    );
-    expect(got.wire_token).toBe("patele:deadbeef");
-  });
 
-  it("resetToken lifts the server error body (tenant 403 / auth-off 400)", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValueOnce(
-      jsonResponse(400, { error: "auth is disabled (loopback / --no-auth) — no web token in use" }),
+  it("getMeCached shares one request across consumers until cleared", async () => {
+    vi.mocked(globalThis.fetch).mockImplementation(async () =>
+      jsonResponse(200, { id: "admin", handle: "owner", is_admin: true }),
     );
-    await expect(resetToken()).rejects.toThrow("auth is disabled");
+    const [a, b] = await Promise.all([getMeCached(), getMeCached()]);
+    expect(a).toEqual(b);
+    await getMeCached();
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    clearMeCache();
+    await getMeCached();
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
   });
 });

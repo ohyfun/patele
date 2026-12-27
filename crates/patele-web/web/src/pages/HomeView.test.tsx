@@ -27,7 +27,7 @@ vi.hoisted(() => {
 import { renderToString } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 
-import HomeView, { NewProjectFields } from "./HomeView";
+import HomeView, { NewProjectFields, paginateCronTasks } from "./HomeView";
 import type { HostSummary } from "../lib/hostsApi";
 
 function render() {
@@ -58,13 +58,14 @@ describe("HomeView (landing page)", () => {
     expect(html).toContain("会话在第一条消息发出时创建");
   });
 
-  it("ctx-bar: 项目 + bound 主机 render; role removed; 分支 hides without data", () => {
+  it("ctx-bar: native project select (same as schedule task) without host pill; role removed; 分支 hides without data", () => {
     const html = render();
-    expect(html).toContain('data-testid="ctx-project"');
+    expect(html).toMatch(/<select[^>]*data-testid="ctx-project"/);
+    expect(html).not.toContain('data-testid="ctx-host"');
     expect(html).not.toContain('data-testid="ctx-role"');
     expect(html).not.toContain("插件市场");
-    // Project identity is available before the shared host probe resolves.
-    expect(html).toContain('data-testid="ctx-host"');
+    // First placeholder option matches the schedule-task workspace select.
+    expect(html).toMatch(/<select[^>]*data-testid="ctx-project"[^>]*>\s*<option[^>]*value=""/);
     // v0.8.24 Q7 — 分支 renders ONLY from real backend data (current_branch);
     // without it the dimension stays hidden (never mocked).
     expect(html).not.toContain('data-testid="ctx-branch"');
@@ -235,5 +236,55 @@ describe("HomeView (landing page)", () => {
     );
     expect(html).toContain('data-testid="home-view"');
     expect(html).toContain('data-testid="tpl-commander"');
+  });
+
+  it("schedule-task mode: ctx-host becomes a session picker + cron builder under the input, vendor/model stay selectable", () => {
+    const html = renderToString(
+      <MemoryRouter>
+        <HomeView
+          lang="zh"
+          projects={["patele", "demo"]}
+          projectPaths={{ patele: "~/rob/patele" }}
+          scheduleTask
+          onLaunched={() => {}}
+        />
+      </MemoryRouter>,
+    );
+    expect(html).toContain("定时任务");
+    expect(html).toContain('data-testid="ctx-project"');
+    expect(html).toContain('data-testid="ctx-session"');
+    expect(html).not.toContain('data-testid="ctx-host"');
+    // Both pickers are native <select>s whose FIRST option is the empty
+    // placeholder (nothing is auto-selected).
+    expect(html).toMatch(/<select[^>]*data-testid="ctx-project"[^>]*>\s*<option[^>]*value=""/);
+    expect(html).toMatch(/<select[^>]*data-testid="ctx-session"[^>]*>\s*<option[^>]*value=""/);
+    expect(html).toContain("选择工作区");
+    expect(html).toContain("请先选择目标会话");
+    expect(html).toContain("新建会话");
+    expect(html).toContain('data-testid="cron-builder"');
+    expect(html).toContain('data-testid="cron-mode-daily"');
+    // Cron builder sits BELOW the composer input (after the send button).
+    expect(html.indexOf('data-testid="cron-builder"')).toBeGreaterThan(
+      html.indexOf('data-testid="schedule-send"'),
+    );
+    // Send is disabled until workspace + session + valid cron + text are set.
+    expect(html).toMatch(/data-testid="schedule-send"[^>]*disabled/);
+    expect(html).toContain('data-testid="vendor-btn"');
+    expect(html).toContain('data-testid="model-btn"');
+    expect(html).not.toContain('data-testid="attach-btn"');
+    expect(html).not.toContain('data-testid="template-grid"');
+  });
+
+  it("paginateCronTasks slices tasks into bounded pages", () => {
+    const items = Array.from({ length: 10 }, (_, i) => i + 1);
+    expect(paginateCronTasks(items, 0, 4)).toEqual({
+      items: [1, 2, 3, 4],
+      page: 0,
+      totalPages: 3,
+    });
+    expect(paginateCronTasks(items, 2, 4).items).toEqual([9, 10]);
+    // Out-of-range page clamps to the last page.
+    expect(paginateCronTasks(items, 99, 4).page).toBe(2);
+    expect(paginateCronTasks([], 5, 8).totalPages).toBe(1);
   });
 });

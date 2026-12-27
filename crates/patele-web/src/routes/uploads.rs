@@ -1,8 +1,7 @@
-//! Web composer attachments + project skill picker.
+//! Web composer attachments.
 //!
 //! - `POST /api/v1/projects/{slug}/uploads?name=<file>` → save the raw request
 //!   body to `<project_dir>/.patele/uploads/`, reply `{path, kind, name, size}`
-//! - `GET  /api/v1/projects/{slug}/skills`              → `[{skill, description}]`
 //!
 //! The upload is step 1 of the two-step attachment flow (vendor-generic by
 //! construction): the SPA uploads each picked file here the moment it is
@@ -24,13 +23,14 @@
 //! NotImplemented verdicts — no silent half-support.
 
 use axum::{
-    body,
     extract::{Path, Query, Request, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use futures::StreamExt;
 use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
 
 use crate::state::AppState;
 
@@ -69,6 +69,67 @@ pub(crate) fn canonical_project_upload(
         return Err(UploadPathError::NotFound);
     }
     Ok(canonical)
+}
+
+/// Stream a request body to `tmp` without buffering it in RAM, enforcing
+/// `max_bytes`. Removes the temp file on failure; returns the byte count.
+pub(crate) async fn stream_body_to_file(
+    body: axum::body::Body,
+    tmp: &std::path::Path,
+    max_bytes: usize,
+) -> Result<u64, (StatusCode, String)> {
+    let mut file = tokio::fs::File::create(tmp).await.map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("create upload temp: {err}"),
+        )
+    })?;
+    let mut stream = body.into_data_stream();
+    let mut total: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(tmp).await;
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("body too large or unreadable: {err}"),
+                ));
+            }
+        };
+        total += chunk.len() as u64;
+        if total > max_bytes as u64 {
+            drop(file);
+            let _ = tokio::fs::remove_file(tmp).await;
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("body too large or unreadable: exceeds {max_bytes} bytes"),
+            ));
+        }
+        if let Err(err) = file.write_all(&chunk).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(tmp).await;
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("write upload: {err}"),
+            ));
+        }
+    }
+    if total == 0 {
+        drop(file);
+        let _ = tokio::fs::remove_file(tmp).await;
+        return Err((StatusCode::BAD_REQUEST, "empty upload body".to_string()));
+    }
+    if let Err(err) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(tmp).await;
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("write upload: {err}"),
+        ));
+    }
+    Ok(total)
 }
 
 /// Query params for the upload POST. `name` is the original client file name
@@ -177,47 +238,86 @@ pub(crate) async fn handle_project_upload(
         .and_then(|h| h.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let bytes = match body::to_bytes(req.into_body(), UPLOAD_BODY_LIMIT).await {
-        Ok(b) => b,
-        Err(err) => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(serde_json::json!({"error": format!("body too large or unreadable: {err}")})),
-            )
-                .into_response();
-        }
-    };
-    if bytes.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "empty upload body"})),
-        )
-            .into_response();
-    }
     let project_dir = app.paths.project_dir(&slug);
     let requested_name = q.name.as_deref().unwrap_or("upload.bin");
     let dir = patele_im::transport::project_uploads_dir(&project_dir);
-    if let Err(err) = std::fs::create_dir_all(&dir) {
+    if let Err(err) = tokio::fs::create_dir_all(&dir).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": format!("create uploads dir: {err}")})),
         )
             .into_response();
     }
-    // Millis prefix keeps names unique + chronologically sorted; on the rare
-    // same-ms same-name collision, bump a numeric suffix instead of clobbering.
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp_seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".patele-upload-{}-{tmp_seq}.part",
+        std::process::id()
+    ));
+    let size = match stream_body_to_file(req.into_body(), &tmp, UPLOAD_BODY_LIMIT).await {
+        Ok(size) => size,
+        Err((status, message)) => {
+            return (status, Json(serde_json::json!({"error": message}))).into_response();
+        }
+    };
+    // Millis prefix keeps names unique + chronologically sorted; concurrent
+    // same-ms same-name uploads claim their destination atomically via
+    // `hard_link`, bumping a numeric suffix on EEXIST instead of clobbering.
     let millis = chrono::Utc::now().timestamp_millis();
-    let (path, name) =
-        patele_im::transport::next_project_upload_path(&project_dir, requested_name, millis);
-    let kind = classify_upload(&content_type, &name);
-    let tmp = path.with_extension("part");
-    if let Err(err) = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &path)) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": format!("store upload: {err}")})),
-        )
-            .into_response();
+    let sanitized = patele_im::transport::sanitize_attachment_name(requested_name);
+    let name_base = if sanitized.is_empty() {
+        "upload.bin".to_string()
+    } else {
+        sanitized
+    };
+    let mut bump = 0u32;
+    let path = loop {
+        let candidate = if bump == 0 {
+            format!("{millis}-{name_base}")
+        } else {
+            format!("{millis}-{bump}-{name_base}")
+        };
+        let path = dir.join(&candidate);
+        match tokio::fs::hard_link(&tmp, &path).await {
+            Ok(()) => break path,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                bump += 1;
+                if bump > 10_000 {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"error": "too many uploads with the same name"})),
+                    )
+                        .into_response();
+                }
+            }
+            Err(_) => {
+                // Filesystem without hard links: fall back to rename with a
+                // last existence check (best effort).
+                let path = if path.exists() {
+                    dir.join(format!("{millis}-{}-{name_base}", bump + 1))
+                } else {
+                    path
+                };
+                if let Err(err) = tokio::fs::rename(&tmp, &path).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"error": format!("store upload: {err}")})),
+                    )
+                        .into_response();
+                }
+                break path;
+            }
+        }
+    };
+    let name = name_base;
+    if let Err(err) = tokio::fs::remove_file(&tmp).await {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(error = %err, "cleanup upload temp file failed");
+        }
     }
+    let kind = classify_upload(&content_type, &name);
     let kind_str = match kind {
         patele_im::transport::AttachmentKind::Image => "image",
         patele_im::transport::AttachmentKind::File => "file",
@@ -228,7 +328,7 @@ pub(crate) async fn handle_project_upload(
             "path": path.to_string_lossy(),
             "kind": kind_str,
             "name": name,
-            "size": bytes.len(),
+            "size": size,
         })),
     )
         .into_response()
@@ -308,201 +408,4 @@ pub(crate) async fn handle_get_project_upload(
         "private, max-age=3600",
     )
     .await
-}
-
-/// `GET /api/v1/projects/{slug}/skills`
-///
-/// The project's installed skills (`.claude/skills/<id>/SKILL.md`), for the
-/// composer's attach-skill picker. `[{skill, description}]`, sorted by id;
-/// empty for a project with no skills dir. Read-only.
-#[utoipa::path(
-    get,
-    path = "/api/v1/projects/{slug}/skills",
-    tag = "skills",
-    params(("slug" = String, Path, description = "Project slug")),
-    responses(
-        (status = 200, description = "`[{skill, description}]` sorted by id", body = serde_json::Value),
-        (status = 404, description = "Unknown project"),
-    ),
-)]
-pub(crate) async fn handle_list_skills(
-    State(app): State<AppState>,
-    Path(slug): Path<String>,
-) -> Response {
-    if let Some(deny) = reject_unknown_project(&app, &slug) {
-        return deny;
-    }
-    let project_dir = app.paths.project_dir(&slug);
-    match patele_core::list_skills(&project_dir) {
-        Ok(skills) => (StatusCode::OK, Json(skills)).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": format!("list skills: {err}")})),
-        )
-            .into_response(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use patele_core::{PatelePaths, ProjectState};
-    use patele_im::transport::AttachmentKind;
-
-    fn paths(root: &std::path::Path) -> PatelePaths {
-        PatelePaths {
-            root: root.join("home"),
-            projects_root: root.join("projects"),
-        }
-    }
-
-    fn seed_project(paths: &PatelePaths, slug: &str, owner: Option<String>) -> std::path::PathBuf {
-        let project = paths.project_dir(slug);
-        std::fs::create_dir_all(project.join(".patele")).unwrap();
-        let mut state = ProjectState::initial(slug.to_string());
-        state.owner = owner;
-        state
-            .save(&PatelePaths::project_state_in(&project))
-            .unwrap();
-        project
-    }
-
-    async fn serve(
-        paths: PatelePaths,
-        auth: crate::AuthState,
-    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = crate::router_with_state(AppState::with_auth(paths, auth));
-        let task = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (addr, task)
-    }
-
-    #[test]
-    fn classify_prefers_content_type_then_extension() {
-        assert_eq!(classify_upload("image/png", "x.bin"), AttachmentKind::Image);
-        assert_eq!(classify_upload("IMAGE/JPEG", "x"), AttachmentKind::Image);
-        assert_eq!(
-            classify_upload("application/octet-stream", "shot.PNG"),
-            AttachmentKind::Image
-        );
-        assert_eq!(
-            classify_upload("application/pdf", "doc.pdf"),
-            AttachmentKind::File
-        );
-        assert_eq!(classify_upload("", "notes.txt"), AttachmentKind::File);
-    }
-
-    #[tokio::test]
-    async fn read_face_enforces_containment_download_safety_and_missing_404() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = paths(tmp.path());
-        let project = seed_project(&paths, "demo", None);
-        let uploads = patele_im::transport::project_uploads_dir(&project);
-        std::fs::create_dir_all(&uploads).unwrap();
-        std::fs::write(uploads.join("1-safe.png"), b"png bytes").unwrap();
-        std::fs::write(uploads.join("2-vector.svg"), b"<svg></svg>").unwrap();
-        let outside = project.join("outside.txt");
-        std::fs::write(&outside, b"secret").unwrap();
-        assert_eq!(
-            canonical_project_upload(&project, &outside),
-            Err(UploadPathError::OutsideUploads)
-        );
-
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, uploads.join("escape.txt")).unwrap();
-
-        let (addr, server) = serve(paths, crate::AuthState::disabled()).await;
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let get =
-            |name: &str| client.get(format!("http://{addr}/api/v1/projects/demo/uploads/{name}"));
-
-        let png = get("1-safe.png").send().await.unwrap();
-        assert_eq!(png.status(), StatusCode::OK);
-        assert_eq!(png.headers()[header::CONTENT_TYPE], "image/png");
-        assert!(png.headers().get(header::CONTENT_DISPOSITION).is_none());
-
-        let svg = get("2-vector.svg").send().await.unwrap();
-        assert_eq!(svg.status(), StatusCode::OK);
-        assert_eq!(svg.headers()[header::CONTENT_TYPE], "image/svg+xml");
-        assert!(svg.headers().get(header::CONTENT_DISPOSITION).is_none());
-        let csp = svg.headers()[header::CONTENT_SECURITY_POLICY]
-            .to_str()
-            .unwrap();
-        assert!(csp.contains("sandbox") && csp.contains("default-src 'none'"));
-        assert!(!csp.contains("allow-scripts"));
-
-        let missing = get("missing.bin").send().await.unwrap();
-        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-
-        #[cfg(unix)]
-        {
-            let escaped = get("escape.txt").send().await.unwrap();
-            assert_eq!(escaped.status(), StatusCode::BAD_REQUEST);
-        }
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn project_acl_denies_non_owner_upload_reads() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = paths(tmp.path());
-        let mut users = patele_core::tenants::TenantRegistry::default();
-        let owner = users.add("owner");
-        let stranger = users.add("stranger");
-        users.save(&paths.users_dir()).unwrap();
-
-        // Tenant workspaces live under <workspace_root>/<username>/.
-        let project = paths.workspace_root().join("owner").join("private");
-        std::fs::create_dir_all(project.join(".patele")).unwrap();
-        let mut state = ProjectState::initial("private".to_string());
-        state.owner = Some(format!("user:{}", owner.id));
-        state
-            .save(&PatelePaths::project_state_in(&project))
-            .unwrap();
-        patele_core::config::upsert_project(
-            &paths.root,
-            patele_core::config::ProjectEntry {
-                slug: "private".into(),
-                path: project.clone(),
-                host: patele_core::LOCAL_HOST.to_string(),
-                remote_slug: None,
-                remote_path: None,
-                team: "dev".into(),
-                installed_at: chrono::Utc::now(),
-            },
-        )
-        .unwrap();
-        let uploads = patele_im::transport::project_uploads_dir(&project);
-        std::fs::create_dir_all(&uploads).unwrap();
-        std::fs::write(uploads.join("1-chart.png"), b"png").unwrap();
-
-        let (addr, server) = serve(paths, crate::AuthState::enabled("admin-token".into())).await;
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let url = format!("http://{addr}/api/v1/projects/private/uploads/1-chart.png");
-        let denied = client
-            .get(&url)
-            .header(
-                header::AUTHORIZATION,
-                format!("Bearer patele:{}", stranger.web_token),
-            )
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
-
-        let allowed = client
-            .get(url)
-            .header(
-                header::AUTHORIZATION,
-                format!("Bearer patele:{}", owner.web_token),
-            )
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(allowed.status(), StatusCode::OK);
-        server.abort();
-    }
 }

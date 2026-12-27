@@ -3,14 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import {
-  listLibrarySkills,
-  listProjectSkills,
-  uploadAttachment,
-  type LibrarySkillSummary,
-  type SkillSummary,
-  type UploadedAttachment,
-} from "./attachmentsApi";
+import { uploadAttachment, type UploadedAttachment } from "./attachmentsApi";
 
 const realFetch = globalThis.fetch;
 
@@ -74,62 +67,5 @@ describe("uploadAttachment", () => {
     await expect(uploadAttachment("demo", new File(["x"], "a"))).rejects.toThrow(
       "remote host",
     );
-  });
-});
-
-describe("listProjectSkills", () => {
-  it("GETs the project skills list", async () => {
-    const skills: SkillSummary[] = [
-      { skill: "deep-research", description: "fan-out research harness" },
-    ];
-    const fetchMock = vi.mocked(globalThis.fetch);
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, skills));
-    const got = await listProjectSkills("demo");
-    expect(got).toEqual(skills);
-    const [url] = fetchMock.mock.calls[0]!;
-    expect(url).toBe("/api/v1/projects/demo/skills");
-  });
-
-  it("maps 401 to UNAUTHENTICATED", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValueOnce(jsonResponse(401, {}));
-    await expect(listProjectSkills("demo")).rejects.toThrow("UNAUTHENTICATED");
-  });
-});
-
-// v0.9.9 — the user-level global skill library.
-describe("listLibrarySkills", () => {
-  it("GETs /api/v1/skills and unwraps {skills} (nested ids; source optional)", async () => {
-    const skills: LibrarySkillSummary[] = [
-      {
-        id: "grill-me",
-        description: "decision-tree griller",
-        path: "/home/u/.patele/skills/grill-me/SKILL.md",
-        source: "hub",
-      },
-      {
-        id: "baoyu-skills/baoyu-comic",
-        description: "comic renderer",
-        path: "/home/u/.patele/skills/baoyu-skills/baoyu-comic/SKILL.md",
-      },
-    ];
-    const fetchMock = vi.mocked(globalThis.fetch);
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, { skills }));
-    const got = await listLibrarySkills();
-    expect(got).toEqual(skills);
-    const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe("/api/v1/skills");
-    expect(init?.method ?? "GET").toBe("GET");
-  });
-
-  it("lifts an API error body", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValueOnce(
-      jsonResponse(500, { error: "library unavailable" }),
-    );
-    await expect(listLibrarySkills()).rejects.toThrow("library unavailable");
-  });
-
-  it("maps 401 to UNAUTHENTICATED", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValueOnce(jsonResponse(401, {}));
-    await expect(listLibrarySkills()).rejects.toThrow("UNAUTHENTICATED");
   });
 });

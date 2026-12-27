@@ -23,14 +23,14 @@ export interface Playbook {
 
 /** The 6 owner-approved formations (v0.9.11). Order = display order. */
 export const PLAYBOOKS: ReadonlyArray<Playbook> = [
-  // Pi-only: every formation's lineup collapses to the sole vendor; the
+  // Both Pi-compatible backends; the preferred default (pi-bolt) leads and the
   // formation text prefill (i18n `<key>P`) is what still differentiates them.
-  { id: "commander", key: "tplCommander", Icon: Crown, vendors: ["pi"] },
-  { id: "advisor", key: "tplAdvisor", Icon: Lightbulb, vendors: ["pi"] },
-  { id: "crossreview", key: "tplCrossreview", Icon: ShieldCheck, vendors: ["pi"] },
-  { id: "bakeoff", key: "tplBakeoff", Icon: Trophy, vendors: ["pi"] },
-  { id: "triangulate", key: "tplTriangulate", Icon: Radar, vendors: ["pi"] },
-  { id: "pyramid", key: "tplPyramid", Icon: Pyramid, vendors: ["pi"] },
+  { id: "commander", key: "tplCommander", Icon: Crown, vendors: ["pi-bolt", "pi"] },
+  { id: "advisor", key: "tplAdvisor", Icon: Lightbulb, vendors: ["pi-bolt", "pi"] },
+  { id: "crossreview", key: "tplCrossreview", Icon: ShieldCheck, vendors: ["pi-bolt", "pi"] },
+  { id: "bakeoff", key: "tplBakeoff", Icon: Trophy, vendors: ["pi-bolt", "pi"] },
+  { id: "triangulate", key: "tplTriangulate", Icon: Radar, vendors: ["pi-bolt", "pi"] },
+  { id: "pyramid", key: "tplPyramid", Icon: Pyramid, vendors: ["pi-bolt", "pi"] },
 ];
 
 /** The composer patch a playbook applies — prefill text + the lead vendor to

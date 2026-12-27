@@ -18,6 +18,9 @@ import {
   modelRowsFor,
   modelSwitchFor,
   normalizeDraft,
+  rememberHomeDraftModel,
+  resetHomeDraftModel,
+  HOME_MODEL_DRAFT_KEY,
   selectDraftModel,
   workspacePathProblem,
   slugFromPath,
@@ -48,30 +51,34 @@ const CATALOG: VendorCatalog = {
   },
 };
 
-describe("VENDORS registry (pi-only)", () => {
-  it("lists exactly one spec — pi — with its brand color wired in the stylesheet", () => {
-    // Single-backend build: pi is the sole agent, so the registry carries
-    // exactly one spec and nothing else may appear beside it.
-    expect(VENDORS.map((v) => v.id)).toEqual(["pi"]);
-    expect(new Set(VENDORS.map((v) => v.label)).size).toBe(1);
+describe("VENDORS registry (pi-bolt + pi)", () => {
+  it("lists Pi-Bolt first (preferred default) then upstream Pi, both with brand colors wired", () => {
+    expect(VENDORS.map((v) => v.id)).toEqual(["pi-bolt", "pi"]);
+    expect(new Set(VENDORS.map((v) => v.label)).size).toBe(2);
+    expect(vendorSpec("pi-bolt").label).toBe("Pi-Bolt");
     expect(vendorSpec("pi").label).toBe("Pi");
     const css = readFileSync(new URL("../index.css", import.meta.url), "utf8");
     const color = css.match(/--pi:\s*(#[0-9A-F]+)/i)?.[1];
     expect(color).toBeTruthy();
+    expect(css).toContain(".chip.pi-bolt");
+    expect(css).toContain(".dot.pi-bolt");
   });
 
-  it("pi speaks stream-json / Pi RPC JSONL — the only protocol the build carries", () => {
-    expect(vendorSpec("pi").protocols).toEqual([
-      { id: "stream-json", label: "stream-json", sub: "Pi RPC JSONL", wire: "stream-json" },
-    ]);
+  it("both backends speak stream-json / Pi RPC JSONL — the only protocol the build carries", () => {
+    for (const vendor of ["pi-bolt", "pi"]) {
+      expect(vendorSpec(vendor).protocols).toEqual([
+        { id: "stream-json", label: "stream-json", sub: "Pi RPC JSONL", wire: "stream-json" },
+      ]);
+    }
   });
 
-  it("falls back to pi for an unknown or retired vendor id", () => {
+  it("falls back to the preferred default (pi-bolt) for an unknown or retired vendor id", () => {
     // Persisted drafts / bookmarks may still carry a retired token; the
-    // registry maps everything onto the sole spec instead of crashing.
-    expect(vendorSpec("nope").id).toBe("pi");
-    expect(vendorSpec("claude").id).toBe("pi");
-    expect(vendorSpec("dsh").id).toBe("pi");
+    // registry maps everything onto the first (preferred) spec instead of
+    // crashing.
+    expect(vendorSpec("nope").id).toBe("pi-bolt");
+    expect(vendorSpec("claude").id).toBe("pi-bolt");
+    expect(vendorSpec("dsh").id).toBe("pi-bolt");
   });
 });
 
@@ -252,13 +259,13 @@ describe("effortSwitchFor (create-form `effort` field — pass-through, no remap
 });
 
 describe("draft transitions (catalog is advisory, vendor changes are explicit)", () => {
-  it("a switch to a retired vendor token degrades to pi without losing explicit values", () => {
+  it("a switch to a retired vendor token degrades to the preferred default without losing explicit values", () => {
     const draft = { ...defaultDraft(), effort: "medium" };
-    // vendorSpec maps retired tokens onto pi ⇒ same vendor ⇒ normalizeDraft
-    // only: explicit axes survive (the advisory catalog never erases them)
-    // and the protocol stays registry-owned.
+    // vendorSpec maps retired tokens onto VENDORS[0] (pi-bolt) ⇒ same vendor
+    // ⇒ normalizeDraft only: explicit axes survive (the advisory catalog
+    // never erases them) and the protocol stays registry-owned.
     const next = switchDraftVendor(draft, "codex");
-    expect(next.vendor).toBe("pi");
+    expect(next.vendor).toBe("pi-bolt");
     expect(next.model).toBe(MODEL_DEFAULT);
     expect(next.effort).toBe("medium");
     expect(next.protocol).toBe("stream-json");
@@ -301,9 +308,9 @@ describe("draft transitions (catalog is advisory, vendor changes are explicit)",
     expect(Object.keys(next).sort()).toEqual(["effort", "model", "protocol", "vendor"]);
   });
 
-  it("a fresh draft opens on pi · 默认 and wires nothing", () => {
+  it("a fresh draft opens on pi-bolt · 默认 and wires nothing", () => {
     const draft = defaultDraft();
-    expect([draft.vendor, draft.model, draft.effort]).toEqual(["pi", MODEL_DEFAULT, ""]);
+    expect([draft.vendor, draft.model, draft.effort]).toEqual(["pi-bolt", MODEL_DEFAULT, ""]);
     expect(draft.protocol).toBe("stream-json");
     expect(modelSwitchFor(draft)).toBeNull();
     expect(effortSwitchFor(draft)).toBeNull();
@@ -326,13 +333,15 @@ describe("draft transitions (catalog is advisory, vendor changes are explicit)",
 });
 
 describe("dot / chip classes", () => {
-  it("emits the pi brand classes, retired tokens included", () => {
+  it("emits pi-bolt / pi brand classes, retired tokens landing on the preferred default", () => {
     // VendorChip / composer dots key off the registry id, so a retired
-    // token still lands on pi's own classes (vendor-blind fallback).
+    // token lands on the preferred default's classes (vendor-blind fallback).
+    expect(vendorDotClass("pi-bolt")).toBe("dot pi-bolt");
+    expect(vendorChipClass("pi-bolt")).toBe("chip pi-bolt");
     expect(vendorDotClass("pi")).toBe("dot pi");
     expect(vendorChipClass("pi")).toBe("chip pi");
-    expect(vendorDotClass("claude")).toBe("dot pi");
-    expect(vendorChipClass("kimi")).toBe("chip pi");
+    expect(vendorDotClass("claude")).toBe("dot pi-bolt");
+    expect(vendorChipClass("kimi")).toBe("chip pi-bolt");
   });
 
   it("maps live status to prototype dot states", () => {
@@ -382,5 +391,51 @@ describe("workspacePathProblem (per-user workspace rules)", () => {
     expect(workspacePathProblem("/", true)).toBe("path");
     expect(workspacePathProblem("~/work/app", true)).toBe("path");
     expect(workspacePathProblem("rel/app", true)).toBe("path");
+  });
+});
+
+describe("home draft model memory (web model switch → next new session)", () => {
+  it("remembers the switched model and resets it to the default row", () => {
+    const store = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => void store.set(key, value),
+      removeItem: (key: string) => void store.delete(key),
+    };
+    const previous = (globalThis as { localStorage?: unknown }).localStorage;
+    Object.defineProperty(globalThis, "localStorage", {
+      value: fakeStorage,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      store.set(
+        HOME_MODEL_DRAFT_KEY,
+        JSON.stringify({ vendor: "pi-bolt", model: "old/model", effort: "high", protocol: "stream-json" }),
+      );
+      rememberHomeDraftModel("acme/new-model");
+      expect(JSON.parse(store.get(HOME_MODEL_DRAFT_KEY)!)).toEqual({
+        vendor: "pi-bolt",
+        model: "acme/new-model",
+        effort: "high",
+        protocol: "stream-json",
+      });
+      resetHomeDraftModel();
+      expect(JSON.parse(store.get(HOME_MODEL_DRAFT_KEY)!).model).toBe(MODEL_DEFAULT);
+      // Survives a corrupt stored draft.
+      store.set(HOME_MODEL_DRAFT_KEY, "not-json");
+      rememberHomeDraftModel("acme/after-corrupt");
+      expect(JSON.parse(store.get(HOME_MODEL_DRAFT_KEY)!).model).toBe("acme/after-corrupt");
+    } finally {
+      if (previous === undefined) {
+        delete (globalThis as { localStorage?: unknown }).localStorage;
+      } else {
+        Object.defineProperty(globalThis, "localStorage", {
+          value: previous,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
   });
 });

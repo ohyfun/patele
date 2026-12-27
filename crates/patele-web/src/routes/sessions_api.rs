@@ -50,6 +50,7 @@
 //! best-effort: an empty `events` array is a valid 200 when nothing has been
 //! written yet. A `sid` unknown to the gateway is a 404.
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
@@ -112,16 +113,17 @@ pub(super) fn unknown_session(sid: &str) -> Response {
         .into_response()
 }
 
-/// Map a wire vendor token (`"pi"`, case-insensitive) to the harness
-/// [`AgentVendor`]. The web layer owns this mapping so it never depends on
-/// the gateway's private `parse_vendor` (the spine note: "map its own request
-/// string to AgentVendor before calling create_session_api"). This fork
-/// drives pi only; matches `AgentVendor`'s lowercase serde form.
+/// Map a wire vendor token (`"pi-bolt"` / `"pi"`, case-insensitive) to the
+/// harness [`AgentVendor`]. The web layer owns this mapping so it never
+/// depends on the gateway's private `parse_vendor` (the spine note: "map its
+/// own request string to AgentVendor before calling create_session_api").
 fn parse_vendor(raw: &str) -> Result<AgentVendor, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "pi" => Ok(AgentVendor::Pi),
-        other => Err(format!("unknown vendor: {other} (expected pi)")),
-    }
+    AgentVendor::parse_wire(raw).ok_or_else(|| {
+        format!(
+            "unknown vendor: {} (expected pi-bolt or pi)",
+            raw.trim().to_ascii_lowercase()
+        )
+    })
 }
 
 /// `GET /api/v1/projects/{slug}/sessions`
@@ -154,12 +156,26 @@ pub(crate) async fn handle_list_sessions(
     let Some(gw) = app.gateway.as_ref() else {
         return no_gateway();
     };
+    Json(live_session_views(&app, gw, &slug).await).into_response()
+}
+
+/// One project's live session rows (the body shared by `GET
+/// /projects/{slug}/sessions` and `GET /api/v1/rail`).
+pub(crate) async fn live_session_views(
+    app: &AppState,
+    gw: &Arc<tokio::sync::Mutex<patele_im::gateway::Gateway>>,
+    slug: &str,
+) -> Vec<patele_im::gateway::SessionView> {
     // session_views() is catalog-backed and live_turns() is process state:
     // both are pure in-memory snapshots while the gateway lock is held.
     // `session_dirs` is the same lookup, resolved under the SAME guard so the
     // context read below needs no second lock hold.
     let (mut views, live_turns, session_dirs) = {
         let guard = patele_im::latency::gateway_lock(gw, "web.sessions.list").await;
+        // Pull a rename typed in the Pi CLI (`session_info`) into each live
+        // session's meta before the rows are built, so the rail and the
+        // session header show the same name Pi does.
+        guard.reconcile_session_titles(slug);
         let views = guard
             .session_views()
             .into_iter()
@@ -175,7 +191,7 @@ pub(crate) async fn handle_list_sessions(
             .collect::<std::collections::HashMap<_, _>>();
         (views, guard.live_turns(), dirs)
     };
-    apply_progress_activity_status(&app.progress_projection, &slug, &mut views, &live_turns);
+    apply_progress_activity_status(&app.progress_projection, slug, &mut views, &live_turns);
     // Context headroom is a per-row `turns.jsonl` tail read, so it is paid only
     // for the rows this project actually emits — never for the whole fleet.
     // Same reader the MCP roster uses, so the two surfaces cannot disagree.
@@ -184,7 +200,7 @@ pub(crate) async fn handle_list_sessions(
             .get(&view.sid)
             .and_then(|dir| patele_im::delegation::latest_context_pct(dir, &view.sid));
     }
-    Json(views).into_response()
+    views
 }
 
 /// 404 for a project the caller can't see (per-user isolation; 404 not 403 so
@@ -219,6 +235,12 @@ pub(super) async fn gate_sid(
     identity: &crate::auth::Identity,
     sid: &str,
 ) -> Option<Response> {
+    // A session id is always `s<N>`; anything else can never resolve, and
+    // letting the gateway probe every project's disk under its lock for a
+    // garbage id turns a trivial request into a serialized fs scan.
+    if !sid.starts_with('s') || sid.len() < 2 || !sid[1..].bytes().all(|b| b.is_ascii_digit()) {
+        return Some(unknown_session(sid));
+    }
     // No live gateway → the handler runs its own no-gateway path; don't gate.
     let gw = app.gateway.as_ref()?;
     let project = {
@@ -228,6 +250,34 @@ pub(super) async fn gate_sid(
     match project {
         Some(p) if crate::routes::api_v1::can_see_project(app, identity, &p) => None,
         _ => Some(unknown_session(sid)),
+    }
+}
+
+/// [`gate_sid`] + session resolution in ONE gateway lock for handlers that
+/// need the resolved project dir afterwards (history). `Ok(None)` = no live
+/// gateway (the caller runs its own no-gateway path).
+pub(super) async fn gate_sid_resolved(
+    app: &AppState,
+    identity: &crate::auth::Identity,
+    sid: &str,
+) -> (Option<Response>, Option<patele_im::gateway::SessionResolve>) {
+    if !sid.starts_with('s') || sid.len() < 2 || !sid[1..].bytes().all(|b| b.is_ascii_digit()) {
+        return (Some(unknown_session(sid)), None);
+    }
+    let Some(gw) = app.gateway.as_ref() else {
+        return (None, None);
+    };
+    let resolved = {
+        let guard = patele_im::latency::gateway_lock(gw, "web.sessions.acl").await;
+        guard.session_resolve_any(sid)
+    };
+    match resolved {
+        Some(resolved)
+            if crate::routes::api_v1::can_see_project(app, identity, &resolved.project) =>
+        {
+            (None, Some(resolved))
+        }
+        _ => (Some(unknown_session(sid)), None),
     }
 }
 
@@ -395,9 +445,11 @@ fn spawn_tuning_from_form(
 pub(crate) async fn handle_create_session(
     State(app): State<AppState>,
     Extension(identity): Extension<crate::auth::Identity>,
+    headers: HeaderMap,
     Path(slug): Path<String>,
     FormOrJson(form, mode): FormOrJson<CreateSessionForm>,
 ) -> Response {
+    let want_en = crate::routes::request_wants_english(&headers);
     let deadline = patele_im::gateway::GatewayDeadline::start();
     if form.removed_host.0 {
         return create_error(
@@ -419,10 +471,19 @@ pub(crate) async fn handle_create_session(
     // through verbatim. The gateway's `create_session_api` accepts "" (its
     // `ensure_role_exists` short-circuits on empty), so we no longer 400 here.
     let role = form.role.trim().to_string();
-    let vendor_raw = form.vendor.as_deref().unwrap_or("pi");
-    let vendor = match parse_vendor(vendor_raw) {
-        Ok(v) => v,
-        Err(msg) => return create_error(StatusCode::BAD_REQUEST, msg, mode),
+    // Omitted / empty vendor ⇒ the preferred installed backend: Pi-Bolt when
+    // its binary is available, else upstream Pi.
+    let vendor = match form
+        .vendor
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
+        Some(vendor_raw) => match parse_vendor(vendor_raw) {
+            Ok(v) => v,
+            Err(msg) => return create_error(StatusCode::BAD_REQUEST, msg, mode),
+        },
+        None => patele_harness::default_vendor(),
     };
     // Approval prompting was removed; new sessions always use `skip`.
     let permission_mode = PermissionMode::Skip;
@@ -469,7 +530,7 @@ pub(crate) async fn handle_create_session(
             tracing::warn!(%slug, %role, %err, "create_session_api failed");
             create_gateway_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format_create_session_error(&err),
+                format_create_session_error(&err, want_en),
                 &err,
                 mode,
             )
@@ -512,30 +573,18 @@ pub(crate) async fn handle_session_history(
     Extension(identity): Extension<crate::auth::Identity>,
     Path(sid): Path<String>,
     Query(query): Query<SessionHistoryQuery>,
+    headers: HeaderMap,
 ) -> Response {
-    if let Some(deny) = gate_sid(&app, &identity, &sid).await {
-        return deny;
+    let (denied, resolved) = gate_sid_resolved(&app, &identity, &sid).await;
+    if let Some(response) = denied {
+        return response;
     }
     let Some(gw) = app.gateway.as_ref() else {
         return no_gateway();
     };
-    // Resolve sid → sid + project_dir under the lock (also our 404 gate),
-    // then drop the guard before touching the filesystem. Live OR stopped: a
-    // stopped session's transcript outlives the live map by design, and this
-    // endpoint is what the team panel's 最近对话 reads for exactly those rows.
-    let resolved = {
-        let guard = patele_im::latency::gateway_lock(gw, "web.sessions.history").await;
-        guard.session_resolve_any(&sid)
-    };
     let Some(resolved) = resolved else {
         return unknown_session(&sid);
     };
-    if let Ok(meta) = patele_harness::execution::session_meta::read_session_meta(
-        &resolved.project_dir,
-        &resolved.sid,
-    ) {
-        patele_im::gateway::ensure_adopted_turns(&resolved.project_dir, &resolved.sid, &meta);
-    }
     let limit = query
         .limit
         .unwrap_or(DEFAULT_HISTORY_LIMIT)
@@ -550,14 +599,53 @@ pub(crate) async fn handle_session_history(
                 .into_response();
         }
     };
-    let page = collect_session_turns(&resolved.project_dir, &resolved.sid, limit, before);
-    Json(json!({
+    // Meta/adopt + transcript read are blocking filesystem work: keep them off
+    // the async runtime worker threads.
+    let cwd = resolved.project_dir.clone();
+    let target_sid = resolved.sid.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let mut imported_turns = 0usize;
+        if let Ok(mut meta) =
+            patele_harness::execution::session_meta::read_session_meta(&cwd, &target_sid)
+        {
+            let report = patele_im::gateway::ensure_adopted_turns(&cwd, &target_sid, &mut meta);
+            imported_turns = report.imported_turns;
+        }
+        let page = collect_session_turns(&cwd, &target_sid, limit, before);
+        (imported_turns, page)
+    })
+    .await;
+    let (imported_turns, page) = match joined {
+        Ok(value) => value,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("history read failed: {err}")})),
+            )
+                .into_response();
+        }
+    };
+    // A resident child whose transcript gained turns from an external
+    // pi/pi-bolt CLI is stale (its in-memory branch predates them): release
+    // it so the next turn cold-resumes from the updated transcript.
+    if imported_turns > 0 {
+        patele_im::gateway::Gateway::release_stale_body_after_pi_sync(
+            gw,
+            &resolved.sid,
+            imported_turns,
+        )
+        .await;
+    }
+    let payload = json!({
         "sid": sid,
         "events": page.events,
         "next_before": page.next_before,
         "has_more": page.has_more,
-    }))
-    .into_response()
+    });
+    // Strong ETag over the exact response: the 8s SessionView poll sends it as
+    // `If-None-Match` and an unchanged session history answers 304 (no body,
+    // no re-render). Serialized once — the digest and the body share bytes.
+    crate::routes::api_v1::snapshot_json_response("session-history", Some(0), &payload, &headers)
 }
 
 const DEFAULT_HISTORY_LIMIT: usize = 100;
@@ -638,9 +726,14 @@ pub(crate) async fn handle_patch_session(
             super::share::retitle_shares_for_sid(&app, &sid, &renamed.title).await;
             Json(rename_payload(&renamed)).into_response()
         }
+        Err(err) if is_unknown_session_error(&err) => unknown_session(&sid),
         Err(err) => {
             tracing::warn!(%sid, %err, "rename_session failed");
-            unknown_session(&sid)
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("rename of {sid} failed: {err:#}")})),
+            )
+                .into_response()
         }
     }
 }
@@ -819,68 +912,36 @@ pub struct TurnForm {
 
 /// One composer attachment named in a turn POST.
 ///
-/// - `kind: "image" | "file"` → `path` names a file previously stored by
-///   `POST /projects/{slug}/uploads` (validated to live under THAT session's
-///   project `.patele/uploads/` — the API accepts no arbitrary paths).
-/// - `kind: "skill"` → `name` is a skill id. Omitted / `scope: "project"`
-///   resolves the project-local skill; `scope: "global"` resolves a possibly
-///   nested id in the admin's user-level library. The turn gains a
-///   self-describing "read this skill file and follow it" line, which works
-///   identically for every vendor (a skill is prompt-layer markdown any agent
-///   can `Read`).
+/// `kind: "image" | "file"` → `path` names a file previously stored by
+/// `POST /projects/{slug}/uploads` (validated to live under THAT session's
+/// project `.patele/uploads/` — the API accepts no arbitrary paths).
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct TurnAttachment {
-    /// `"image"` / `"file"` / `"skill"`.
+    /// `"image"` / `"file"`.
     pub kind: String,
-    /// Stored upload path (image/file kinds).
+    /// Stored upload path.
     #[serde(default)]
     pub path: Option<String>,
-    /// Display name; for `kind: "skill"` the skill id (required).
+    /// Display name.
     #[serde(default)]
     pub name: Option<String>,
-    /// Skill source: omitted / `"project"` keeps the project-local behavior;
-    /// `"global"` resolves a nested id in the user-level global library.
-    #[serde(default)]
-    pub scope: Option<String>,
-}
-
-/// Render the skill-attachment line — the ONE seam where the skill
-/// invocation syntax is unified. The wire/API stays vendor-neutral
-/// (`{kind:"skill", name}`); a skill is prompt-layer markdown, so the agent
-/// simply reads the file and follows it — the neutral read-and-follow line
-/// is the only rendering this fork needs.
-fn skill_attachment_line(id: &str, md: &std::path::Path) -> String {
-    format!(
-        "[skill \"{id}\" attached — read {} and follow it for this request]",
-        md.display()
-    )
 }
 
 /// Weave validated attachments into the outgoing turn text — the web peer of
 /// the IM `wrap_inbound` extra-attachment lines, emitting the SAME
 /// `[attachment image_path|file_path="…"]` grammar (shared helper, so the
-/// format every session is taught to `Read` never drifts) plus the skill line
-/// ([`skill_attachment_line`]). Pure aside from existence checks; returns a
-/// readable error string for the 400 path.
+/// format every session is taught to `Read` never drifts). Pure aside from
+/// existence checks; returns a readable error string for the 400 path.
 fn build_turn_text_with_attachments(
     text: &str,
     attachments: &[TurnAttachment],
     project_dir: &std::path::Path,
-    skills_dir: &std::path::Path,
 ) -> Result<String, String> {
     use patele_im::transport::{attachment_line, AttachmentKind, ChannelAttachment};
     let mut lines: Vec<String> = Vec::new();
     for att in attachments {
-        let scope = match att.scope.as_deref() {
-            None | Some("project") => "project",
-            Some("global") => "global",
-            Some(other) => return Err(format!("invalid attachment scope: {other}")),
-        };
         match att.kind.as_str() {
             "image" | "file" => {
-                if scope == "global" {
-                    return Err("attachment scope `global` is only valid for skills".into());
-                }
                 let Some(path) = att.path.as_deref().filter(|p| !p.trim().is_empty()) else {
                     return Err(format!("attachment kind `{}` requires `path`", att.kind));
                 };
@@ -908,34 +969,6 @@ fn build_turn_text_with_attachments(
                     mime: None,
                     size: None,
                 }));
-            }
-            "skill" => {
-                let Some(id) = att.name.as_deref().filter(|n| !n.trim().is_empty()) else {
-                    return Err("attachment kind `skill` requires `name` (the skill id)".into());
-                };
-                if scope == "global" {
-                    patele_core::validate_skill_library_id(id)
-                        .map_err(|_| format!("invalid skill id: {id}"))?;
-                    let md = skills_dir.join(id).join("SKILL.md");
-                    if !md.is_file() {
-                        return Err(format!("skill not in library: {id}"));
-                    }
-                    lines.push(skill_attachment_line(id, &md));
-                    continue;
-                }
-                // Same charset rule as the skill write path — subsumes any
-                // path traversal (`/`, `\`, `..` all rejected).
-                if !id
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
-                {
-                    return Err(format!("invalid skill id: {id}"));
-                }
-                let md = patele_core::skill_md_path(project_dir, id);
-                if !md.is_file() {
-                    return Err(format!("skill not installed in this project: {id}"));
-                }
-                lines.push(skill_attachment_line(id, &md));
             }
             other => return Err(format!("unknown attachment kind: {other}")),
         }
@@ -975,14 +1008,12 @@ fn build_turn_text_with_attachments(
 pub(crate) async fn handle_session_turn(
     State(app): State<AppState>,
     Extension(identity): Extension<crate::auth::Identity>,
+    headers: HeaderMap,
     Path(sid): Path<String>,
     FormOrJson(form, mode): FormOrJson<TurnForm>,
 ) -> Response {
+    let want_en = crate::routes::request_wants_english(&headers);
     let deadline = patele_im::gateway::GatewayDeadline::start();
-    let has_global_attachment = form
-        .attachments
-        .iter()
-        .any(|att| att.scope.as_deref() == Some("global"));
     let Some(gw) = app.gateway.as_ref() else {
         return no_gateway();
     };
@@ -997,7 +1028,7 @@ pub(crate) async fn handle_session_turn(
         Err(err) => {
             return create_gateway_error(
                 StatusCode::BAD_GATEWAY,
-                format_submit_error(&err),
+                format_submit_error(&err, want_en),
                 &err,
                 mode,
             )
@@ -1039,12 +1070,15 @@ pub(crate) async fn handle_session_turn(
             );
             if !detached {
                 tracing::warn!(%sid, %err, "auto-resume on web turn failed");
-                return create_gateway_error(
-                    StatusCode::BAD_GATEWAY,
-                    format!("session {sid} could not be resumed: {err}"),
-                    &err,
-                    mode,
-                );
+                let message = if matches!(
+                    err.downcast_ref::<patele_im::gateway::GatewayRequestError>(),
+                    Some(patele_im::gateway::GatewayRequestError::ExternalSessionActive { .. })
+                ) {
+                    err.to_string()
+                } else {
+                    format!("session {sid} could not be resumed: {err}")
+                };
+                return create_gateway_error(StatusCode::BAD_GATEWAY, message, &err, mode);
             }
         }
     }
@@ -1054,7 +1088,7 @@ pub(crate) async fn handle_session_turn(
             Err(err) => {
                 return create_gateway_error(
                     StatusCode::BAD_GATEWAY,
-                    format_submit_error(&err),
+                    format_submit_error(&err, want_en),
                     &err,
                     mode,
                 )
@@ -1068,36 +1102,15 @@ pub(crate) async fn handle_session_turn(
             return unknown_session(&sid);
         };
         // Weave attachments into the turn text (the web peer of the IM
-        // inbound attachment grammar). Project uploads and the global library
-        // live on the daemon host, so a remote-host session can't see them —
-        // readable error, no silent rot.
+        // inbound attachment grammar). Project uploads live on the daemon
+        // host, so a remote-host session can't see them — readable error, no
+        // silent rot.
         if form.attachments.is_empty() {
             form.text
         } else {
             let Some(resolved) = guard.session_resolve(&sid) else {
                 return unknown_session(&sid);
             };
-            if has_global_attachment {
-                let catalog_host = super::uploads::project_host(&app, &resolved.project);
-                let execution_host = if catalog_host != "local" {
-                    Some(catalog_host.as_str())
-                } else if !view.host.is_empty() && view.host != "local" {
-                    Some(view.host.as_str())
-                } else {
-                    None
-                };
-                if let Some(host) = execution_host {
-                    return create_error(
-                        StatusCode::BAD_REQUEST,
-                        format!(
-                            "project `{}` runs on remote host `{host}` — maintain \
-                             ~/.patele/skills on the execution host before attaching global skills",
-                            resolved.project
-                        ),
-                        mode,
-                    );
-                }
-            }
             if !view.host.is_empty() && view.host != "local" {
                 return create_error(
                     StatusCode::BAD_REQUEST,
@@ -1113,7 +1126,6 @@ pub(crate) async fn handle_session_turn(
                 &form.text,
                 &form.attachments,
                 &resolved.project_dir,
-                &app.paths.skills_dir(),
             ) {
                 Ok(text) => text,
                 Err(msg) => return create_error(StatusCode::BAD_REQUEST, msg, mode),
@@ -1150,7 +1162,7 @@ pub(crate) async fn handle_session_turn(
             // retry-advice path below.
             create_gateway_error(
                 StatusCode::BAD_GATEWAY,
-                format_submit_error(&err),
+                format_submit_error(&err, want_en),
                 &err,
                 mode,
             )
@@ -1300,6 +1312,116 @@ pub(crate) async fn handle_create_scheduled(
     }
 }
 
+/// Body for `PATCH /api/v1/sessions/{sid}/scheduled/{id}` — edit a pending
+/// scheduled message's text and/or fire time. At least one field is required;
+/// `when` uses the same daemon-local parser as creation, `send_at` is an
+/// absolute RFC3339 time.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct EditScheduledRequest {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub send_at: Option<String>,
+}
+
+/// `PATCH /api/v1/sessions/{sid}/scheduled/{id}` — edit a pending scheduled
+/// message (text and/or fire time). 200 with the updated row. 400 invalid
+/// text/time. 404 unknown item/session. 409 the row is not pending (failed).
+#[utoipa::path(
+    patch,
+    path = "/api/v1/sessions/{sid}/scheduled/{id}",
+    tag = "sessions",
+    params(
+        ("sid" = String, Path, description = "Gateway session id (`s{n}`)"),
+        ("id" = String, Path, description = "Scheduled id (`d{n}`)"),
+    ),
+    request_body = EditScheduledRequest,
+    responses(
+        (status = 200, description = "Updated scheduled item", body = serde_json::Value),
+        (status = 400, description = "Empty text or invalid/past/out-of-range time"),
+        (status = 404, description = "Unknown item, session, or invisible session"),
+        (status = 409, description = "Only pending scheduled messages can be edited"),
+        (status = 503, description = "No live gateway"),
+    ),
+)]
+pub(crate) async fn handle_edit_scheduled(
+    State(app): State<AppState>,
+    Extension(identity): Extension<crate::auth::Identity>,
+    Path((sid, id)): Path<(String, String)>,
+    Json(request): Json<EditScheduledRequest>,
+) -> Response {
+    if let Some(deny) = gate_sid(&app, &identity, &sid).await {
+        return deny;
+    }
+    let Some(gw) = app.gateway.as_ref() else {
+        return no_gateway();
+    };
+    if request.text.is_none() && request.when.is_none() && request.send_at.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "provide at least one of `text`, `when` or `send_at`"})),
+        )
+            .into_response();
+    }
+    if let Some(text) = request.text.as_deref() {
+        if text.trim().is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "scheduled message text cannot be empty"})),
+            )
+                .into_response();
+        }
+    }
+    let send_at = match (request.when.as_deref(), request.send_at.as_deref()) {
+        (Some(_), Some(_)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "provide at most one of `when` or `send_at`"})),
+            )
+                .into_response()
+        }
+        (Some(when), None) | (None, Some(when)) => {
+            match patele_im::scheduled::parse_send_time(when) {
+                Ok(value) => Some(value),
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": err.to_string()})),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        (None, None) => None,
+    };
+    let result = gw
+        .lock()
+        .await
+        .update_scheduled_message(&sid, &id, request.text, send_at);
+    match result {
+        Ok(item) => Json(item).into_response(),
+        Err(err) => {
+            let message = err.to_string();
+            let status = if message.contains("unknown scheduled") {
+                StatusCode::NOT_FOUND
+            } else if message.contains("only pending") {
+                StatusCode::CONFLICT
+            } else if message.contains("cannot be empty")
+                || message.contains("future")
+                || message.contains("within 7 days")
+            {
+                StatusCode::BAD_REQUEST
+            } else {
+                tracing::warn!(%sid, %id, error = %err, "edit scheduled message failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({"error": message}))).into_response()
+        }
+    }
+}
+
 /// `DELETE /api/v1/sessions/{sid}/scheduled/{id}` — cancel a pending row or
 /// dismiss a retained failure.
 #[utoipa::path(
@@ -1339,6 +1461,566 @@ pub(crate) async fn handle_cancel_scheduled(
                 .into_response()
         }
     }
+}
+
+// ── cron tasks (recurring scheduled messages) ────────────────────────────────
+
+fn cron_task_json(task: &patele_im::cron::CronTask) -> serde_json::Value {
+    let next_run_at = task
+        .next_run_after(chrono::Utc::now())
+        .map(|at| at.to_rfc3339());
+    json!({
+        "id": task.id,
+        "sid": task.sid,
+        "project": task.project,
+        "text": task.text,
+        "cron": task.cron,
+        "enabled": task.enabled,
+        "created_at": task.created_at.to_rfc3339(),
+        "created_by": task.created_by,
+        "last_run_at": task.last_run_at.map(|at| at.to_rfc3339()),
+        "last_error": task.last_error,
+        "next_run_at": next_run_at,
+        "deferred": task.sid.is_empty(),
+    })
+}
+
+/// `GET /api/v1/cron-tasks` — every cron task the caller can see across all
+/// projects/sessions (the Schedule-task page's history list).
+#[utoipa::path(
+    get,
+    path = "/api/v1/cron-tasks",
+    tag = "sessions",
+    responses(
+        (status = 200, description = "All visible cron tasks `[{id, sid, project, title, text, cron, enabled, next_run_at, ...}]`", body = serde_json::Value),
+        (status = 503, description = "No live gateway"),
+    ),
+)]
+pub(crate) async fn handle_list_all_cron_tasks(
+    State(app): State<AppState>,
+    Extension(identity): Extension<crate::auth::Identity>,
+) -> Response {
+    let Some(gw) = app.gateway.as_ref() else {
+        return no_gateway();
+    };
+    let rows: Vec<(
+        patele_im::cron::CronTask,
+        Option<(String, std::path::PathBuf)>,
+    )> = {
+        let guard = patele_im::latency::gateway_lock(gw, "web.cron.list").await;
+        guard
+            .cron_tasks_all()
+            .into_iter()
+            .filter_map(|task| {
+                if task.sid.is_empty() {
+                    if !crate::routes::api_v1::can_see_project(&app, &identity, &task.project) {
+                        return None;
+                    }
+                    let dir = guard.cron_project_dir(&task.project).unwrap_or_default();
+                    let project = task.project.clone();
+                    return Some((task, Some((project, dir))));
+                }
+                let resolved = guard.session_resolve_any(&task.sid);
+                match resolved {
+                    Some(resolved) => {
+                        if !crate::routes::api_v1::can_see_project(
+                            &app,
+                            &identity,
+                            &resolved.project,
+                        ) {
+                            return None;
+                        }
+                        Some((task, Some((resolved.project, resolved.project_dir))))
+                    }
+                    None => identity.is_admin.then_some((task, None)),
+                }
+            })
+            .collect()
+    };
+    let tasks: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|(task, resolved)| {
+            let mut value = cron_task_json(&task);
+            if let Some((project, dir)) = resolved {
+                value["project"] = json!(project);
+                if let Ok(meta) =
+                    patele_harness::execution::session_meta::read_session_meta(&dir, &task.sid)
+                {
+                    value["title"] = json!(meta.title);
+                }
+            }
+            value
+        })
+        .collect();
+    Json(json!({ "tasks": tasks })).into_response()
+}
+
+/// `GET /api/v1/sessions/{sid}/cron-tasks` — cron tasks bound to a session.
+#[utoipa::path(
+    get,
+    path = "/api/v1/sessions/{sid}/cron-tasks",
+    tag = "sessions",
+    params(("sid" = String, Path, description = "Gateway session id (`s{n}`)")),
+    responses(
+        (status = 200, description = "Cron tasks `[{id, sid, project, text, cron, enabled, created_at, last_run_at, last_error, next_run_at}]`", body = serde_json::Value),
+        (status = 404, description = "Unknown or invisible session"),
+        (status = 503, description = "No live gateway"),
+    ),
+)]
+pub(crate) async fn handle_list_cron_tasks(
+    State(app): State<AppState>,
+    Extension(identity): Extension<crate::auth::Identity>,
+    Path(sid): Path<String>,
+) -> Response {
+    if let Some(deny) = gate_sid(&app, &identity, &sid).await {
+        return deny;
+    }
+    let Some(gw) = app.gateway.as_ref() else {
+        return no_gateway();
+    };
+    match gw.lock().await.cron_tasks_for_sid(&sid) {
+        Ok(tasks) => Json(
+            tasks
+                .iter()
+                .map(cron_task_json)
+                .collect::<Vec<serde_json::Value>>(),
+        )
+        .into_response(),
+        Err(_) => unknown_session(&sid),
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateCronTaskRequest {
+    pub text: String,
+    pub cron: String,
+}
+
+/// `POST /api/v1/sessions/{sid}/cron-tasks` — create a recurring cron task.
+#[utoipa::path(
+    post,
+    path = "/api/v1/sessions/{sid}/cron-tasks",
+    tag = "sessions",
+    params(("sid" = String, Path, description = "Gateway session id (`s{n}`)")),
+    request_body = CreateCronTaskRequest,
+    responses(
+        (status = 201, description = "Created cron task", body = serde_json::Value),
+        (status = 400, description = "Empty text or invalid cron expression"),
+        (status = 404, description = "Unknown or invisible session"),
+        (status = 409, description = "Cron-task limit reached"),
+        (status = 503, description = "No live gateway"),
+    ),
+)]
+pub(crate) async fn handle_create_cron_task(
+    State(app): State<AppState>,
+    Extension(identity): Extension<crate::auth::Identity>,
+    Path(sid): Path<String>,
+    Json(request): Json<CreateCronTaskRequest>,
+) -> Response {
+    if let Some(deny) = gate_sid(&app, &identity, &sid).await {
+        return deny;
+    }
+    let Some(gw) = app.gateway.as_ref() else {
+        return no_gateway();
+    };
+    if request.text.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "scheduled message text cannot be empty"})),
+        )
+            .into_response();
+    }
+    let result =
+        gw.lock()
+            .await
+            .create_cron_task(&sid, request.text, request.cron, identity.owner_tag());
+    match result {
+        Ok(task) => (StatusCode::CREATED, Json(cron_task_json(&task))).into_response(),
+        Err(err) => {
+            let message = err.to_string();
+            let status = if message.contains("unknown session") {
+                StatusCode::NOT_FOUND
+            } else if message.contains("limit") || message.contains("already has") {
+                StatusCode::CONFLICT
+            } else if message.contains("empty")
+                || message.contains("cron")
+                || message.contains("字段")
+                || message.contains("宏")
+            {
+                StatusCode::BAD_REQUEST
+            } else {
+                tracing::warn!(%sid, error = %err, "create cron task failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({"error": message}))).into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateCronTaskRequest {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// `PATCH /api/v1/sessions/{sid}/cron-tasks/{id}` — edit text/cron/enabled.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/sessions/{sid}/cron-tasks/{id}",
+    tag = "sessions",
+    params(
+        ("sid" = String, Path, description = "Gateway session id (`s{n}`)"),
+        ("id" = String, Path, description = "Cron task id (`t{n}`)"),
+    ),
+    request_body = UpdateCronTaskRequest,
+    responses(
+        (status = 200, description = "Updated cron task", body = serde_json::Value),
+        (status = 400, description = "Empty text or invalid cron expression"),
+        (status = 404, description = "Unknown task, session, or invisible session"),
+        (status = 503, description = "No live gateway"),
+    ),
+)]
+pub(crate) async fn handle_update_cron_task(
+    State(app): State<AppState>,
+    Extension(identity): Extension<crate::auth::Identity>,
+    Path((sid, id)): Path<(String, String)>,
+    Json(request): Json<UpdateCronTaskRequest>,
+) -> Response {
+    if let Some(deny) = gate_sid(&app, &identity, &sid).await {
+        return deny;
+    }
+    let Some(gw) = app.gateway.as_ref() else {
+        return no_gateway();
+    };
+    if request.text.is_none() && request.cron.is_none() && request.enabled.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "provide at least one of `text`, `cron` or `enabled`"})),
+        )
+            .into_response();
+    }
+    let result =
+        gw.lock()
+            .await
+            .update_cron_task(&sid, &id, request.text, request.cron, request.enabled);
+    match result {
+        Ok(task) => Json(cron_task_json(&task)).into_response(),
+        Err(err) => {
+            let message = err.to_string();
+            let status = if message.contains("unknown cron task") {
+                StatusCode::NOT_FOUND
+            } else if message.contains("empty")
+                || message.contains("cron")
+                || message.contains("字段")
+                || message.contains("宏")
+            {
+                StatusCode::BAD_REQUEST
+            } else {
+                tracing::warn!(%sid, %id, error = %err, "update cron task failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({"error": message}))).into_response()
+        }
+    }
+}
+
+/// `DELETE /api/v1/sessions/{sid}/cron-tasks/{id}` — delete a cron task.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/sessions/{sid}/cron-tasks/{id}",
+    tag = "sessions",
+    params(
+        ("sid" = String, Path, description = "Gateway session id (`s{n}`)"),
+        ("id" = String, Path, description = "Cron task id (`t{n}`)"),
+    ),
+    responses(
+        (status = 200, description = "Deleted cron task", body = serde_json::Value),
+        (status = 404, description = "Unknown task, session, or invisible session"),
+        (status = 503, description = "No live gateway"),
+    ),
+)]
+pub(crate) async fn handle_delete_cron_task(
+    State(app): State<AppState>,
+    Extension(identity): Extension<crate::auth::Identity>,
+    Path((sid, id)): Path<(String, String)>,
+) -> Response {
+    if let Some(deny) = gate_sid(&app, &identity, &sid).await {
+        return deny;
+    }
+    let Some(gw) = app.gateway.as_ref() else {
+        return no_gateway();
+    };
+    match gw.lock().await.delete_cron_task(&sid, &id) {
+        Ok(task) => Json(json!({"deleted": true, "id": task.id})).into_response(),
+        Err(err) if err.to_string().contains("unknown cron task") => unknown_session(&id),
+        Err(err) => {
+            tracing::warn!(%sid, %id, error = %err, "delete cron task failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": err.to_string()})),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateProjectCronTaskRequest {
+    pub text: String,
+    pub cron: String,
+    /// Vendor wire token for the lazily-created session (`pi-bolt` default).
+    #[serde(default)]
+    pub vendor: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+fn clean_opt(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// `POST /api/v1/projects/{slug}/cron-tasks` — create a recurring task that
+/// lazily creates its target session at the first due run (no empty session
+/// sitting in the sidebar before then).
+#[utoipa::path(
+    post,
+    path = "/api/v1/projects/{slug}/cron-tasks",
+    tag = "sessions",
+    params(("slug" = String, Path, description = "Project slug")),
+    request_body = CreateProjectCronTaskRequest,
+    responses(
+        (status = 201, description = "Created deferred cron task", body = serde_json::Value),
+        (status = 400, description = "Empty text, invalid cron, or unknown vendor"),
+        (status = 404, description = "Unknown or invisible project"),
+        (status = 409, description = "Cron-task limit reached"),
+        (status = 503, description = "No live gateway"),
+    ),
+)]
+pub(crate) async fn handle_create_project_cron_task(
+    State(app): State<AppState>,
+    Extension(identity): Extension<crate::auth::Identity>,
+    Path(slug): Path<String>,
+    Json(request): Json<CreateProjectCronTaskRequest>,
+) -> Response {
+    if !crate::routes::api_v1::can_see_project(&app, &identity, &slug) {
+        return project_not_visible(&slug);
+    }
+    let Some(gw) = app.gateway.as_ref() else {
+        return no_gateway();
+    };
+    if request.text.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "scheduled message text cannot be empty"})),
+        )
+            .into_response();
+    }
+    let vendor = match request
+        .vendor
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
+        Some(raw) => match parse_vendor(raw) {
+            Ok(vendor) => vendor,
+            Err(message) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response();
+            }
+        },
+        None => patele_harness::default_vendor(),
+    };
+    let spawn = patele_im::cron::CronSpawnSpec {
+        vendor: vendor.wire_name().to_string(),
+        model: clean_opt(request.model),
+        effort: clean_opt(request.effort),
+    };
+    let result = gw.lock().await.create_deferred_cron_task(
+        slug.clone(),
+        request.text,
+        request.cron,
+        identity.owner_tag(),
+        spawn,
+    );
+    match result {
+        Ok(task) => (StatusCode::CREATED, Json(cron_task_json(&task))).into_response(),
+        Err(err) => {
+            let message = err.to_string();
+            let status = if message.contains("unknown project") {
+                StatusCode::NOT_FOUND
+            } else if message.contains("limit") || message.contains("already has") {
+                StatusCode::CONFLICT
+            } else if message.contains("empty")
+                || message.contains("cron")
+                || message.contains("字段")
+                || message.contains("宏")
+            {
+                StatusCode::BAD_REQUEST
+            } else {
+                tracing::warn!(%slug, error = %err, "create deferred cron task failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({"error": message}))).into_response()
+        }
+    }
+}
+
+/// `PATCH /api/v1/projects/{slug}/cron-tasks/{id}` — edit a deferred
+/// new-session cron task.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/projects/{slug}/cron-tasks/{id}",
+    tag = "sessions",
+    params(
+        ("slug" = String, Path, description = "Project slug"),
+        ("id" = String, Path, description = "Cron task id (`t{n}`)"),
+    ),
+    request_body = UpdateCronTaskRequest,
+    responses(
+        (status = 200, description = "Updated cron task", body = serde_json::Value),
+        (status = 400, description = "Empty text or invalid cron expression"),
+        (status = 404, description = "Unknown task or invisible project"),
+        (status = 503, description = "No live gateway"),
+    ),
+)]
+pub(crate) async fn handle_update_project_cron_task(
+    State(app): State<AppState>,
+    Extension(identity): Extension<crate::auth::Identity>,
+    Path((slug, id)): Path<(String, String)>,
+    Json(request): Json<UpdateCronTaskRequest>,
+) -> Response {
+    if !crate::routes::api_v1::can_see_project(&app, &identity, &slug) {
+        return project_not_visible(&slug);
+    }
+    let Some(gw) = app.gateway.as_ref() else {
+        return no_gateway();
+    };
+    if request.text.is_none() && request.cron.is_none() && request.enabled.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "provide at least one of `text`, `cron` or `enabled`"})),
+        )
+            .into_response();
+    }
+    let result = gw.lock().await.update_cron_task_for_project(
+        &slug,
+        &id,
+        request.text,
+        request.cron,
+        request.enabled,
+    );
+    match result {
+        Ok(task) => Json(cron_task_json(&task)).into_response(),
+        Err(err) => {
+            let message = err.to_string();
+            let status = if message.contains("unknown cron task") {
+                StatusCode::NOT_FOUND
+            } else if message.contains("empty")
+                || message.contains("cron")
+                || message.contains("字段")
+                || message.contains("宏")
+            {
+                StatusCode::BAD_REQUEST
+            } else {
+                tracing::warn!(%slug, %id, error = %err, "update project cron task failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({"error": message}))).into_response()
+        }
+    }
+}
+
+/// `DELETE /api/v1/projects/{slug}/cron-tasks/{id}` — delete a deferred
+/// new-session cron task.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/projects/{slug}/cron-tasks/{id}",
+    tag = "sessions",
+    params(
+        ("slug" = String, Path, description = "Project slug"),
+        ("id" = String, Path, description = "Cron task id (`t{n}`)"),
+    ),
+    responses(
+        (status = 200, description = "Deleted cron task", body = serde_json::Value),
+        (status = 404, description = "Unknown task or invisible project"),
+        (status = 503, description = "No live gateway"),
+    ),
+)]
+pub(crate) async fn handle_delete_project_cron_task(
+    State(app): State<AppState>,
+    Extension(identity): Extension<crate::auth::Identity>,
+    Path((slug, id)): Path<(String, String)>,
+) -> Response {
+    if !crate::routes::api_v1::can_see_project(&app, &identity, &slug) {
+        return project_not_visible(&slug);
+    }
+    let Some(gw) = app.gateway.as_ref() else {
+        return no_gateway();
+    };
+    match gw.lock().await.delete_project_cron_task(&slug, &id) {
+        Ok(task) => Json(json!({"deleted": true, "id": task.id})).into_response(),
+        Err(err) if err.to_string().contains("unknown cron task") => unknown_session(&id),
+        Err(err) => {
+            tracing::warn!(%slug, %id, error = %err, "delete project cron task failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": err.to_string()})),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CronPreviewRequest {
+    pub cron: String,
+}
+
+/// `POST /api/v1/cron/preview` — validate a standard 5-field cron expression
+/// and return its next fire times in the daemon's local timezone.
+#[utoipa::path(
+    post,
+    path = "/api/v1/cron/preview",
+    tag = "sessions",
+    request_body = CronPreviewRequest,
+    responses(
+        (status = 200, description = "Valid cron `{valid:true, cron, normalized, next, timezone}`", body = serde_json::Value),
+        (status = 400, description = "Invalid cron expression"),
+    ),
+)]
+pub(crate) async fn handle_cron_preview(Json(request): Json<CronPreviewRequest>) -> Response {
+    let expression = request.cron.trim().to_string();
+    let schedule = match patele_im::cron::parse_cron(&expression) {
+        Ok(schedule) => schedule,
+        Err(error) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": error}))).into_response()
+        }
+    };
+    let runs = patele_im::cron::upcoming(
+        &expression,
+        chrono::Utc::now() + chrono::Duration::seconds(1),
+        3,
+    );
+    let next = runs
+        .unwrap_or_default()
+        .into_iter()
+        .map(|at| at.to_rfc3339())
+        .collect::<Vec<_>>();
+    Json(json!({
+        "valid": true,
+        "cron": expression,
+        "normalized": schedule.normalized,
+        "next": next,
+        "timezone": patele_im::scheduled::daemon_timezone_label(),
+    }))
+    .into_response()
 }
 
 /// Query-string fallback for `Last-Event-ID` (v0.8.22 P1, review §3.1-3).
@@ -1469,7 +2151,10 @@ pub(crate) async fn handle_session_events(
     // LIVE tail (a possible, harmless at-most-once duplicate the client's
     // seq-based dedup swallows) rather than a silent gap. `None` gateway
     // keeps the standalone no-gateway contract.
-    let rx = app.gateway.as_ref().map(|_| app.session_ring.subscribe());
+    let rx = app
+        .gateway
+        .as_ref()
+        .map(|_| app.session_ring.subscribe_sid(&sid));
     let target_sid = sid.clone();
     // Unify both arms into one stream type (`Either`) so the function has a
     // single `impl Stream` return. With a gateway: the catchup batch chained
@@ -1555,7 +2240,7 @@ pub(crate) async fn handle_session_interrupt(
     };
     match patele_im::gateway::Gateway::interrupt_session_shared(gw, &sid).await {
         Ok(()) => Json(json!({"interrupted": true})).into_response(),
-        Err(err) if err.to_string().starts_with("unknown session") => unknown_session(&sid),
+        Err(err) if is_unknown_session_error(&err) => unknown_session(&sid),
         Err(err) => {
             tracing::warn!(%sid, %err, "interrupt_session failed");
             (
@@ -1611,21 +2296,127 @@ pub(crate) async fn handle_session_model(
     )
     .await
     {
+        Ok(switched) => {
+            // The web composer's "current model" default is per identity +
+            // backend: the NEXT new web session starts on what this user just
+            // picked here. (IM `/model` switches do not move it.)
+            if let Err(err) = patele_harness::model_catalog::record_web_default_model_in(
+                &app.paths.root,
+                &identity.owner_tag(),
+                &switched.vendor,
+                Some(&switched.model),
+            ) {
+                tracing::warn!(sid = %sid, %err, "could not persist web default model");
+            }
+            Json(json!({
+                "model": switched.model,
+                "applied": switched.applied,
+            }))
+            .into_response()
+        }
+        Err(err) => map_session_control_error(&sid, &err, "model switch"),
+    }
+}
+
+/// Does this gateway error mean "no such session" (either wording the gateway
+/// uses: `find_meta_for_sid` says "no meta.json found for session …")?
+fn is_unknown_session_error(err: &anyhow::Error) -> bool {
+    let text = err.to_string();
+    text.starts_with("unknown session") || text.contains("no meta.json found for session")
+}
+
+/// Map a session-control gateway error onto the HTTP contract: an unknown sid
+/// is 404 (it used to fall through to 400/502 because the gateway wording is
+/// "no meta.json found…"), a conflict (external CLI holder / turn in flight)
+/// is 409, and anything else is a 400 with the vendor's reason.
+fn map_session_control_error(sid: &str, err: &anyhow::Error, what: &str) -> Response {
+    if let Some(patele_im::gateway::GatewayRequestError::ExternalSessionActive {
+        sid: held_sid,
+        pid,
+        command,
+    }) = err.downcast_ref::<patele_im::gateway::GatewayRequestError>()
+    {
+        let mut body = json!({
+            "error": format!(
+                "session {held_sid} is held by an external pi/pi-bolt CLI (pid {pid}); close it or wait for it to exit"
+            ),
+            "error_code": "external_session_active",
+        });
+        if !command.is_empty() {
+            body["command"] = json!(command);
+        }
+        return (StatusCode::CONFLICT, Json(body)).into_response();
+    }
+    let text = format!("{err:#}");
+    if is_unknown_session_error(err) {
+        return unknown_session(sid);
+    }
+    if text.contains("turn in flight") {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": text, "error_code": "turn_in_flight"})),
+        )
+            .into_response();
+    }
+    tracing::warn!(%sid, %err, "{what} failed");
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error": format!("{what} for {sid} failed: {text}")})),
+    )
+        .into_response()
+}
+
+/// `POST /api/v1/sessions/{sid}/vendor` — switch an existing session's backend
+/// between `pi-bolt` and `pi` (both Pi-compatible, same transcript).
+///
+/// A live/resident session is respawned immediately on the new backend; a
+/// stopped/released session records the backend in `meta.json` for its next
+/// resume. 409/400 when a turn is in flight or the backend is not installed.
+#[utoipa::path(
+    post,
+    path = "/api/v1/sessions/{sid}/vendor",
+    tag = "sessions",
+    params(("sid" = String, Path, description = "Gateway session id (`s{n}`)")),
+    responses(
+        (status = 200, description = "Backend switched and/or recorded: `{vendor, applied}`", body = serde_json::Value),
+        (status = 400, description = "Unknown backend or the switch was refused"),
+        (status = 404, description = "Unknown session"),
+        (status = 503, description = "No live gateway (standalone web)"),
+    ),
+)]
+pub(crate) async fn handle_session_vendor(
+    State(app): State<AppState>,
+    Extension(identity): Extension<crate::auth::Identity>,
+    Path(sid): Path<String>,
+    Json(body): Json<VendorBody>,
+) -> Response {
+    if let Some(deny) = gate_sid(&app, &identity, &sid).await {
+        return deny;
+    }
+    let Some(gw) = app.gateway.as_ref() else {
+        return no_gateway();
+    };
+    let vendor = match parse_vendor(&body.vendor) {
+        Ok(vendor) => vendor,
+        Err(message) => return create_error(StatusCode::BAD_REQUEST, message, InputMode::Json),
+    };
+    let deadline = patele_im::gateway::GatewayDeadline::start();
+    match patele_im::gateway::Gateway::set_session_vendor_shared(gw.clone(), &sid, vendor, deadline)
+        .await
+    {
         Ok(switched) => Json(json!({
-            "model": switched.model,
+            "vendor": switched.vendor,
             "applied": switched.applied,
         }))
         .into_response(),
-        Err(err) if err.to_string().starts_with("unknown session") => unknown_session(&sid),
-        Err(err) => {
-            tracing::warn!(%sid, %err, "set_session_model failed");
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("model switch for {sid} failed: {err:#}")})),
-            )
-                .into_response()
-        }
+        Err(err) => map_session_control_error(&sid, &err, "backend switch"),
     }
+}
+
+/// Body for [`handle_session_vendor`]: `pi-bolt` or `pi`.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct VendorBody {
+    pub vendor: String,
 }
 
 /// Body for [`handle_session_model`]: the canonical `provider/model` id.
@@ -1686,15 +2477,7 @@ pub(crate) async fn handle_session_effort(
             "applied": switched.applied,
         }))
         .into_response(),
-        Err(err) if err.to_string().starts_with("unknown session") => unknown_session(&sid),
-        Err(err) => {
-            tracing::warn!(%sid, %err, "set_session_effort failed");
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("effort switch for {sid} failed: {err:#}")})),
-            )
-                .into_response()
-        }
+        Err(err) => map_session_control_error(&sid, &err, "effort switch"),
     }
 }
 
@@ -1744,7 +2527,15 @@ pub(crate) async fn handle_delete_session(
             super::share::remove_shares_for_sid(&app, &sid).await;
             Json(json!({"deleted": true})).into_response()
         }
-        Err(err) if err.to_string().starts_with("unknown session") => unknown_session(&sid),
+        Err(err) if is_unknown_session_error(&err) => unknown_session(&sid),
+        Err(err)
+            if matches!(
+                err.downcast_ref::<patele_im::gateway::GatewayRequestError>(),
+                Some(patele_im::gateway::GatewayRequestError::ExternalSessionActive { .. })
+            ) =>
+        {
+            gateway_json_error(StatusCode::CONFLICT, &err)
+        }
         Err(err) => {
             tracing::warn!(%sid, %err, "delete_session failed");
             (
@@ -1854,11 +2645,32 @@ pub(crate) async fn handle_session_history_list(
     let Some(gw) = app.gateway.as_ref() else {
         return no_gateway();
     };
+    // Parse Pi transcripts OUTSIDE the gateway mutex; the subsequent
+    // list_history_sessions then hits the in-memory (len, mtime) cache.
+    prewarm_pi_sessions(app.paths.project_dir(&slug)).await;
+    Json(history_session_views(gw, &slug).await).into_response()
+}
+
+/// Warm the Pi-transcript parse cache for one project outside the gateway
+/// lock (cold first loads parse tens of MB of JSONL).
+async fn prewarm_pi_sessions(project_dir: std::path::PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || {
+        patele_harness::execution::pi_sessions::warm_pi_session_caches(&project_dir);
+    })
+    .await;
+}
+
+/// One project's stopped-session history rows (shared by `GET
+/// .../sessions/history` and `GET /api/v1/rail`).
+pub(crate) async fn history_session_views(
+    gw: &Arc<tokio::sync::Mutex<patele_im::gateway::Gateway>>,
+    slug: &str,
+) -> Vec<serde_json::Value> {
     let metas = {
         let mut guard = patele_im::latency::gateway_lock(gw, "web.sessions.history_list").await;
-        guard.list_history_sessions(&slug)
+        guard.list_history_sessions(slug)
     };
-    let views: Vec<serde_json::Value> = metas
+    metas
         .into_iter()
         .map(|m| {
             serde_json::json!({
@@ -1881,8 +2693,116 @@ pub(crate) async fn handle_session_history_list(
                 "cost_usd": m.cost_usd,
             })
         })
+        .collect()
+}
+
+/// `GET /api/v1/rail` — EVERY visible project's live sessions + stopped
+/// history in ONE response, the sidebar rail's polling endpoint. Replaces the
+/// per-project `GET .../sessions` + `GET .../sessions/history` fan-out (2
+/// requests per project per tick) with one request carrying an ETag: an
+/// unchanged rail answers `304 Not Modified` with no body.
+#[utoipa::path(
+    get,
+    path = "/api/v1/rail",
+    tag = "sessions",
+    responses(
+        (status = 200, description = "All visible projects' rail `{projects: {slug: {live, history}}}`", body = serde_json::Value),
+        (status = 304, description = "Not modified (If-None-Match matched)"),
+        (status = 503, description = "No live gateway"),
+    ),
+)]
+pub(crate) async fn handle_rail(
+    State(app): State<AppState>,
+    Extension(identity): Extension<crate::auth::Identity>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(gw) = app.gateway.as_ref() else {
+        return no_gateway();
+    };
+    let summaries = patele_core::collect_projects(&app.paths).unwrap_or_default();
+    let workspace_user = crate::routes::api_v1::workspace_username_for_identity(&app, &identity);
+    let mut visible: Vec<(String, std::path::PathBuf)> = summaries
+        .into_iter()
+        .filter_map(|summary| {
+            let project_dir = app.paths.project_dir(&summary.state.slug);
+            let visible = crate::routes::api_v1::project_visible_to_identity(
+                &app,
+                &identity,
+                workspace_user.as_deref(),
+                &summary.state,
+                &project_dir,
+            );
+            visible.then_some((summary.state.slug, project_dir))
+        })
         .collect();
-    Json(serde_json::json!(views)).into_response()
+    visible.sort_by(|a, b| a.0.cmp(&b.0));
+    // Pi transcript caches are warmed once at server start
+    // (`spawn_pi_session_prewarm`), so the periodic rail poll does not repeat
+    // that scan on every request.
+    let slugs: Vec<String> = visible.into_iter().map(|(slug, _)| slug).collect();
+    let visible_slugs: HashSet<String> = slugs.iter().cloned().collect();
+    let mut projects = serde_json::Map::new();
+    for slug in slugs {
+        let live = live_session_views(&app, gw, &slug).await;
+        let history = history_session_views(gw, &slug).await;
+        projects.insert(slug, json!({"live": live, "history": history}));
+    }
+    // Session ids that carry cron tasks (the sidebar paints a clock before
+    // their title) + session ids with any FUTURE scheduled occurrence (the
+    // sidebar 「定时任务」 badge count). Same visibility rule as the listings.
+    let (cron_sids, scheduled_sids) = {
+        let guard = patele_im::latency::gateway_lock(gw, "web.cron.sids").await;
+        let mut visible_cron = Vec::new();
+        let mut visible_scheduled = Vec::new();
+        // Reuse the already-computed visible project set: `can_see_project`
+        // reloads project state + tenant registry from disk, so asking it per
+        // task/sid made every rail poll repeat that I/O.
+        let project_allowed = |project: &str| {
+            visible_slugs.contains(project)
+                || crate::routes::api_v1::can_see_project(&app, &identity, project)
+        };
+        for sid in guard.cron_sids() {
+            match guard.session_resolve_any(&sid) {
+                Some(resolved) => {
+                    if project_allowed(&resolved.project) {
+                        visible_cron.push(sid);
+                    }
+                }
+                None => {
+                    if identity.is_admin {
+                        visible_cron.push(sid);
+                    }
+                }
+            }
+        }
+        for sid in guard.scheduled_active_sids() {
+            match guard.session_resolve_any(&sid) {
+                Some(resolved) => {
+                    if project_allowed(&resolved.project) {
+                        visible_scheduled.push(sid);
+                    }
+                }
+                None => {
+                    if identity.is_admin {
+                        visible_scheduled.push(sid);
+                    }
+                }
+            }
+        }
+        // Deferred new-session tasks count as one future session each.
+        for task in guard.cron_tasks_all() {
+            if task.sid.is_empty() && task.enabled && project_allowed(&task.project) {
+                visible_scheduled.push(format!("deferred:{}:{}", task.project, task.id));
+            }
+        }
+        (visible_cron, visible_scheduled)
+    };
+    let payload = json!({
+        "projects": serde_json::Value::Object(projects),
+        "cron_sids": cron_sids,
+        "scheduled_sids": scheduled_sids,
+    });
+    crate::routes::api_v1::snapshot_json_response("rail", Some(0), &payload, &headers)
 }
 
 /// `POST /api/v1/projects/{slug}/sessions/{sid}/resume`
@@ -1968,10 +2888,16 @@ fn is_im_only_event(ev: &GatewayEvent) -> bool {
 /// what its dedup logic compares against a replayed/reseeded frame's
 /// `MessageEvent.lastEventId`.
 fn session_event(ev: &GatewayEvent, seq: u64) -> Event {
-    Event::default()
-        .id(seq.to_string())
+    let builder = Event::default()
         .event("progress")
-        .data(session_event_payload(ev).to_string())
+        .data(session_event_payload(ev).to_string());
+    // Transient frames (seq 0: streaming text deltas) carry NO SSE `id:` so
+    // they never advance the client's Last-Event-ID replay watermark.
+    if seq > 0 {
+        builder.id(seq.to_string())
+    } else {
+        builder
+    }
 }
 
 /// The JSON payload [`session_event`] serializes (split out for unit tests —
@@ -1994,6 +2920,8 @@ pub(crate) fn session_event_payload(ev: &GatewayEvent) -> serde_json::Value {
     let (kind, done) = match &ev.kind {
         GatewayEventKind::Answer => ("answer", false),
         GatewayEventKind::Progress { done, .. } => ("progress", *done),
+        // Streaming assistant-text delta (web-only, transient).
+        GatewayEventKind::Delta => ("delta", false),
         // v0.8.19 — structured per-step activity (web-only; IM drops it).
         GatewayEventKind::Activity { .. } => ("activity", false),
         // v0.8.19 — the 👀 ack `Reaction` is IM-only and is filtered out by
@@ -2213,9 +3141,17 @@ fn create_gateway_error(
     err: &anyhow::Error,
     mode: InputMode,
 ) -> Response {
-    let code = err
-        .downcast_ref::<patele_im::gateway::GatewayRequestError>()
-        .map(patele_im::gateway::GatewayRequestError::error_code);
+    let kind = err.downcast_ref::<patele_im::gateway::GatewayRequestError>();
+    let code = kind.map(patele_im::gateway::GatewayRequestError::error_code);
+    // An external pi/pi-bolt CLI holding the session is a state conflict,
+    // not an upstream failure: the request is valid, it just cannot be
+    // driven from here while that process owns the transcript.
+    let status = match kind {
+        Some(patele_im::gateway::GatewayRequestError::ExternalSessionActive { .. }) => {
+            StatusCode::CONFLICT
+        }
+        _ => status,
+    };
     match (mode, code) {
         (InputMode::Json, Some(error_code)) => (
             status,
@@ -2230,7 +3166,10 @@ fn gateway_json_error(default_status: StatusCode, err: &anyhow::Error) -> Respon
     match err.downcast_ref::<patele_im::gateway::GatewayRequestError>() {
         // A detached body is a state conflict, not an upstream failure: the
         // session exists and is alive, it just cannot be driven yet.
-        Some(kind @ patele_im::gateway::GatewayRequestError::SessionBodyDetached { .. }) => (
+        Some(
+            kind @ (patele_im::gateway::GatewayRequestError::SessionBodyDetached { .. }
+            | patele_im::gateway::GatewayRequestError::ExternalSessionActive { .. }),
+        ) => (
             StatusCode::CONFLICT,
             Json(json!({
                 "error": err.to_string(),
@@ -2250,28 +3189,54 @@ fn gateway_json_error(default_status: StatusCode, err: &anyhow::Error) -> Respon
     }
 }
 
-fn format_create_session_error(err: &anyhow::Error) -> String {
+fn format_create_session_error(err: &anyhow::Error, want_en: bool) -> String {
     let raw = err.to_string();
     if let Some(project) = raw.strip_prefix("unknown project: ") {
-        return format!(
-            "项目不存在: {project}。下一步: 先在项目目录运行 patele init，或从已有项目列表重新选择。"
-        );
+        return if want_en {
+            format!(
+                "Project not found: {project}. Next: run `patele init` in the project directory, or pick an existing project."
+            )
+        } else {
+            format!(
+                "项目不存在: {project}。下一步: 先在项目目录运行 patele init，或从已有项目列表重新选择。"
+            )
+        };
     }
     if let Some(rest) = raw.strip_prefix("spawn failed: ") {
-        return format!(
-            "会话启动失败: {rest}。下一步: 请检查项目和角色后重试，或重启 patele start。"
-        );
+        return if want_en {
+            format!(
+                "Session failed to start: {rest}. Next: check the project and role, then retry or restart `patele start`."
+            )
+        } else {
+            format!("会话启动失败: {rest}。下一步: 请检查项目和角色后重试，或重启 patele start。")
+        };
     }
-    format!("会话启动失败: {raw}。下一步: 请检查项目和角色后重试，或重启 patele start。")
+    if want_en {
+        format!(
+            "Session failed to start: {raw}. Next: check the project and role, then retry or restart `patele start`."
+        )
+    } else {
+        format!("会话启动失败: {raw}。下一步: 请检查项目和角色后重试，或重启 patele start。")
+    }
 }
 
-fn format_submit_error(err: &anyhow::Error) -> String {
+fn format_submit_error(err: &anyhow::Error, want_en: bool) -> String {
+    if matches!(
+        err.downcast_ref::<patele_im::gateway::GatewayRequestError>(),
+        Some(patele_im::gateway::GatewayRequestError::ExternalSessionActive { .. })
+    ) {
+        return err.to_string();
+    }
     let raw = err.to_string();
     let detail = raw.strip_prefix("submit failed: ").unwrap_or(&raw);
-    // pi-only: every submit error gets the generic retry advice. The legacy harness
-    // app-server writer-lock case is gone (pi has no detached thread-writer
-    // lock), so no error suppresses the hint anymore.
-    format!("发送失败: {detail}。下一步: 请重试；如果仍失败，刷新会话列表或重新 /new。")
+    // pi-only: every submit error gets the generic retry advice.
+    if want_en {
+        format!(
+            "Send failed: {detail}. Next: retry; if it still fails, refresh the session list or start a new chat."
+        )
+    } else {
+        format!("发送失败: {detail}。下一步: 请重试；如果仍失败，刷新会话列表或重新 /new。")
+    }
 }
 
 #[cfg(test)]
@@ -2422,9 +3387,10 @@ mod tests {
         let held = anyhow::anyhow!(
             "submit failed: thread/resume (ensure-loaded): jsonrpc error -32600: thread 01a0 already has an active writer"
         );
-        assert!(format_submit_error(&held).contains("请重试"));
+        assert!(format_submit_error(&held, false).contains("请重试"));
         let other = anyhow::anyhow!("submit failed: thread not found");
-        assert!(format_submit_error(&other).contains("请重试"));
+        assert!(format_submit_error(&other, false).contains("请重试"));
+        assert!(format_submit_error(&other, true).contains("Send failed"));
     }
 
     #[test]
@@ -3422,23 +4388,19 @@ mod tests {
         assert_eq!(t.model, None);
         assert_eq!(t.effort, None);
     }
-}
-
-#[cfg(test)]
-mod skill_line_tests {
-    use super::skill_attachment_line;
-    use std::path::Path;
-
-    /// The single invocation seam: a skill is a prompt-layer artifact, so the
-    /// line always tells the agent to read the file and follow it.
     #[test]
-    fn skill_line_renders_the_neutral_read_and_follow_syntax() {
-        let md = Path::new("/p/.patele/skills/deep-research/SKILL.md");
-        let line = skill_attachment_line("deep-research", md);
-        assert!(
-            line.contains("read /p/.patele/skills/deep-research/SKILL.md and follow it"),
-            "{line}"
-        );
-        assert!(line.contains("deep-research"), "{line}");
+    fn streaming_delta_payload_is_kind_delta_with_content() {
+        use patele_im::gateway::GatewayEventKind;
+        let mut ev = gw_event(Some("s1"));
+        ev.id = String::new();
+        ev.kind = GatewayEventKind::Delta;
+        ev.content = "tok".into();
+        let payload = session_event_payload(&ev);
+        assert_eq!(payload["kind"], "delta");
+        assert_eq!(payload["sid"], "s1");
+        assert_eq!(payload["content"], "tok");
+        assert!(payload.get("done").is_none());
+        assert!(!is_im_only_event(&ev));
+        assert!(event_matches_sid(&ev, "s1"));
     }
 }

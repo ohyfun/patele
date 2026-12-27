@@ -928,6 +928,8 @@ pub struct Gateway {
     next_generation_path: Option<PathBuf>,
     /// Daemon-wide monotonic scheduled-message counter (`d{n}`).
     next_scheduled_path: Option<PathBuf>,
+    /// Daemon-wide monotonic cron-task counter (`t{n}`).
+    next_cron_path: Option<PathBuf>,
     /// v0.8.21 Wave-2 — sids that were live at last persist, stashed by
     /// `load_state` (sync) for the async `resume_restored_sessions` step to
     /// cold-start rebuild from their `meta.json`. Drained once on startup.
@@ -1031,6 +1033,13 @@ pub struct Gateway {
     scheduled_firing: HashSet<String>,
     /// Wakes the lightweight next-fire timer after create/cancel/GC.
     scheduled_notify: Arc<tokio::sync::Notify>,
+    /// Durable cron tasks indexed by globally unique short id (`t{n}`).
+    cron_tasks: BTreeMap<String, CronEntry>,
+    /// Cron ids whose due dispatch is in flight (at-most-once per occurrence
+    /// within this daemon life).
+    cron_firing: HashSet<String>,
+    /// Daemon-wide monotonic cron-task counter (`t{n}`).
+    next_cron: u64,
     event_sink: Option<GatewayEventSink>,
     /// Broadcast tee of every [`GatewayEvent`] the gateway emits (V0.8.6 —
     /// fix #2). The IM delivery path stays on the mpsc `event_sink`; this
@@ -1139,6 +1148,12 @@ pub struct Gateway {
 struct ScheduledEntry {
     project_dir: PathBuf,
     item: crate::scheduled::ScheduledItem,
+}
+
+#[derive(Debug, Clone)]
+struct CronEntry {
+    project_dir: PathBuf,
+    task: crate::cron::CronTask,
 }
 
 /// v0.9.0 W2 (F2/F7) — in-memory mirror of one child's durable delegation
@@ -2181,6 +2196,11 @@ pub enum GatewayEventKind {
         /// Final update — finalize + forget after delivering.
         done: bool,
     },
+    /// A streaming assistant-text delta (web-only, display-only). Emitted as
+    /// the vendor streams tokens; IM ignores it, it is never persisted and
+    /// never enters `turns.jsonl` / delegation / status accounting — the
+    /// terminal `Answer` still carries the authoritative full text.
+    Delta,
     /// Structured per-step activity (v0.8.19). Reuses the turn's Progress
     /// `status_key`. IM ignores it (the folded Progress event still drives
     /// the status message); web renders it as activity cards.
@@ -2800,6 +2820,23 @@ pub enum GatewayRequestError {
         /// RFC3339 time this daemon first saw the body detached.
         since: String,
     },
+    /// Single-writer guard — an EXTERNAL `pi` / `pi-bolt` CLI process on this
+    /// machine is currently working on the same session transcript. patele
+    /// refuses to resume, submit into or delete the session while it runs, so
+    /// two processes never fork the same append-only transcript.
+    #[error(
+        "session {sid} is open in a pi/pi-bolt terminal on this machine (pid {pid}: {command}) \
+         — patele will not write the same session transcript concurrently. Finish or exit that \
+         terminal session, then retry; the web console can still show its history and progress."
+    )]
+    ExternalSessionActive {
+        /// Gateway session id.
+        sid: String,
+        /// The external process pid.
+        pid: u32,
+        /// Its command line (truncated).
+        command: String,
+    },
 }
 
 impl GatewayRequestError {
@@ -2815,6 +2852,7 @@ impl GatewayRequestError {
             Self::StorageWriteFailed(_) => "storage_write_failed",
             Self::SessionGenerationConflict(_) => "session_generation_conflict",
             Self::SessionBodyDetached { .. } => "session_body_detached",
+            Self::ExternalSessionActive { .. } => "external_session_active",
         }
     }
 }
@@ -2834,8 +2872,20 @@ pub struct EffortSwitch {
 pub struct ModelSwitch {
     /// The model the session is now recorded at (canonical `provider/model`).
     pub model: String,
+    /// The session's backend wire name (`pi-bolt` / `pi`).
+    pub vendor: String,
     /// Whether a RESIDENT process was actually switched. `false` = the pick was
     /// recorded for the next resume (the session held no process).
+    pub applied: bool,
+}
+
+/// What a backend (vendor) switch did, as the API reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendorSwitch {
+    /// The backend the session is now recorded at (`pi-bolt` / `pi`).
+    pub vendor: String,
+    /// Whether a RESIDENT body was respawned on the new backend. `false` = the
+    /// choice was recorded for the next resume (the session held no process).
     pub applied: bool,
 }
 
@@ -3805,13 +3855,251 @@ fn known_pi_sessions(cwd: &Path, metas: &[SessionMeta]) -> (HashSet<PathBuf>, Ha
     (files, ids)
 }
 
-/// Backfill `turns.jsonl` for an adopted Pi native session whose patele chat
-/// directory has no mirrored transcript yet (older adopted sessions such as
-/// s20 were listed/resumed with an empty turns.jsonl), upgrade a legacy
-/// text-only import created before media import existed, or recover media
-/// calls missing from an earlier live transcript. Never overwrites a
-/// transcript that contains live patele turns.
-pub fn ensure_adopted_turns(cwd: &Path, sid: &str, meta: &SessionMeta) {
+/// Resolve the external `pi` / `pi-bolt` CLI process currently holding this
+/// session's Pi transcript, if any (single-writer guard). `None` when the
+/// session has no Pi transcript yet or no external process owns it.
+pub(crate) fn external_pi_cli_holder(
+    cwd: &Path,
+    sid: &str,
+    vendor_uuid: &str,
+) -> Option<patele_harness::execution::pi_cli_guard::ExternalSessionHolder> {
+    let session_file =
+        patele_harness::execution::title_sync::resolve_pi_transcript(cwd, sid, vendor_uuid)?;
+    let sidecar_id = read_pi_sidecar(cwd, sid).and_then(|value| {
+        value
+            .get("sessionId")
+            .or_else(|| value.get("session_id"))
+            .and_then(|id| id.as_str())
+            .map(str::to_string)
+    });
+    let session_id = sidecar_id
+        .filter(|id| !id.is_empty())
+        .or_else(|| (!vendor_uuid.is_empty()).then(|| vendor_uuid.to_string()))
+        .unwrap_or_else(|| format!("patele-{sid}"));
+    patele_harness::execution::pi_cli_guard::external_pi_session_holder(&session_file, &session_id)
+}
+
+/// The typed error for an external Pi CLI holder (HTTP 409 / honest chat text).
+fn external_session_active_error(
+    sid: &str,
+    holder: &patele_harness::execution::pi_cli_guard::ExternalSessionHolder,
+) -> anyhow::Error {
+    GatewayRequestError::ExternalSessionActive {
+        sid: sid.to_string(),
+        pid: holder.pid,
+        command: holder.command.clone(),
+    }
+    .into()
+}
+
+/// Check the single-writer guard for `sid` (see [`external_pi_cli_holder`]).
+fn ensure_no_external_pi_cli(cwd: &Path, sid: &str, vendor_uuid: &str) -> Result<()> {
+    match external_pi_cli_holder(cwd, sid, vendor_uuid) {
+        Some(holder) => Err(external_session_active_error(sid, &holder)),
+        None => Ok(()),
+    }
+}
+
+/// Per-session mutex around the Pi-transcript reconcile so two concurrent
+/// history reads cannot both import the same Pi-side turn (duplicate rows).
+fn pi_turn_sync_lock(cwd: &Path, sid: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let key = format!("{}/{}", cwd.join(".patele").join("chat").display(), sid);
+    let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = locks.lock().unwrap_or_else(|err| err.into_inner());
+    std::sync::Arc::clone(
+        map.entry(key)
+            .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(()))),
+    )
+}
+
+/// What [`ensure_adopted_turns`] changed, so the caller can keep `meta.json`
+/// bookkeeping (turn count / last activity / auto title) in step with turns
+/// imported from the Pi side.
+#[derive(Debug, Clone, Default)]
+pub struct PiTurnSyncReport {
+    /// How many Pi-side turns were appended to `turns.jsonl` (0 = nothing new).
+    pub imported_turns: usize,
+    /// Newest timestamp among the imported turns (if any).
+    pub latest_turn_ts: Option<chrono::DateTime<chrono::Utc>>,
+    /// First imported turn's user text (for a first-turn auto title).
+    pub first_imported_user: Option<String>,
+}
+
+/// Reconcile `<project>/.patele/chat/<sid>/turns.jsonl` with the session's Pi
+/// native transcript (`~/.pi/agent/sessions/...`), for EVERY session with one
+/// — patele-created and adopted alike.
+///
+/// Two jobs:
+///
+/// 1. **Legacy adoption / upgrade** — backfill `turns.jsonl` for an adopted Pi
+///    native session whose patele chat directory has no mirrored transcript yet
+///    (older adopted sessions such as s20 were listed/resumed with an empty
+///    turns.jsonl), upgrade a legacy text-only import created before media
+///    import existed, or recover media calls missing from an earlier live
+///    transcript. Never overwrites a transcript that contains live patele turns.
+/// 2. **Incremental Pi-side sync** — import turns appended to the Pi transcript
+///    outside patele (a user resuming the same session with
+///    `pi --resume` / `pi-bolt --session …` and typing there), so the web
+///    console shows them on its next refresh. Patele's own turns are never
+///    re-imported: [`patele_harness::execution::pi_turns_sync::unrepresented_pi_turns`]
+///    matches existing rows to transcript turns by content and submission
+///    order (see that module for the rules).
+///
+/// The whole sync is skipped when the transcript file's `(path, size, mtime)`
+/// equals the last synced fingerprint (`pi-sync.json` in the session's chat
+/// dir), so an ordinary refresh costs one `stat`.
+pub fn ensure_adopted_turns(cwd: &Path, sid: &str, meta: &mut SessionMeta) -> PiTurnSyncReport {
+    // Serialize per session: concurrent refreshes must not both append the
+    // same Pi-side turn to turns.jsonl (the append is idempotent only once the
+    // previous one is on disk).
+    let sync_lock = pi_turn_sync_lock(cwd, sid);
+    let _sync_guard = sync_lock.lock().unwrap_or_else(|err| err.into_inner());
+    let mut report = PiTurnSyncReport::default();
+    // The session was deleted while this sync waited for the lock (delete
+    // removes meta.json + the chat dir under the same lock): never write
+    // anything back for a deleted session.
+    if !patele_harness::execution::session_meta::session_meta_path(cwd, sid).exists() {
+        return report;
+    }
+    let Some(session_file) =
+        patele_harness::execution::title_sync::resolve_pi_transcript(cwd, sid, &meta.vendor_uuid)
+    else {
+        return report;
+    };
+    let Some(fingerprint) = pi_transcript_fingerprint(&session_file) else {
+        return report;
+    };
+    let chat_dir = patele_harness::execution::turns_mirror::chat_dir(cwd, sid);
+    let sync_path = chat_dir.join("pi-sync.json");
+    let turns_path = patele_harness::execution::turns_mirror::turns_jsonl_path(cwd, sid);
+    let has_turns = turns_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
+    // The legacy adoption / upgrade / media-recovery pass still owes work
+    // until its marker exists (or while the mirror itself is empty) — never
+    // let the fingerprint cache skip that.
+    let legacy_pending = !has_turns
+        || (!chat_dir.join("pi-import-v3").exists() && is_external_pi_session(cwd, sid, meta));
+    if !legacy_pending && pi_sync_state_matches(&sync_path, &session_file, &fingerprint) {
+        return report;
+    }
+    let imported = patele_harness::execution::pi_sessions::pi_session_turns(&session_file);
+    legacy_import_pi_turns(cwd, sid, meta, &imported);
+    let clean = sync_pi_turns(cwd, sid, meta, &imported, &mut report);
+    if clean {
+        write_pi_sync_state(&sync_path, &session_file, &fingerprint);
+    }
+    // Keep the session's bookkeeping in step with what the Pi side appended —
+    // whichever endpoint triggered the sync (session history, history listing
+    // or resume) persists the same meta, so a later reader sees it too.
+    let mut changed = false;
+    if report.imported_turns > 0 {
+        meta.turn_count = meta.turn_count.saturating_add(report.imported_turns as u64);
+        changed = true;
+    }
+    if let Some(latest_ts) = report.latest_turn_ts {
+        let latest = latest_ts.to_rfc3339();
+        if meta.last_active < latest {
+            meta.last_active = latest;
+            changed = true;
+        }
+    }
+    if meta.title.is_none() {
+        if let Some(user) = report.first_imported_user.as_deref() {
+            if let Some(candidate) = truncate_title(user) {
+                if apply_title(meta, candidate, TitleSource::Auto) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        if let Err(err) = write_session_meta(cwd, meta) {
+            tracing::warn!(%sid, %err, "could not persist session meta after Pi turn sync");
+        }
+    }
+    report
+}
+
+/// Advisory fingerprint of the last transcript version synced into
+/// `turns.jsonl`: `(path, size, mtime_ns)`. A torn/missing file just causes
+/// the (idempotent) sync to run again.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct PiSyncState {
+    session_file: String,
+    len: u64,
+    mtime_ns: Option<u64>,
+}
+
+fn pi_transcript_fingerprint(path: &Path) -> Option<(u64, Option<u64>)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos() as u64);
+    Some((metadata.len(), mtime_ns))
+}
+
+fn pi_sync_state_matches(
+    path: &Path,
+    session_file: &Path,
+    fingerprint: &(u64, Option<u64>),
+) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(state) = serde_json::from_str::<PiSyncState>(&raw) else {
+        return false;
+    };
+    state.session_file == session_file.to_string_lossy()
+        && state.len == fingerprint.0
+        && state.mtime_ns == fingerprint.1
+}
+
+fn write_pi_sync_state(path: &Path, session_file: &Path, fingerprint: &(u64, Option<u64>)) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let state = PiSyncState {
+        session_file: session_file.to_string_lossy().into_owned(),
+        len: fingerprint.0,
+        mtime_ns: fingerprint.1,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&state) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+/// Whether the session's Pi transcript is "external" to patele's own spawn
+/// naming: an adopted session, or a sidecar whose Pi session id is not the
+/// nominal `patele-<sid>` (a foreign transcript).
+fn is_external_pi_session(cwd: &Path, sid: &str, meta: &SessionMeta) -> bool {
+    if meta.origin == SessionOrigin::Adopted {
+        return true;
+    }
+    let pi_id = read_pi_sidecar(cwd, sid)
+        .and_then(|value| {
+            value
+                .get("sessionId")
+                .or_else(|| value.get("session_id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    !pi_id.is_empty() && pi_id != format!("patele-{sid}")
+}
+
+/// Legacy one-shot adoption / upgrade / media-recovery pass over the Pi
+/// transcript. Preserves the exact conditions the importer always had; the
+/// incremental sync below handles later Pi-side appends for every session.
+fn legacy_import_pi_turns(
+    cwd: &Path,
+    sid: &str,
+    meta: &SessionMeta,
+    imported: &[patele_harness::execution::pi_sessions::PiTranscriptTurn],
+) {
     use patele_harness::execution::pi_sessions::PiAttachmentKind;
     use patele_harness::execution::turns_mirror::AttachmentRefKind;
 
@@ -3833,30 +4121,13 @@ pub fn ensure_adopted_turns(cwd: &Path, sid: &str, meta: &SessionMeta) {
     };
     let import_only = !existing.is_empty()
         && existing.iter().enumerate().all(|(idx, record)| {
-            record.vendor == "pi" && record.turn_id == format!("{sid}-pi-import-{idx}")
+            matches!(record.vendor.as_str(), "pi" | "pi-bolt")
+                && record.turn_id == format!("{sid}-pi-import-{idx}")
         });
     let rebuild_legacy = has_existing && !marker_v2.exists() && import_only;
-    let Some(value) = read_pi_sidecar(cwd, sid) else {
-        return;
-    };
-    let pi_id = value
-        .get("sessionId")
-        .or_else(|| value.get("session_id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let external = meta.origin == SessionOrigin::Adopted || pi_id != format!("patele-{sid}");
-    if !external {
+    if !is_external_pi_session(cwd, sid, meta) {
         return;
     }
-    let Some(session_file) = value
-        .get("sessionFile")
-        .or_else(|| value.get("session_file"))
-        .and_then(|v| v.as_str())
-        .map(PathBuf::from)
-    else {
-        return;
-    };
-    let imported = patele_harness::execution::pi_sessions::pi_session_turns(&session_file);
     if has_existing && !rebuild_legacy {
         // Existing turns are authoritative. One v3 pass recovers any media
         // attachment from Pi's transcript not yet referenced by a turn (e.g.
@@ -3926,7 +4197,13 @@ pub fn ensure_adopted_turns(cwd: &Path, sid: &str, meta: &SessionMeta) {
         return;
     }
     let mut records = Vec::with_capacity(imported.len());
-    for (idx, turn) in imported.into_iter().enumerate() {
+    for (idx, turn) in imported.iter().enumerate() {
+        // A trailing turn still streaming in the CLI (user line present, the
+        // assistant line not yet) is imported by the incremental sync below /
+        // on a later refresh once its answer lands — never as an empty row.
+        if turn.assistant.trim().is_empty() {
+            continue;
+        }
         let attachments = turn
             .attachments
             .iter()
@@ -3947,10 +4224,10 @@ pub fn ensure_adopted_turns(cwd: &Path, sid: &str, meta: &SessionMeta) {
             exec_turn_id: None,
             continues_exec_turn: None,
             ts: turn.ts,
-            vendor: "pi".to_string(),
+            vendor: meta.vendor.wire_name().to_string(),
             role: meta.role.clone(),
-            user: turn.user,
-            assistant: turn.assistant,
+            user: turn.user.clone(),
+            assistant: turn.assistant.clone(),
             conclusion: None,
             usage: serde_json::Value::Null,
             status: None,
@@ -3962,10 +4239,26 @@ pub fn ensure_adopted_turns(cwd: &Path, sid: &str, meta: &SessionMeta) {
         });
     }
     if rebuild_legacy {
-        if let Err(err) = patele_harness::execution::turns_mirror::replace_turns(cwd, sid, &records)
-        {
-            tracing::warn!(%sid, %err, "could not upgrade imported Pi transcript");
-            return;
+        // Re-check right before the destructive replace: if a live turn landed
+        // rows meanwhile (a session that resumed while this upgrade ran), the
+        // existing transcript is no longer import-only — keep it and let the
+        // incremental sync below import whatever is missing.
+        let still_import_only = patele_harness::execution::turns_mirror::read_all_turns(cwd, sid)
+            .map(|rows| {
+                !rows.is_empty()
+                    && rows.iter().enumerate().all(|(idx, record)| {
+                        matches!(record.vendor.as_str(), "pi" | "pi-bolt")
+                            && record.turn_id == format!("{sid}-pi-import-{idx}")
+                    })
+            })
+            .unwrap_or(false);
+        if still_import_only {
+            if let Err(err) =
+                patele_harness::execution::turns_mirror::replace_turns(cwd, sid, &records)
+            {
+                tracing::warn!(%sid, %err, "could not upgrade imported Pi transcript");
+                return;
+            }
         }
     } else {
         for record in &records {
@@ -3979,6 +4272,102 @@ pub fn ensure_adopted_turns(cwd: &Path, sid: &str, meta: &SessionMeta) {
     if let Err(err) = write_pi_import_marker(cwd, sid) {
         tracing::warn!(%sid, %err, "could not write Pi import marker");
     }
+}
+
+/// Append the Pi-side turns not yet represented in `turns.jsonl`. Returns
+/// `false` when an append failed (the caller then leaves the sync fingerprint
+/// untouched so the next refresh retries).
+fn sync_pi_turns(
+    cwd: &Path,
+    sid: &str,
+    meta: &SessionMeta,
+    imported: &[patele_harness::execution::pi_sessions::PiTranscriptTurn],
+    report: &mut PiTurnSyncReport,
+) -> bool {
+    use patele_harness::execution::turns_mirror::{append_turn, read_all_turns, TurnRecord};
+
+    if imported.is_empty() {
+        return true;
+    }
+    let Ok(rows) = read_all_turns(cwd, sid) else {
+        return false;
+    };
+    let missing = patele_harness::execution::pi_turns_sync::unrepresented_pi_turns(&rows, imported);
+    if missing.is_empty() {
+        return true;
+    }
+    let mut existing_ids: HashSet<String> = rows.iter().map(|row| row.turn_id.clone()).collect();
+    let mut clean = true;
+    for index in missing {
+        let turn = &imported[index];
+        // A CLI turn still streaming (its user line written, the assistant line
+        // not yet) would import as an empty-answer row that a later sync could
+        // never upgrade (the paired row would already cover the turn). Wait
+        // for the assistant side; the next sync imports the complete turn once.
+        if turn.assistant.trim().is_empty() {
+            continue;
+        }
+        let mut turn_id = format!("{sid}-pi-import-{index}");
+        if existing_ids.contains(&turn_id) {
+            turn_id = format!("{sid}-pi-import-{index}-{}", turn.ts.timestamp_millis());
+        }
+        let attachments = turn
+            .attachments
+            .iter()
+            .filter_map(|attachment| {
+                let materialized = materialize_pi_attachment(cwd, attachment);
+                if materialized.is_none() {
+                    tracing::warn!(
+                        %sid,
+                        name = %attachment.name,
+                        "could not materialize Pi-side imported attachment"
+                    );
+                }
+                materialized
+            })
+            .collect::<Vec<_>>();
+        let record = TurnRecord {
+            turn_id: turn_id.clone(),
+            exec_turn_id: None,
+            continues_exec_turn: None,
+            ts: turn.ts,
+            vendor: meta.vendor.wire_name().to_string(),
+            role: meta.role.clone(),
+            user: turn.user.clone(),
+            assistant: turn.assistant.clone(),
+            conclusion: None,
+            usage: serde_json::Value::Null,
+            status: None,
+            tool_calls: Vec::new(),
+            attachments,
+            outcome: None,
+            error_kind: None,
+            error: None,
+        };
+        match append_turn(cwd, sid, &record) {
+            Ok(_) => {
+                existing_ids.insert(turn_id);
+                report.imported_turns += 1;
+                report.latest_turn_ts = Some(
+                    report
+                        .latest_turn_ts
+                        .map_or(turn.ts, |latest| latest.max(turn.ts)),
+                );
+                if report.first_imported_user.is_none() && !turn.user.trim().is_empty() {
+                    report.first_imported_user = Some(turn.user.clone());
+                }
+            }
+            Err(err) => {
+                clean = false;
+                tracing::warn!(
+                    %sid,
+                    %err,
+                    "could not append a Pi-side turn to turns.jsonl"
+                );
+            }
+        }
+    }
+    clean
 }
 
 fn deleted_pi_sessions_path(cwd: &Path) -> PathBuf {
@@ -4071,6 +4460,7 @@ impl Gateway {
             next_sid_path: None,
             next_generation_path: None,
             next_scheduled_path: None,
+            next_cron_path: None,
             restore_pending: Vec::new(),
             detached: BTreeMap::new(),
             post_mortem_pending: Vec::new(),
@@ -4096,6 +4486,9 @@ impl Gateway {
             scheduled_items: BTreeMap::new(),
             scheduled_firing: HashSet::new(),
             scheduled_notify: Arc::new(tokio::sync::Notify::new()),
+            cron_tasks: BTreeMap::new(),
+            cron_firing: HashSet::new(),
+            next_cron: 0,
             event_sink: None,
             events_broadcast,
             event_delivery_closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -4278,6 +4671,7 @@ impl Gateway {
                 .join("scheduled")
                 .join("next-scheduled-id"),
         );
+        self.next_cron_path = Some(root.join("state").join("scheduled").join("next-cron-id"));
         self.load_state()?;
         self.load_scheduled_state();
         Ok(())
@@ -4309,6 +4703,9 @@ impl Gateway {
                 meta.sid
             );
         }
+        // Single-writer guard: an external `pi`/`pi-bolt` CLI process holding
+        // this transcript is the one writing it; a second body would fork it.
+        ensure_no_external_pi_cli(&cwd, &meta.sid, &meta.vendor_uuid)?;
         // One sid, one body (2026-08-19): never plan a second body while the
         // sid's recorded body is provably alive. Every rebuild path funnels
         // through here, so the rule is drawn once — a body that outlived the
@@ -6247,7 +6644,7 @@ impl Gateway {
         // Commands parse on the raw text; attachments don't apply to them.
         if text.split_whitespace().next() == Some("/inbox") && !attachments.is_empty() {
             return Err(anyhow!(
-                "/inbox scheduled messages do not support files or skills"
+                "/inbox scheduled messages do not support files or attachments"
             ));
         }
         if let Some(reply) = self.preset_next_session(&chat, text)? {
@@ -7666,6 +8063,16 @@ impl Gateway {
             },
         );
         if let Err(err) = created {
+            // A slug already registered for another directory is refused by
+            // `create_project`; the in-memory roster check above only covers
+            // projects this process loaded, so surface the same refusal here.
+            if let Some(taken) = err.downcast_ref::<patele_core::ProjectSlugTaken>() {
+                return Err(anyhow!(
+                    "project already exists: {} (registered at {})",
+                    taken.slug,
+                    taken.path.display()
+                ));
+            }
             // One directory is one project (#239): a directory this chat can
             // already see is where it wanted to work, so switch there; another
             // owner's reads like any refusal and names nothing.
@@ -7947,14 +8354,49 @@ impl Gateway {
         // v0.8.24 A-U3 — an explicit composer choice beats the role's
         // `model:` frontmatter; effort has no role-level default.
         let tuning = tuning.normalized();
-        let model_id = tuning.model.or_else(|| {
-            // Pi owns a vendor-specific `pi.model` frontmatter key. Passing
-            // the generic role model through SpawnCtx would make it look like
-            // an explicit caller choice and incorrectly outrank that key.
-            (vendor != AgentVendor::Pi)
-                .then(|| role_model_id(role_detail.as_ref()))
-                .flatten()
-        });
+        let role_generic_model = role_model_id(role_detail.as_ref());
+        let role_has_pi_model = role_detail
+            .as_ref()
+            .and_then(|detail| detail.frontmatter.get("pi"))
+            .and_then(|pi| pi.get("model"))
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty());
+        let role_has_model = role_has_pi_model
+            || role_generic_model
+                .as_deref()
+                .is_some_and(|m| m.contains('/'));
+        let model_id = tuning
+            .model
+            .or_else(|| {
+                // Pi owns a vendor-specific `pi.model` frontmatter key. Passing
+                // the generic role model through SpawnCtx would make it look like
+                // an explicit caller choice and incorrectly outrank that key.
+                (vendor != AgentVendor::Pi)
+                    .then(|| role_generic_model.clone())
+                    .flatten()
+            })
+            .or_else(|| {
+                // A new web session with no explicit / role model keeps the
+                // model last switched in the web console. (With no web pick,
+                // Pi itself resolves its own settings.json default.)
+                if role_has_model || reply_to.channel != "web" {
+                    None
+                } else {
+                    // The web session's owner tag: `user:web-api` for the admin
+                    // pool, `user:<tenant>` for a tenant (mirrors
+                    // `Identity::owner_tag`), so one caller's pick never moves
+                    // another caller's default.
+                    let owner_tag = format!("user:{}", reply_to.chat_id);
+                    self.project_paths.as_ref().and_then(|paths| {
+                        patele_harness::model_catalog::load_web_default_model_in(
+                            &paths.root,
+                            &owner_tag,
+                            vendor.wire_name(),
+                        )
+                    })
+                }
+            });
         let effort = tuning.effort;
         let mode = tuning.mode;
         self.next_session += 1;
@@ -8112,10 +8554,8 @@ impl Gateway {
         trigger: Option<&str>,
     ) -> SessionMeta {
         let now = chrono::Utc::now().to_rfc3339();
-        let (role_sha, skills_sha) = (
-            patele_harness::execution::experience::role_fingerprint(&plan.cwd, &plan.role),
-            patele_harness::execution::experience::skills_fingerprint(&plan.cwd),
-        );
+        let role_sha =
+            patele_harness::execution::experience::role_fingerprint(&plan.cwd, &plan.role);
         let trigger = trigger.map(str::to_string).unwrap_or_else(|| {
             let channel = plan.reply_to.channel.as_str();
             if channel == "web" || channel == "user" {
@@ -8153,12 +8593,12 @@ impl Gateway {
             origin: SessionOrigin::Patele,
             title: None,
             title_source: None,
+            title_updated_at: None,
             tool_face: plan.tool_face.clone(),
             turn_count: 0,
             cost_usd: None,
             tokens_total: None,
             role_sha,
-            skills_sha,
             trigger: Some(trigger),
             parent_sid: plan.parent_sid.clone(),
             spawned_by_role: plan.spawned_by_role.clone(),
@@ -8498,7 +8938,6 @@ impl Gateway {
             meta.model_pinned_generation = Some(generation);
             meta.role_sha =
                 patele_harness::execution::experience::role_fingerprint(&meta_dir, &meta_role);
-            meta.skills_sha = patele_harness::execution::experience::skills_fingerprint(&meta_dir);
             meta.last_active = chrono::Utc::now().to_rfc3339();
             let _ = self.persist_session_meta(&meta_dir, &meta);
         }
@@ -8649,14 +9088,13 @@ impl Gateway {
             .map(|paths| paths.progress_jsonl(&session.project));
         let mirror_paths = self.project_paths.clone();
         let progress_projection = self.progress_projection.clone();
-        // v0.9 T5 — spawn-time fingerprints for experience.jsonl (do NOT re-read
-        // meta.json per turn). Missing meta → None digests.
-        let (pump_role_sha, pump_skills_sha) = self
+        // v0.9 T5 — spawn-time fingerprint for experience.jsonl (do NOT re-read
+        // meta.json per turn). Missing meta → None digest.
+        let pump_role_sha = self
             .session_catalog
             .get(&session.id)
-            .map(|entry| entry.meta)
-            .map(|m| (m.role_sha, m.skills_sha))
-            .unwrap_or((None, None));
+            .map(|entry| entry.meta.role_sha)
+            .unwrap_or(None);
         let session_catalog = Arc::clone(&self.session_catalog);
         let session_id = session.id.clone();
         let pump_key = session_id.clone();
@@ -9021,6 +9459,35 @@ impl Gateway {
                         if let Ok(mut last) = session.last_event_at.lock() {
                             *last = Some(Instant::now());
                         }
+                        // Streaming assistant text delta: a web-only,
+                        // display-only frame. It never touches turns.jsonl,
+                        // IM, delegation or status accounting — just the live
+                        // SSE fan-out (which keeps it out of the replay ring).
+                        if let ThreadEvent::ItemUpdated { item } = &evt {
+                            if let ThreadItemDetails::AgentMessage(delta) = &item.details {
+                                if !delta.is_empty() {
+                                    let target = pump_target(&session);
+                                    let delta_event = GatewayEvent {
+                                        interim: false,
+                                        id: String::new(),
+                                        channel: target.channel,
+                                        chat_id: target.chat_id,
+                                        thread_ts: target.thread,
+                                        content: delta.clone(),
+                                        kind: GatewayEventKind::Delta,
+                                        attachments: Vec::new(),
+                                        options: Vec::new(),
+                                        status: None,
+                                        sid: Some(session_id.clone()),
+                                        slug: Some(session.project.clone()),
+                                    };
+                                    if !tx.send_broadcast_only(delta_event) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         // A queued adapter submission starts only after its
                         // predecessor completes. The submit call cannot stamp
                         // that future boundary, so canonical TurnStarted is the
@@ -9318,7 +9785,6 @@ impl Gateway {
                                         cost_usd,
                                         duration_ms,
                                         role_sha: pump_role_sha.clone(),
-                                        skills_sha: pump_skills_sha.clone(),
                                         signals: patele_harness::execution::experience::TurnSignals {
                                             tool_calls,
                                             steered,
@@ -10792,6 +11258,42 @@ impl Gateway {
             tracing::warn!(error = %err, "failed to repair scheduled-message counter");
         }
         self.gc_failed_scheduled(chrono::Utc::now());
+        self.load_cron_state();
+    }
+
+    fn load_cron_state(&mut self) {
+        if let Some(path) = self.next_cron_path.as_ref() {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                if let Ok(next) = raw.trim().parse::<u64>() {
+                    self.next_cron = next;
+                }
+            }
+        }
+        self.cron_tasks.clear();
+        for (project_dir, task) in crate::cron::scan_cron(&self.projects) {
+            if let Some(number) = task
+                .id
+                .strip_prefix('t')
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                self.next_cron = self.next_cron.max(number);
+            }
+            self.cron_tasks
+                .insert(task.id.clone(), CronEntry { project_dir, task });
+        }
+        if let Err(err) = self.persist_next_cron() {
+            tracing::warn!(error = %err, "failed to repair cron-task counter");
+        }
+    }
+
+    fn persist_next_cron(&self) -> Result<()> {
+        let Some(path) = self.next_cron_path.as_ref() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        atomic_write_durable(path, self.next_cron.to_string().as_bytes())
     }
 
     fn persist_next_scheduled(&self) -> Result<()> {
@@ -10970,6 +11472,654 @@ impl Gateway {
         Ok(item)
     }
 
+    /// Edit the text and/or fire time of a PENDING scheduled row. The id,
+    /// creation metadata and owner are kept; the row is persisted atomically
+    /// and the scheduler is woken so an earlier (or later) time takes effect
+    /// immediately. Failed rows are not editable (dismiss and reschedule).
+    pub fn update_scheduled_message(
+        &mut self,
+        sid: &str,
+        id: &str,
+        text: Option<String>,
+        send_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<crate::scheduled::ScheduledItem> {
+        let entry = self
+            .scheduled_items
+            .get(id)
+            .filter(|entry| entry.item.sid == sid)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown scheduled message: {id}"))?;
+        if entry.item.status != crate::scheduled::ScheduledStatus::Pending {
+            anyhow::bail!("only pending scheduled messages can be edited");
+        }
+        let mut updated = entry.item.clone();
+        if let Some(text) = text {
+            if text.trim().is_empty() {
+                anyhow::bail!("scheduled message text cannot be empty");
+            }
+            updated.text = text;
+        }
+        if let Some(send_at) = send_at {
+            let now = chrono::Utc::now();
+            if send_at <= now {
+                anyhow::bail!("scheduled time must be in the future");
+            }
+            if send_at.signed_duration_since(now) > crate::scheduled::MAX_HORIZON {
+                anyhow::bail!("scheduled time must be within 7 days");
+            }
+            updated.send_at = send_at;
+        }
+        self.scheduled_items.insert(
+            id.to_string(),
+            ScheduledEntry {
+                project_dir: entry.project_dir.clone(),
+                item: updated.clone(),
+            },
+        );
+        if let Err(err) = self.persist_scheduled_sid(&entry.project_dir, sid) {
+            self.scheduled_items.insert(id.to_string(), entry);
+            return Err(err);
+        }
+        self.emit_scheduled_changed(&updated);
+        self.scheduled_notify.notify_one();
+        Ok(updated)
+    }
+
+    fn persist_cron_sid(&self, project_dir: &Path, sid: &str) -> Result<()> {
+        let mut tasks = self
+            .cron_tasks
+            .values()
+            .filter(|entry| entry.task.sid == sid)
+            .map(|entry| entry.task.clone())
+            .collect::<Vec<_>>();
+        tasks.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        crate::cron::write_cron(project_dir, sid, &tasks)
+    }
+
+    /// Persist deferred new-session tasks for one project.
+    fn persist_cron_pending(&self, project_dir: &Path) -> Result<()> {
+        let mut tasks = self
+            .cron_tasks
+            .values()
+            .filter(|entry| entry.task.sid.is_empty() && entry.project_dir.as_path() == project_dir)
+            .map(|entry| entry.task.clone())
+            .collect::<Vec<_>>();
+        tasks.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        crate::cron::write_pending_cron(project_dir, &tasks)
+    }
+
+    /// Persist the proper scope for one task's sid (empty = project pending).
+    fn persist_cron_scope(&self, project_dir: &Path, sid: &str) -> Result<()> {
+        if sid.is_empty() {
+            self.persist_cron_pending(project_dir)
+        } else {
+            self.persist_cron_sid(project_dir, sid)
+        }
+    }
+
+    /// Project root dir for a slug (loaded projects only).
+    pub fn cron_project_dir(&self, project: &str) -> Option<PathBuf> {
+        self.projects.get(project).cloned()
+    }
+
+    fn emit_cron_changed(&self, task: &crate::cron::CronTask) {
+        let _ = self.events_broadcast.send(GatewayEvent {
+            interim: false,
+            id: format!("scheduled-changed-cron-{}-{}", task.sid, task.id),
+            channel: "web".to_string(),
+            chat_id: "web-api".to_string(),
+            thread_ts: None,
+            content: String::new(),
+            kind: GatewayEventKind::ScheduledChanged,
+            attachments: Vec::new(),
+            options: Vec::new(),
+            status: None,
+            sid: Some(task.sid.clone()),
+            slug: Some(task.project.clone()),
+        });
+    }
+
+    /// Every cron task across all sessions (newest first) for the schedule
+    /// task page's global history list.
+    pub fn cron_tasks_all(&self) -> Vec<crate::cron::CronTask> {
+        let mut tasks: Vec<crate::cron::CronTask> = self
+            .cron_tasks
+            .values()
+            .map(|entry| entry.task.clone())
+            .collect();
+        tasks.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        tasks
+    }
+
+    /// Session ids with a FUTURE scheduled occurrence: pending one-shot
+    /// scheduled rows plus enabled cron tasks (the sidebar badge count).
+    pub fn scheduled_active_sids(&self) -> Vec<String> {
+        let mut sids: Vec<String> = self
+            .scheduled_items
+            .values()
+            .filter(|entry| {
+                entry.item.status == crate::scheduled::ScheduledStatus::Pending
+                    && entry.item.send_at > chrono::Utc::now()
+            })
+            .map(|entry| entry.item.sid.clone())
+            .chain(
+                self.cron_tasks
+                    .values()
+                    .filter(|entry| entry.task.enabled && !entry.task.sid.is_empty())
+                    .map(|entry| entry.task.sid.clone()),
+            )
+            .collect();
+        sids.sort();
+        sids.dedup();
+        sids
+    }
+
+    /// Every session id that currently has at least one cron task (any state).
+    pub fn cron_sids(&self) -> Vec<String> {
+        let mut sids: Vec<String> = self
+            .cron_tasks
+            .values()
+            .map(|entry| entry.task.sid.clone())
+            .filter(|sid| !sid.is_empty())
+            .collect();
+        sids.sort();
+        sids.dedup();
+        sids
+    }
+
+    /// List one session's cron tasks.
+    pub fn cron_tasks_for_sid(&mut self, sid: &str) -> Result<Vec<crate::cron::CronTask>> {
+        self.scheduled_target(sid)?;
+        let mut tasks = self
+            .cron_tasks
+            .values()
+            .filter(|entry| entry.task.sid == sid)
+            .map(|entry| entry.task.clone())
+            .collect::<Vec<_>>();
+        tasks.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(tasks)
+    }
+
+    /// Create a recurring cron task on `sid`. The expression is validated with
+    /// the standard 5-field parser (or `@macro`); the task is persisted next to
+    /// the session and wakes the scheduler.
+    pub fn create_cron_task(
+        &mut self,
+        sid: &str,
+        text: String,
+        cron_expr: String,
+        created_by: String,
+    ) -> Result<crate::cron::CronTask> {
+        if text.trim().is_empty() {
+            anyhow::bail!("scheduled message text cannot be empty");
+        }
+        let cron_expr = cron_expr.trim().to_string();
+        crate::cron::parse_cron(&cron_expr).map_err(|err| anyhow!(err))?;
+        let (project, project_dir) = self.scheduled_target(sid)?;
+        let count = self
+            .cron_tasks
+            .values()
+            .filter(|entry| entry.task.sid == sid)
+            .count();
+        if count >= crate::cron::MAX_CRON_PER_SID {
+            anyhow::bail!(
+                "session {sid} already has {count} cron tasks (limit {})",
+                crate::cron::MAX_CRON_PER_SID
+            );
+        }
+        self.next_cron += 1;
+        self.persist_next_cron()?;
+        let task = crate::cron::CronTask {
+            id: format!("t{}", self.next_cron),
+            sid: sid.to_string(),
+            project,
+            text,
+            cron: cron_expr,
+            enabled: true,
+            created_at: chrono::Utc::now(),
+            created_by: Some(created_by),
+            last_run_at: None,
+            last_error: None,
+            reply_channel: None,
+            reply_chat_id: None,
+            spawn: None,
+        };
+        self.cron_tasks.insert(
+            task.id.clone(),
+            CronEntry {
+                project_dir: project_dir.clone(),
+                task: task.clone(),
+            },
+        );
+        if let Err(err) = self.persist_cron_sid(&project_dir, sid) {
+            self.cron_tasks.remove(&task.id);
+            return Err(err);
+        }
+        self.emit_cron_changed(&task);
+        self.scheduled_notify.notify_one();
+        Ok(task)
+    }
+
+    /// Create a recurring cron task targeting a NEW session in `project`.
+    /// The session is NOT created now — `sid` stays empty and the first due
+    /// run lazily creates it via the normal web create path.
+    pub fn create_deferred_cron_task(
+        &mut self,
+        project: String,
+        text: String,
+        cron_expr: String,
+        created_by: String,
+        spawn: crate::cron::CronSpawnSpec,
+    ) -> Result<crate::cron::CronTask> {
+        if text.trim().is_empty() {
+            anyhow::bail!("scheduled message text cannot be empty");
+        }
+        let cron_expr = cron_expr.trim().to_string();
+        crate::cron::parse_cron(&cron_expr).map_err(|err| anyhow!(err))?;
+        self.ensure_project_loaded(&project);
+        let project_dir = self
+            .projects
+            .get(&project)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown project: {project}"))?;
+        let count = self
+            .cron_tasks
+            .values()
+            .filter(|entry| entry.task.sid.is_empty() && entry.task.project == project)
+            .count();
+        if count >= crate::cron::MAX_CRON_PER_SID {
+            anyhow::bail!(
+                "project {project} already has {count} pending cron tasks (limit {})",
+                crate::cron::MAX_CRON_PER_SID
+            );
+        }
+        self.next_cron += 1;
+        self.persist_next_cron()?;
+        let task = crate::cron::CronTask {
+            id: format!("t{}", self.next_cron),
+            sid: String::new(),
+            project,
+            text,
+            cron: cron_expr,
+            enabled: true,
+            created_at: chrono::Utc::now(),
+            created_by: Some(created_by),
+            last_run_at: None,
+            last_error: None,
+            reply_channel: None,
+            reply_chat_id: None,
+            spawn: Some(spawn),
+        };
+        self.cron_tasks.insert(
+            task.id.clone(),
+            CronEntry {
+                project_dir: project_dir.clone(),
+                task: task.clone(),
+            },
+        );
+        if let Err(err) = self.persist_cron_pending(&project_dir) {
+            self.cron_tasks.remove(&task.id);
+            return Err(err);
+        }
+        self.emit_cron_changed(&task);
+        self.scheduled_notify.notify_one();
+        Ok(task)
+    }
+
+    /// Shared edit logic for session-bound and deferred cron tasks.
+    fn apply_cron_task_edit(
+        entry: &CronEntry,
+        text: Option<String>,
+        cron_expr: Option<String>,
+        enabled: Option<bool>,
+    ) -> Result<crate::cron::CronTask> {
+        let mut updated = entry.task.clone();
+        if let Some(text) = text {
+            if text.trim().is_empty() {
+                anyhow::bail!("scheduled message text cannot be empty");
+            }
+            updated.text = text;
+        }
+        if let Some(cron_expr) = cron_expr {
+            let cron_expr = cron_expr.trim().to_string();
+            crate::cron::parse_cron(&cron_expr).map_err(|err| anyhow!(err))?;
+            if updated.cron != cron_expr {
+                updated.cron = cron_expr;
+                updated.last_run_at = Some(chrono::Utc::now());
+            }
+        }
+        if let Some(enabled) = enabled {
+            if enabled && !updated.enabled && updated.last_run_at.is_none() {
+                updated.last_run_at = Some(chrono::Utc::now());
+            }
+            if enabled && !entry.task.enabled && updated.last_run_at.is_none() {
+                updated.last_run_at = Some(chrono::Utc::now());
+            }
+            updated.enabled = enabled;
+            if enabled {
+                updated.last_error = None;
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Edit a cron task's text/expression/enabled flag. Re-enabling or changing
+    /// the expression resets the schedule cursor to now (no catch-up burst).
+    pub fn update_cron_task(
+        &mut self,
+        sid: &str,
+        id: &str,
+        text: Option<String>,
+        cron_expr: Option<String>,
+        enabled: Option<bool>,
+    ) -> Result<crate::cron::CronTask> {
+        let entry = self
+            .cron_tasks
+            .get(id)
+            .filter(|entry| !sid.is_empty() && entry.task.sid == sid)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown cron task: {id}"))?;
+        let updated = Self::apply_cron_task_edit(&entry, text, cron_expr, enabled)?;
+        self.cron_tasks.insert(
+            id.to_string(),
+            CronEntry {
+                project_dir: entry.project_dir.clone(),
+                task: updated.clone(),
+            },
+        );
+        if let Err(err) = self.persist_cron_scope(&entry.project_dir, sid) {
+            self.cron_tasks.insert(id.to_string(), entry);
+            return Err(err);
+        }
+        self.emit_cron_changed(&updated);
+        self.scheduled_notify.notify_one();
+        Ok(updated)
+    }
+
+    /// Edit a deferred new-session cron task scoped to `project`.
+    pub fn update_cron_task_for_project(
+        &mut self,
+        project: &str,
+        id: &str,
+        text: Option<String>,
+        cron_expr: Option<String>,
+        enabled: Option<bool>,
+    ) -> Result<crate::cron::CronTask> {
+        let entry = self
+            .cron_tasks
+            .get(id)
+            .filter(|entry| entry.task.sid.is_empty() && entry.task.project == project)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown cron task: {id}"))?;
+        let updated = Self::apply_cron_task_edit(&entry, text, cron_expr, enabled)?;
+        self.cron_tasks.insert(
+            id.to_string(),
+            CronEntry {
+                project_dir: entry.project_dir.clone(),
+                task: updated.clone(),
+            },
+        );
+        if let Err(err) = self.persist_cron_scope(&entry.project_dir, "") {
+            self.cron_tasks.insert(id.to_string(), entry);
+            return Err(err);
+        }
+        self.emit_cron_changed(&updated);
+        self.scheduled_notify.notify_one();
+        Ok(updated)
+    }
+
+    /// Delete a cron task.
+    pub fn delete_cron_task(&mut self, sid: &str, id: &str) -> Result<crate::cron::CronTask> {
+        let entry = self
+            .cron_tasks
+            .get(id)
+            .filter(|entry| !sid.is_empty() && entry.task.sid == sid)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown cron task: {id}"))?;
+        self.cron_tasks.remove(id);
+        if let Err(err) = self.persist_cron_scope(&entry.project_dir, sid) {
+            self.cron_tasks.insert(id.to_string(), entry);
+            return Err(err);
+        }
+        self.emit_cron_changed(&entry.task);
+        self.scheduled_notify.notify_one();
+        Ok(entry.task)
+    }
+
+    /// Delete a deferred new-session cron task scoped to `project`.
+    pub fn delete_project_cron_task(
+        &mut self,
+        project: &str,
+        id: &str,
+    ) -> Result<crate::cron::CronTask> {
+        let entry = self
+            .cron_tasks
+            .get(id)
+            .filter(|entry| entry.task.sid.is_empty() && entry.task.project == project)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown cron task: {id}"))?;
+        self.cron_tasks.remove(id);
+        if let Err(err) = self.persist_cron_scope(&entry.project_dir, "") {
+            self.cron_tasks.insert(id.to_string(), entry);
+            return Err(err);
+        }
+        self.emit_cron_changed(&entry.task);
+        self.scheduled_notify.notify_one();
+        Ok(entry.task)
+    }
+
+    /// Earliest owed cron fire time across enabled tasks (UTC).
+    fn next_cron_at(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.cron_tasks
+            .values()
+            .filter(|entry| entry.task.enabled && !self.cron_firing.contains(&entry.task.id))
+            .filter_map(|entry| entry.task.due_at())
+            .filter(|due| *due <= now)
+            .min()
+            .or_else(|| {
+                // Nothing due right now: return the earliest FUTURE occurrence
+                // so the scheduler sleeps exactly until then.
+                self.cron_tasks
+                    .values()
+                    .filter(|entry| entry.task.enabled)
+                    .filter_map(|entry| entry.task.next_run_after(now))
+                    .min()
+            })
+    }
+
+    /// Fire every cron task whose owed occurrence is due now, without holding
+    /// the gateway lock across a cold resume / vendor handshake (same lock-drop
+    /// contract as one-shot scheduled messages).
+    async fn fire_due_cron_tasks_shared(gateway: Arc<tokio::sync::Mutex<Self>>) {
+        let due: Vec<CronEntry> = {
+            let mut guard = gateway.lock().await;
+            let now = chrono::Utc::now();
+            let mut due = guard
+                .cron_tasks
+                .values()
+                .filter(|entry| {
+                    entry.task.enabled
+                        && !guard.cron_firing.contains(&entry.task.id)
+                        && entry.task.due_at().is_some_and(|at| at <= now)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            due.sort_by(|a, b| {
+                a.task
+                    .due_at()
+                    .cmp(&b.task.due_at())
+                    .then_with(|| a.task.id.cmp(&b.task.id))
+            });
+            for entry in &due {
+                guard.cron_firing.insert(entry.task.id.clone());
+            }
+            due
+        };
+        for entry in due {
+            let fire_at = chrono::Utc::now();
+            let reply_chat = match (&entry.task.reply_channel, &entry.task.reply_chat_id) {
+                (Some(channel), Some(chat_id)) => Some(ChatKey::new(channel, chat_id, chat_id)),
+                _ => None,
+            };
+            let mut submit_sid = entry.task.sid.clone();
+            let mut deferred_error: Option<String> = None;
+            if submit_sid.is_empty() {
+                // Deferred new-session task: create the session NOW (outside the
+                // gateway lock via the shared network path) and bind the task.
+                let spec = entry.task.spawn.clone().unwrap_or_default();
+                let vendor = patele_harness::adapter::AgentVendor::parse_wire(&spec.vendor)
+                    .unwrap_or_else(patele_harness::default_vendor);
+                let owner_id = entry
+                    .task
+                    .created_by
+                    .as_deref()
+                    .and_then(|raw| raw.strip_prefix("user:"))
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or("web-api")
+                    .to_string();
+                let tuning = SpawnTuning {
+                    model: spec.model.clone(),
+                    effort: spec.effort.clone(),
+                    mode: None,
+                };
+                let created = crate::supervise::contain_panic(
+                    "cron create session",
+                    &entry.task.id,
+                    Gateway::create_session_api_tuned_shared(
+                        Arc::clone(&gateway),
+                        entry.task.project.clone(),
+                        String::new(),
+                        vendor,
+                        PermissionMode::Skip,
+                        SessionProtocol::StreamJson,
+                        owner_id,
+                        tuning,
+                        GatewayDeadline::start(),
+                    ),
+                )
+                .await;
+                match created {
+                    Some(Ok(outcome)) => {
+                        submit_sid = outcome.sid.clone();
+                        let mut guard = gateway.lock().await;
+                        if let Some(current) = guard.cron_tasks.get(&entry.task.id).cloned() {
+                            let mut updated = current.task.clone();
+                            updated.sid = submit_sid.clone();
+                            updated.spawn = None;
+                            guard.cron_tasks.insert(
+                                entry.task.id.clone(),
+                                CronEntry {
+                                    project_dir: current.project_dir.clone(),
+                                    task: updated.clone(),
+                                },
+                            );
+                            if let Err(err) =
+                                guard.persist_cron_sid(&current.project_dir, &submit_sid)
+                            {
+                                tracing::warn!(
+                                    id = %entry.task.id,
+                                    error = %err,
+                                    "persist bound cron task failed"
+                                );
+                            }
+                            if let Err(err) = guard.persist_cron_pending(&current.project_dir) {
+                                tracing::warn!(
+                                    id = %entry.task.id,
+                                    error = %err,
+                                    "rewrite cron pending queue failed"
+                                );
+                            }
+                            guard.emit_cron_changed(&updated);
+                        }
+                    }
+                    Some(Err(err)) => deferred_error = Some(format!("{err:#}")),
+                    None => {
+                        deferred_error =
+                            Some("panicked while creating scheduled session".to_string())
+                    }
+                }
+            }
+            let result: Option<Result<(), anyhow::Error>> = if let Some(message) = deferred_error {
+                Some(Err(anyhow::anyhow!(message)))
+            } else if submit_sid.is_empty() {
+                Some(Err(anyhow::anyhow!("scheduled task has no target session")))
+            } else {
+                crate::supervise::contain_panic(
+                    "cron scheduler",
+                    &entry.task.id,
+                    Gateway::submit_to_sid_shared_core(
+                        Arc::clone(&gateway),
+                        &submit_sid,
+                        entry.task.text.clone(),
+                        TurnIntent::from_origin(TurnOrigin::User),
+                        None,
+                        true,
+                        reply_chat,
+                        GatewayDeadline::start(),
+                    ),
+                )
+                .await
+                .map(|result| result.map(|_| ()))
+            };
+            let mut guard = gateway.lock().await;
+            guard.cron_firing.remove(&entry.task.id);
+            if let Some(current) = guard.cron_tasks.get(&entry.task.id).cloned() {
+                let mut updated = current.task.clone();
+                updated.last_run_at = Some(fire_at);
+                updated.last_error = match result {
+                    Some(Ok(())) => None,
+                    Some(Err(err)) => Some(format!("{err:#}")),
+                    None => Some("panicked while firing".to_string()),
+                };
+                guard.cron_tasks.insert(
+                    entry.task.id.clone(),
+                    CronEntry {
+                        project_dir: current.project_dir,
+                        task: updated.clone(),
+                    },
+                );
+                let sid = updated.sid.clone();
+                if let Err(err) = guard.persist_cron_scope(&entry.project_dir, &sid) {
+                    tracing::warn!(id = %entry.task.id, error = %err, "persist cron run failed");
+                }
+                guard.emit_cron_changed(&updated);
+            }
+        }
+    }
+
+    /// Drop in-memory scheduled/cron rows belonging to a deleted session.
+    fn forget_session_tasks(&mut self, sid: &str) {
+        self.scheduled_items
+            .retain(|_, entry| entry.item.sid != sid);
+        self.scheduled_firing.retain(|id| {
+            self.scheduled_items
+                .get(id)
+                .is_some_and(|entry| entry.item.sid != sid)
+        });
+        self.cron_tasks.retain(|_, entry| entry.task.sid != sid);
+        self.cron_firing
+            .retain(|id| self.cron_tasks.contains_key(id));
+    }
+
     /// Cancel/dismiss one pending or failed row. The sid is part of the REST
     /// resource address and prevents a globally-valid id being cancelled under
     /// another session path.
@@ -11072,6 +12222,75 @@ impl Gateway {
             .min()
     }
 
+    /// The runtime scheduler fire path: collect due rows under the gateway
+    /// lock, then release it for EACH delivery. A due row that targets a
+    /// released/stopped session cold-resumes it — a vendor spawn can take
+    /// seconds and its bridge calls `/mcp` during startup, so holding the
+    /// gateway mutex across it deadlocked the handshake until the 90s timeout
+    /// (the scheduled message then failed with "Pi RPC 握手超时").
+    async fn fire_due_scheduled_shared(gateway: Arc<tokio::sync::Mutex<Self>>) {
+        let due: Vec<ScheduledEntry> = {
+            let mut guard = gateway.lock().await;
+            let now = chrono::Utc::now();
+            guard.gc_failed_scheduled(now);
+            let mut candidates = guard
+                .scheduled_items
+                .values()
+                .filter(|entry| {
+                    entry.item.status == crate::scheduled::ScheduledStatus::Pending
+                        && entry.item.send_at <= now
+                        && !guard.scheduled_firing.contains(&entry.item.id)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            candidates.sort_by(|a, b| crate::scheduled::scheduled_order(&a.item, &b.item));
+            let mut ready = Vec::new();
+            for entry in candidates {
+                if now.signed_duration_since(entry.item.send_at)
+                    > crate::scheduled::MAX_CATCH_UP_AGE
+                {
+                    guard.fail_scheduled(
+                        &entry.item.id,
+                        "catch-up is older than 24 hours".to_string(),
+                    );
+                    continue;
+                }
+                guard.scheduled_firing.insert(entry.item.id.clone());
+                ready.push(entry);
+            }
+            ready
+        };
+        for entry in due {
+            let reply_chat = match (&entry.item.reply_channel, &entry.item.reply_chat_id) {
+                (Some(channel), Some(chat_id)) => Some(ChatKey::new(channel, chat_id, chat_id)),
+                _ => None,
+            };
+            let result = crate::supervise::contain_panic(
+                "scheduled scheduler",
+                &entry.item.id,
+                Gateway::submit_to_sid_shared_core(
+                    Arc::clone(&gateway),
+                    &entry.item.sid,
+                    entry.item.text.clone(),
+                    TurnIntent::from_origin(TurnOrigin::User),
+                    None,
+                    true,
+                    reply_chat,
+                    GatewayDeadline::start(),
+                ),
+            )
+            .await;
+            let mut guard = gateway.lock().await;
+            guard.scheduled_firing.remove(&entry.item.id);
+            match result {
+                Some(Ok(_)) => guard.complete_scheduled_fire(&entry),
+                Some(Err(err)) => guard.fail_scheduled(&entry.item.id, format!("{err:#}")),
+                None => guard.fail_scheduled(&entry.item.id, "panicked while firing".to_string()),
+            }
+        }
+    }
+
+    #[cfg(test)]
     async fn fire_due_scheduled(&mut self, now: chrono::DateTime<chrono::Utc>) {
         let mut due = self
             .scheduled_items
@@ -11113,6 +12332,7 @@ impl Gateway {
         }
     }
 
+    #[cfg(test)]
     async fn submit_scheduled_user_turn(
         &mut self,
         item: &crate::scheduled::ScheduledItem,
@@ -11200,14 +12420,16 @@ impl Gateway {
     pub async fn run_scheduled_scheduler(gateway: Arc<tokio::sync::Mutex<Self>>) {
         let notify = { Arc::clone(&gateway.lock().await.scheduled_notify) };
         loop {
+            Self::fire_due_scheduled_shared(Arc::clone(&gateway)).await;
+            Self::fire_due_cron_tasks_shared(Arc::clone(&gateway)).await;
             let next = {
                 let mut guard = gateway.lock().await;
                 let now = chrono::Utc::now();
                 guard.gc_failed_scheduled(now);
-                if guard.next_scheduled_at().is_some_and(|at| at <= now) {
-                    guard.fire_due_scheduled(now).await;
+                match (guard.next_scheduled_at(), guard.next_cron_at(now)) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
                 }
-                guard.next_scheduled_at()
             };
             match next {
                 Some(at) => {
@@ -11229,10 +12451,8 @@ impl Gateway {
     /// target cold-resumes itself through `submit_resolved`; the subsequent
     /// restore sees it in the live map and skips a duplicate spawn.
     pub async fn catch_up_scheduled(gateway: Arc<tokio::sync::Mutex<Self>>) {
-        let mut guard = gateway.lock().await;
-        let now = chrono::Utc::now();
-        guard.gc_failed_scheduled(now);
-        guard.fire_due_scheduled(now).await;
+        Self::fire_due_scheduled_shared(Arc::clone(&gateway)).await;
+        Self::fire_due_cron_tasks_shared(gateway).await;
     }
 
     /// v0.8.8 bug-fix — persist the USER side of a turn to
@@ -11470,6 +12690,11 @@ impl Gateway {
                 .map(RespawnMetaTuning::from_meta)
                 .unwrap_or_default(),
         );
+        let vendor_uuid = meta
+            .as_ref()
+            .map(|m| m.vendor_uuid.clone())
+            .unwrap_or_default();
+        ensure_no_external_pi_cli(&cwd, session_id, &vendor_uuid)?;
         let (host, wire_slug) = self.ensure_session_host_binding(&project, &host)?;
         // Reuse the existing secret: the resumed child's env is re-stamped with
         // it, so pane-env and the cto-gate map stay in lockstep (no fresh mint →
@@ -11773,6 +12998,33 @@ impl Gateway {
         literal_user_text: bool,
     ) -> Result<SubmitResult> {
         let origin = intent.origin;
+        // Same stale-body reconcile as the shared submit path: if the Pi
+        // transcript gained turns outside patele, drop the resident child so
+        // this turn resumes from the updated transcript (never a stale leaf).
+        let live_sync = self.sessions.get(session_id).and_then(|session| {
+            let cwd = self.projects.get(&session.project)?.clone();
+            let meta = self
+                .session_catalog
+                .get(session_id)
+                .map(|entry| entry.meta.clone())?;
+            Some((cwd, meta))
+        });
+        if let Some((cwd, mut meta)) = live_sync {
+            let report = ensure_adopted_turns(&cwd, session_id, &mut meta);
+            if report.imported_turns > 0 {
+                if let Some(generation) = self.sessions.get(session_id).map(|s| s.generation) {
+                    if let Some((slug, adapter, thread)) =
+                        self.fence_out_session(session_id, generation)
+                    {
+                        if let Err(err) = adapter.close_thread(&thread).await {
+                            tracing::warn!(sid = %session_id, %err, "could not close stale live body");
+                        }
+                        let _ = self.persist_routing();
+                        self.emit_session_evicted(session_id, &slug, ReleaseReason::Idle);
+                    }
+                }
+            }
+        }
         if !literal_user_text {
             if let Some(directive) = parse_session_directive(&payload) {
                 // Directive path: PROBE-and-resume a dead child before dispatching
@@ -11837,6 +13089,14 @@ impl Gateway {
             .get(&project)
             .cloned()
             .ok_or_else(|| anyhow!("unknown project for pending turn: {project}"))?;
+        // Single-writer guard: an external pi/pi-bolt CLI process owning this
+        // transcript is the one writing it; refuse instead of forking it.
+        let vendor_uuid = self
+            .session_catalog
+            .get(session_id)
+            .map(|entry| entry.meta.vendor_uuid.clone())
+            .unwrap_or_default();
+        ensure_no_external_pi_cli(&cwd, session_id, &vendor_uuid)?;
         let backlog = crate::pending_turns::pending_turn_count(&cwd, session_id) > 0;
         if not_live || backlog {
             if let Some(s) = self.sessions.get(session_id) {
@@ -14173,9 +15433,21 @@ impl Gateway {
             }
         }
 
-        for meta in &metas {
-            if !live_sids.contains(&meta.sid) {
-                ensure_adopted_turns(&cwd, &meta.sid, meta);
+        for meta in &mut metas {
+            // Reconcile the mirror with the Pi transcript: Pi-side appends from
+            // a CLI resume get imported and folded into the meta bookkeeping;
+            // patele's own turns stay covered.
+            let sid = meta.sid.clone();
+            ensure_adopted_turns(&cwd, &sid, meta);
+            // A rename typed in the Pi CLI (`/name` → a `session_info` entry)
+            // is newer than this meta: pull it in, or mirror patele's newer
+            // explicit title back out into the transcript.
+            if patele_harness::execution::title_sync::reconcile_pi_title(&cwd, meta)
+                != patele_harness::execution::title_sync::PiTitleSync::Unchanged
+            {
+                if let Err(err) = write_session_meta(&cwd, meta) {
+                    tracing::warn!(%slug, sid = %meta.sid, %err, "could not persist reconciled session title");
+                }
             }
             self.session_catalog.insert(&cwd, meta);
         }
@@ -14186,6 +15458,40 @@ impl Gateway {
                 .then_with(|| session_index(&b.sid).cmp(&session_index(&a.sid)))
         });
         metas
+    }
+
+    /// Reconcile the session titles of every LIVE session in `slug` against
+    /// each Pi transcript's own `session_info` name, so a rename made in the
+    /// Pi CLI reaches the web rail (and a patele rename that missed a stopped
+    /// body is mirrored into the transcript). Returns how many titles changed.
+    ///
+    /// Only touches the session's own project directory and Pi transcript
+    /// metadata; every live row of that project is checked, which is one small
+    /// tail read per session.
+    pub fn reconcile_session_titles(&self, slug: &str) -> usize {
+        let Some(cwd) = self.projects.get(slug) else {
+            return 0;
+        };
+        let mut changed = 0usize;
+        for session in self.sessions.values() {
+            if session.project != slug {
+                continue;
+            }
+            let Some(entry) = self.session_catalog.get(&session.id) else {
+                continue;
+            };
+            let mut meta = entry.meta.clone();
+            if patele_harness::execution::title_sync::reconcile_pi_title(cwd, &mut meta)
+                == patele_harness::execution::title_sync::PiTitleSync::Unchanged
+            {
+                continue;
+            }
+            changed += 1;
+            if let Err(err) = self.session_catalog.write(cwd, &meta) {
+                tracing::warn!(%slug, sid = %meta.sid, %err, "could not persist reconciled session title");
+            }
+        }
+        changed
     }
 
     /// Adopt one pre-existing Pi native session into patele metadata + the Pi
@@ -14218,7 +15524,10 @@ impl Gateway {
         let meta = SessionMeta {
             sid: sid.clone(),
             slug: slug.to_string(),
-            vendor: AgentVendor::Pi,
+            // A native transcript carries no binary marker: adopt under the
+            // preferred installed backend (Pi-Bolt when present, else Pi).
+            // Both read/write the same agent dir and session format.
+            vendor: patele_harness::default_vendor(),
             protocol: SessionProtocol::StreamJson,
             role: String::new(),
             permission_mode: PermissionMode::Skip,
@@ -14235,11 +15544,11 @@ impl Gateway {
             origin: SessionOrigin::Adopted,
             title: pi.title.clone(),
             title_source: pi.title.as_ref().map(|_| TitleSource::Vendor),
+            title_updated_at: None,
             turn_count: pi.turn_count,
             cost_usd: None,
             tokens_total: None,
             role_sha: None,
-            skills_sha: None,
             trigger: Some("import".to_string()),
             parent_sid: None,
             spawned_by_role: None,
@@ -14310,8 +15619,8 @@ impl Gateway {
             return Ok(sid.to_string());
         }
         // Find which project this session belongs to.
-        let (slug, cwd, meta) = self.find_meta_for_sid(sid)?;
-        ensure_adopted_turns(&cwd, sid, &meta);
+        let (slug, cwd, mut meta) = self.find_meta_for_sid(sid)?;
+        ensure_adopted_turns(&cwd, sid, &mut meta);
         // ACL: the web caller is authorised for a SPECIFIC project (the URL
         // slug). `find_meta_for_sid` resolves the sid across ALL projects, so
         // without this guard a tenant authorised for project A could resume a
@@ -15037,6 +16346,40 @@ impl Gateway {
         Ok(())
     }
 
+    /// A RESIDENT body is stale when the session's Pi transcript was appended
+    /// outside patele (a `pi` / `pi-bolt` CLI continued the session while the
+    /// daemon kept its child idle): the child's in-memory branch predates
+    /// those turns. Release the body so the next turn cold-resumes from the
+    /// updated transcript instead of appending to a stale leaf (a fork that
+    /// would hide the CLI turns from the web model context).
+    ///
+    /// Used by the history endpoint and the submit paths after
+    /// [`ensure_adopted_turns`] reported imported Pi-side turns. No-op when the
+    /// session holds no live body or nothing was imported.
+    pub async fn release_stale_body_after_pi_sync(
+        gateway: &Arc<tokio::sync::Mutex<Self>>,
+        sid: &str,
+        imported_turns: usize,
+    ) -> bool {
+        if imported_turns == 0 {
+            return false;
+        }
+        let generation = {
+            let guard = gateway.lock().await;
+            guard.sessions.get(sid).map(|session| session.generation)
+        };
+        let Some(generation) = generation else {
+            return false;
+        };
+        match Self::release_session_shared(gateway, sid, generation, ReleaseReason::Idle).await {
+            Ok(released) => released,
+            Err(err) => {
+                tracing::warn!(%sid, %err, "could not release a stale live body after Pi-side appends");
+                false
+            }
+        }
+    }
+
     /// Ensure one more session can be admitted. Capacity never rejects a
     /// creation/revival: eligible sessions are gracefully released LRU-first;
     /// if every resident session is protected, admission proceeds over cap.
@@ -15313,13 +16656,12 @@ impl Gateway {
         self.progress_projection
             .as_ref()
             .map(|projection| {
-                projection
-                    .cost_summary(slug)
-                    .cost_24h_by_vendor
-                    .get(crate::delegation::vendor_key(vendor))
-                    .copied()
-                    .unwrap_or(0.0)
-                    >= cap
+                // Both Pi-compatible backends share the `budgets.pi` cap, so
+                // spend recorded under either wire name counts here.
+                crate::delegation::cost_24h_for_vendor(
+                    &projection.cost_summary(slug).cost_24h_by_vendor,
+                    vendor,
+                ) >= cap
             })
             .unwrap_or(false)
     }
@@ -17500,7 +18842,55 @@ impl Gateway {
         request_id: Option<&str>,
         deadline: GatewayDeadline,
     ) -> Result<TurnReceipt> {
+        Self::submit_to_sid_shared_core(
+            gateway, sid, text, intent, request_id, false, None, deadline,
+        )
+        .await
+    }
+
+    /// The unlocked submit core. `literal_user_text` skips directive parsing
+    /// (a scheduled message is a human text, never `/command`); `reply_chat`
+    /// overrides the owner-derived reply target (scheduled IM rows carry the
+    /// original chat). Never holds the gateway mutex across a vendor spawn /
+    /// handshake — a cold resume blocks up to 90s and the Pi bridge calls
+    /// `/mcp` while starting, which needs the daemon responsive.
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_to_sid_shared_core(
+        gateway: Arc<tokio::sync::Mutex<Self>>,
+        sid: &str,
+        text: String,
+        intent: TurnIntent,
+        request_id: Option<&str>,
+        literal_user_text: bool,
+        reply_chat: Option<ChatKey>,
+        deadline: GatewayDeadline,
+    ) -> Result<TurnReceipt> {
         let origin = intent.origin;
+        // A live resident body can be STALE when the session's Pi transcript
+        // was appended outside patele (a CLI continued it while the daemon
+        // kept its child idle): reconcile the mirror; if Pi-side turns arrived,
+        // release the stale body so the turn below cold-resumes from the
+        // updated transcript instead of writing onto a stale branch (fork).
+        let live_sync = {
+            let guard = deadline.lock(&gateway).await?;
+            guard.sessions.get(sid).and_then(|session| {
+                let cwd = guard.projects.get(&session.project)?.clone();
+                let meta = guard
+                    .session_catalog
+                    .get(sid)
+                    .map(|entry| entry.meta.clone())
+                    .or_else(|| {
+                        patele_harness::execution::session_meta::read_session_meta(&cwd, sid).ok()
+                    })?;
+                Some((cwd, meta))
+            })
+        };
+        if let Some((cwd, mut meta)) = live_sync {
+            let report = ensure_adopted_turns(&cwd, sid, &mut meta);
+            if report.imported_turns > 0 {
+                Self::release_stale_body_after_pi_sync(&gateway, sid, report.imported_turns).await;
+            }
+        }
         // Resolve the reply route and cold-resume an absent entry without
         // holding the registry over the vendor handshake. The route is the
         // owner-derived one with the session's thread kept, so the resume
@@ -17510,7 +18900,11 @@ impl Gateway {
             if guard.sessions.contains_key(sid) {
                 None
             } else if let Ok((slug, _, meta)) = guard.find_meta_for_sid(sid) {
-                Some(guard.owner_reply_target_for_meta(&slug, &meta))
+                Some(
+                    reply_chat
+                        .clone()
+                        .unwrap_or_else(|| guard.owner_reply_target_for_meta(&slug, &meta)),
+                )
             } else {
                 return Err(anyhow!("unknown session: {sid}"));
             }
@@ -17531,7 +18925,12 @@ impl Gateway {
                     // back to the API/MCP caller).
                     let guard = deadline.lock(&gateway).await?;
                     let (receipt, id) = guard.queue_behind_detached_body(
-                        sid, &text, &reply_to, false, intent, request_id,
+                        sid,
+                        &text,
+                        &reply_to,
+                        literal_user_text,
+                        intent,
+                        request_id,
                     )?;
                     guard.emit_sid_answer(sid, 0, receipt);
                     return Ok(TurnReceipt::opaque(id, true));
@@ -17540,30 +18939,36 @@ impl Gateway {
             }
         }
 
-        if let Some(directive) = parse_session_directive(&text) {
-            let needs_resume = deadline
-                .lock(&gateway)
-                .await?
-                .sessions
-                .get(sid)
-                .is_some_and(|session| !session.adapter.thread_is_live(&session.thread));
-            if needs_resume {
-                Self::resume_dead_session_shared_with_deadline(Arc::clone(&gateway), sid, deadline)
+        if !literal_user_text {
+            if let Some(directive) = parse_session_directive(&text) {
+                let needs_resume = deadline
+                    .lock(&gateway)
+                    .await?
+                    .sessions
+                    .get(sid)
+                    .is_some_and(|session| !session.adapter.thread_is_live(&session.thread));
+                if needs_resume {
+                    Self::resume_dead_session_shared_with_deadline(
+                        Arc::clone(&gateway),
+                        sid,
+                        deadline,
+                    )
                     .await?;
+                }
+                let replies = Self::dispatch_directive_shared(
+                    Arc::clone(&gateway),
+                    sid,
+                    directive,
+                    origin,
+                    deadline,
+                )
+                .await?;
+                let guard = gateway.lock().await;
+                for (index, reply) in replies.into_iter().enumerate() {
+                    guard.emit_sid_answer(sid, index, reply);
+                }
+                return Ok(TurnReceipt::opaque(format!("directive:{sid}"), false));
             }
-            let replies = Self::dispatch_directive_shared(
-                Arc::clone(&gateway),
-                sid,
-                directive,
-                origin,
-                deadline,
-            )
-            .await?;
-            let guard = gateway.lock().await;
-            for (index, reply) in replies.into_iter().enumerate() {
-                guard.emit_sid_answer(sid, index, reply);
-            }
-            return Ok(TurnReceipt::opaque(format!("directive:{sid}"), false));
         }
 
         let mut attempt = 0u8;
@@ -17584,9 +18989,9 @@ impl Gateway {
                     )
                     .await?;
                     let mut guard = deadline.lock(&gateway).await?;
-                    guard.plan_unlocked_turn(sid, text.clone(), intent)?
+                    guard.plan_unlocked_turn(sid, text.clone(), intent, reply_chat.clone())?
                 } else {
-                    guard.plan_unlocked_turn(sid, text.clone(), intent)?
+                    guard.plan_unlocked_turn(sid, text.clone(), intent, reply_chat.clone())?
                 }
             };
             deadline.ensure_vendor_phase_can_start()?;
@@ -17813,6 +19218,7 @@ impl Gateway {
         sid: &str,
         user_text: String,
         intent: TurnIntent,
+        reply_chat: Option<ChatKey>,
     ) -> Result<UnlockedTurnPlan> {
         let origin = intent.origin;
         let session = self
@@ -17822,9 +19228,32 @@ impl Gateway {
             .ok_or_else(|| anyhow!("current session missing: {sid}"))?;
         // Owner-derived, with the session's thread kept: an internal turn's
         // answer (a delegation completion notification) belongs in the thread
-        // the session lives in, where it is that thread's focus.
-        let reply_route = self.owner_reply_target(&session);
+        // the session lives in, where it is that thread's focus. An explicit
+        // scheduled reply target overrides it and is written to the live
+        // session's delivery slot below.
+        let reply_route = reply_chat
+            .clone()
+            .unwrap_or_else(|| self.owner_reply_target(&session));
+        if reply_chat.is_some() {
+            if let Ok(mut target) = session.reply_to.lock() {
+                *target = reply_route.clone();
+            }
+        }
         let was_in_flight = session_turn_in_flight(&session);
+        let project_dir = self
+            .projects
+            .get(&session.project)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown project: {}", session.project))?;
+        // Single-writer guard: never write a turn into a session transcript an
+        // external pi/pi-bolt CLI process is driving right now. Checked before
+        // any per-session state is mutated (flags / start time).
+        let vendor_uuid = self
+            .session_catalog
+            .get(sid)
+            .map(|entry| entry.meta.vendor_uuid.clone())
+            .unwrap_or_default();
+        ensure_no_external_pi_cli(&project_dir, sid, &vendor_uuid)?;
         // An internal line arriving mid-turn is not installed yet: the running
         // turn may be someone else's question, and still owes them its answer.
         // The commit books it by what the adapter did with it (#242).
@@ -17844,11 +19273,6 @@ impl Gateway {
         } else if provisional_inject {
             session.steered_this_turn.store(true, Ordering::SeqCst);
         }
-        let project_dir = self
-            .projects
-            .get(&session.project)
-            .cloned()
-            .ok_or_else(|| anyhow!("unknown project: {}", session.project))?;
         Ok(UnlockedTurnPlan {
             generation: session.generation,
             start_visible_events: session.visible_events.load(Ordering::SeqCst),
@@ -18175,6 +19599,21 @@ impl Gateway {
         meta.observed_model = Some(model.to_string());
         meta.model_pinned_generation = generation;
         meta.last_active = chrono::Utc::now().to_rfc3339();
+        // Mirror the pick into `status.json` exactly like `persist_effort_pick`:
+        // `respawn_tuning` prefers the OBSERVED model when its generation
+        // satisfies the pin, so leaving the old observation there made a
+        // stopped-session switch (or a resume right after) silently revert to
+        // the previous model.
+        if let Some(mut status) =
+            patele_harness::execution::session_status::read_status_file(&project_dir, session_id)
+        {
+            status.model = Some(model.to_string());
+            patele_harness::execution::session_status::write_status_file(
+                &project_dir,
+                session_id,
+                &status,
+            );
+        }
         self.persist_session_meta(&project_dir, &meta)
     }
 
@@ -18243,9 +19682,16 @@ impl Gateway {
         if model.is_empty() {
             anyhow::bail!("model must not be empty");
         }
-        let applied = {
+        let (applied, vendor) = {
             let guard = deadline.lock(gateway).await?;
-            guard.sessions.contains_key(sid)
+            let vendor = match guard.sessions.get(sid) {
+                Some(session) => session.vendor.wire_name().to_string(),
+                None => guard
+                    .find_meta_for_sid(sid)
+                    .map(|(_, _, meta)| meta.vendor.wire_name().to_string())
+                    .unwrap_or_default(),
+            };
+            (guard.sessions.contains_key(sid), vendor)
         };
         if applied {
             // `dispatch_directive_shared` persists `meta.model` on a successful
@@ -18264,7 +19710,172 @@ impl Gateway {
             let guard = gateway.lock().await;
             guard.persist_model_pick(sid, &model, None)?;
         }
-        Ok(ModelSwitch { model, applied })
+        Ok(ModelSwitch {
+            model,
+            vendor,
+            applied,
+        })
+    }
+
+    /// `POST /api/v1/sessions/{sid}/vendor` — switch an existing session's
+    /// backend between the two Pi-compatible binaries (`pi-bolt` ↔ `pi`).
+    ///
+    /// Both backends share the same Pi transcript format and agent dir, so the
+    /// session keeps its sid, context and history. A RESIDENT session is
+    /// respawned immediately on the new backend (old body fenced + closed, new
+    /// body rebuilt from the same transcript); a released/stopped session
+    /// records the new backend on `meta.json` for its next resume. Refused
+    /// while a turn is in flight (interrupt or wait first).
+    pub async fn set_session_vendor_shared(
+        gateway: Arc<tokio::sync::Mutex<Self>>,
+        sid: &str,
+        vendor: AgentVendor,
+        deadline: GatewayDeadline,
+    ) -> Result<VendorSwitch> {
+        if !patele_harness::vendor_available(vendor) {
+            anyhow::bail!(
+                "backend `{}` is not installed on this machine",
+                vendor.wire_name()
+            );
+        }
+        let claims = {
+            let guard = deadline.lock(&gateway).await?;
+            Arc::clone(&guard.spawn_claims)
+        };
+        let _claim = tokio::time::timeout_at(deadline.expires_at.into(), claims.lock_for_sid(sid))
+            .await
+            .map_err(|_| GatewayRequestError::QueueDeadline)?;
+
+        let (slug, cwd, mut meta, reply_to, live_generation) = {
+            let guard = deadline.lock(&gateway).await?;
+            let (slug, cwd, meta) = guard.find_meta_for_sid(sid)?;
+            if meta.managed_by == patele_harness::execution::session_meta::ManagedBy::External {
+                anyhow::bail!(
+                    "session {sid} is a hand-started external node; its backend cannot be switched"
+                );
+            }
+            if meta.protocol != SessionProtocol::StreamJson {
+                anyhow::bail!(
+                    "session {sid} is not a stream-json Pi session; backend switching is unsupported"
+                );
+            }
+            if meta.vendor == vendor {
+                return Ok(VendorSwitch {
+                    vendor: vendor.wire_name().to_string(),
+                    applied: guard.sessions.contains_key(sid),
+                });
+            }
+            ensure_no_external_pi_cli(&cwd, sid, &meta.vendor_uuid)?;
+            let live = guard.sessions.get(sid).cloned();
+            if let Some(session) = &live {
+                if session_turn_in_flight(session) {
+                    anyhow::bail!(
+                        "session {sid} has a turn in flight; wait for it to finish or interrupt before switching backend"
+                    );
+                }
+            }
+            let reply_to = live
+                .as_ref()
+                .map(pump_target)
+                .unwrap_or_else(|| guard.owner_reply_target_for_meta(&slug, &meta));
+            let generation = live.as_ref().map(|session| session.generation);
+            (slug, cwd, meta, reply_to, generation)
+        };
+
+        let previous_vendor = meta.vendor;
+        meta.vendor = vendor;
+        let old_body = if let Some(generation) = live_generation {
+            let mut guard = deadline.lock(&gateway).await?;
+            guard.fence_out_session(sid, generation)
+        } else {
+            // Stopped/released session: just record the new backend.
+            {
+                let guard = deadline.lock(&gateway).await?;
+                guard.persist_session_meta(&cwd, &meta)?;
+            }
+            {
+                let guard = deadline.lock(&gateway).await?;
+                guard.emit_session_lifecycle(sid, &slug, "renamed", "vendor_switched");
+            }
+            return Ok(VendorSwitch {
+                vendor: vendor.wire_name().to_string(),
+                applied: false,
+            });
+        };
+        let Some((_old_slug, old_adapter, old_thread)) = old_body else {
+            anyhow::bail!("session {sid} changed while switching backend; retry");
+        };
+        if let Err(error) = old_adapter.close_thread(&old_thread).await {
+            tracing::warn!(%sid, %error, "vendor switch: closing old body failed");
+        }
+        // `meta.vendor` is NOT persisted until a body actually comes up on the
+        // new backend: a spawn failure must leave the recorded backend and
+        // transcript consistent (the plan carries `vendor` itself).
+        let plan = {
+            let mut guard = deadline.lock(&gateway).await?;
+            match guard.plan_session_rebuild(&slug, cwd.clone(), &meta, &reply_to) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    // Restore the session's old backend record; the body is gone
+                    // but the next resume can bring it back on the old backend.
+                    meta.vendor = previous_vendor;
+                    let _ = guard.persist_session_meta(&cwd, &meta);
+                    return Err(err);
+                }
+            }
+        };
+        if let Err(error) = deadline.ensure_vendor_phase_can_start() {
+            gateway.lock().await.forget_principal(&plan.sid);
+            let guard = gateway.lock().await;
+            meta.vendor = previous_vendor;
+            let _ = guard.persist_session_meta(&cwd, &meta);
+            return Err(error);
+        }
+        let thread = match Self::spawn_for_plan(&plan).await {
+            Ok(thread) => thread,
+            Err(error) => {
+                {
+                    let mut guard = gateway.lock().await;
+                    guard.forget_principal(&plan.sid);
+                    meta.vendor = previous_vendor;
+                    let _ = guard.persist_session_meta(&cwd, &meta);
+                }
+                return Err(GatewayRequestError::SessionResumeFailed(error.to_string()).into());
+            }
+        };
+        let _admission = Self::claim_capacity_admission(&gateway).await;
+        let exclusions = gateway
+            .lock()
+            .await
+            .live_capacity_exclusions(&plan.sid, plan.parent_sid.as_deref());
+        if let Err(error) = Self::ensure_live_capacity_shared(&gateway, &exclusions).await {
+            Self::discard_uninstalled_thread(
+                &gateway,
+                &plan.sid,
+                Arc::clone(&plan.adapter),
+                &thread,
+            )
+            .await;
+            {
+                let guard = gateway.lock().await;
+                meta.vendor = previous_vendor;
+                let _ = guard.persist_session_meta(&cwd, &meta);
+            }
+            return Err(GatewayRequestError::CapacityEvictionFailed(error.to_string()).into());
+        }
+        {
+            let mut guard = deadline.lock(&gateway).await?;
+            guard.persist_session_meta(&cwd, &meta)?;
+            guard
+                .apply_rebuilt_session(plan, thread, reply_to, true)
+                .await?;
+            guard.emit_session_lifecycle(sid, &slug, "live", "vendor_switched");
+        }
+        Self::persist_latest_routing_shared(&gateway).await?;
+        Ok(VendorSwitch {
+            vendor: vendor.wire_name().to_string(),
+            applied: true,
+        })
     }
 
     /// `POST /api/v1/sessions/{sid}/effort` — switch ONE session's thinking
@@ -18333,12 +19944,34 @@ impl Gateway {
     /// - the in-memory traces: catalog entry, minted principal, focus routes.
     ///
     /// The project's own ledger (`progress.jsonl`, cost rows) is NOT touched —
-    /// spend that already happened stays accounted. Pi's native session file is
-    /// the user's own data and is left on disk.
+    /// spend that already happened stays accounted. The session's own Pi
+    /// native transcript (resolved through its sidecar, id + path tombstoned)
+    /// IS removed with it, so a deleted session is gone in `pi --resume` too;
+    /// deletion is refused (HTTP 409 `external_session_active`) while an
+    /// external `pi` / `pi-bolt` CLI process holds the session.
     pub async fn delete_session_shared(
         gateway: &Arc<tokio::sync::Mutex<Self>>,
         sid: &str,
     ) -> Result<()> {
+        // Take the per-sid spawn claim for the whole delete (claim BEFORE the
+        // gateway lock, same order resume/vendor-switch keep): a concurrent
+        // cold-resume must not read meta.json, spawn a child, and re-insert the
+        // session after the chats dir is already gone.
+        let claims = {
+            let guard = gateway.lock().await;
+            Arc::clone(&guard.spawn_claims)
+        };
+        let _claim = claims.lock_for_sid(sid).await;
+        // Single-writer guard BEFORE touching anything: deleting a transcript
+        // out from under a running pi/pi-bolt CLI would lose whatever it writes
+        // next (its open handle appends to an unlinked file), and the process
+        // would keep the session in its own memory.
+        let (guard_dir, guard_vendor_uuid) = {
+            let guard = gateway.lock().await;
+            let (_slug, dir, meta) = guard.find_meta_for_sid(sid)?;
+            (dir, meta.vendor_uuid.clone())
+        };
+        ensure_no_external_pi_cli(&guard_dir, sid, &guard_vendor_uuid)?;
         let fenced = {
             let mut guard = gateway.lock().await;
             match guard.sessions.get(sid).map(|s| s.generation) {
@@ -18353,36 +19986,51 @@ impl Gateway {
         } else if let Err(error) = Self::end_detached_body_shared(gateway, sid, "deleting").await {
             tracing::debug!(%sid, %error, "delete: no detached body to end");
         }
-        let (project_dir, adopted_pi_id) = {
+        let (project_dir, pi_ids, transcript_file) = {
             let guard = gateway.lock().await;
             let (_slug, dir, meta) = guard.find_meta_for_sid(sid)?;
-            // A session adopted from a Pi native transcript leaves Pi's own
-            // file on disk; tombstone its id so the next history listing does
-            // not resurrect the deleted entry from that file.
-            let adopted_pi_id = std::fs::read_to_string(
-                dir.join(".patele")
-                    .join("chat")
-                    .join(sid)
-                    .join("pi-state.json"),
-            )
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|value| {
+            // The Pi transcript this session owns (sidecar first, then Pi's
+            // session bucket). Deleting the chat must delete it too, so the
+            // session is gone in `pi --resume` as well; its id + path are also
+            // tombstoned so a failed unlink can never resurrect it on the next
+            // history listing.
+            let sidecar_id = read_pi_sidecar(&dir, sid).and_then(|value| {
                 value
                     .get("sessionId")
                     .or_else(|| value.get("session_id"))
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
-            })
-            .filter(|id| id != &format!("patele-{sid}"))
-            .or_else(|| {
-                (meta.origin == SessionOrigin::Adopted && !meta.vendor_uuid.is_empty())
-                    .then(|| meta.vendor_uuid.clone())
             });
-            (dir, adopted_pi_id)
+            let mut pi_ids: Vec<String> = Vec::new();
+            if let Some(id) = sidecar_id.filter(|id| !id.is_empty()) {
+                pi_ids.push(id);
+            }
+            if meta.origin == SessionOrigin::Adopted
+                && !meta.vendor_uuid.is_empty()
+                && !pi_ids.iter().any(|id| id == &meta.vendor_uuid)
+            {
+                pi_ids.push(meta.vendor_uuid.clone());
+            }
+            let transcript_file = patele_harness::execution::title_sync::resolve_pi_transcript(
+                &dir,
+                sid,
+                &meta.vendor_uuid,
+            );
+            (dir, pi_ids, transcript_file)
         };
-        if let Some(pi_id) = adopted_pi_id.as_deref() {
+        // Serialize with `ensure_adopted_turns` (which reads the same transcript
+        // and writes meta/turns) so a concurrent GET cannot recreate the chat
+        // directory after the removal below. No await while this std lock is
+        // held: the gateway lock is not taken until after it is dropped.
+        let fs_lock = pi_turn_sync_lock(&guard_dir, sid);
+        let _fs_guard = fs_lock.lock().unwrap_or_else(|err| err.into_inner());
+        for pi_id in &pi_ids {
             record_deleted_pi_session(&project_dir, pi_id);
+        }
+        if let Some(file) = transcript_file.as_deref() {
+            if let Ok(canonical) = std::fs::canonicalize(file) {
+                record_deleted_pi_session(&project_dir, &canonical.to_string_lossy());
+            }
         }
         let chat = patele_harness::execution::turns_mirror::chat_dir(&project_dir, sid);
         match std::fs::remove_dir_all(&chat) {
@@ -18397,10 +20045,26 @@ impl Gateway {
                 ));
             }
         }
-        let guard = gateway.lock().await;
+        if let Some(file) = transcript_file.as_deref() {
+            if file.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                match std::fs::remove_file(file) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => tracing::warn!(
+                        %sid,
+                        path = %file.display(),
+                        %error,
+                        "delete: could not remove the Pi transcript file; the id is tombstoned"
+                    ),
+                }
+            }
+        }
+        drop(_fs_guard);
+        let mut guard = gateway.lock().await;
         guard.session_catalog.forget(sid);
         guard.principals.forget(sid);
         guard.current_session.retain_values(|value| value != sid);
+        guard.forget_session_tasks(sid);
         guard.persist_routing()?;
         Ok(())
     }
@@ -19117,9 +20781,7 @@ impl Gateway {
 /// Stringify a vendor for the [`SessionView`] wire shape. Kept local so
 /// the web layer never depends on the harness enum's serde rename.
 fn vendor_str(v: AgentVendor) -> &'static str {
-    match v {
-        AgentVendor::Pi => "pi",
-    }
+    v.wire_name()
 }
 
 /// Project one external ledger node into the shared [`SessionView`] shape, so
@@ -20492,30 +22154,6 @@ fn progress_throttle() -> std::time::Duration {
     std::time::Duration::from_millis(ms)
 }
 
-#[allow(dead_code)]
-fn async_event_text(evt: &ThreadEvent) -> Option<String> {
-    match evt {
-        // the legacy harness streams the agent message as `ItemUpdated` deltas *and* a
-        // final `ItemCompleted` carrying the full text (verified against a
-        // live `legacy harness app-server`: a delta "391" followed by a completed
-        // "391"). Forward ONLY the final, else every legacy harness chat turn is
-        // doubled — a fragment per delta plus a duplicate final message.
-        // Pi emits its reply solely as `ItemCompleted{AgentMessage}`
-        // (its `ItemUpdated` carries `Reasoning`), so dropping the delta
-        // arm is a no-op for Pi.
-        ThreadEvent::ItemCompleted { item } => match &item.details {
-            ThreadItemDetails::AgentMessage(text) if !text.is_empty() => Some(text.clone()),
-            _ => None,
-        },
-        ThreadEvent::TurnFailed { err, .. } | ThreadEvent::Error(err) => Some(err.message.clone()),
-        ThreadEvent::ItemUpdated { .. }
-        | ThreadEvent::ThreadStarted { .. }
-        | ThreadEvent::TurnStarted { .. }
-        | ThreadEvent::TurnCompleted { .. }
-        | ThreadEvent::ItemStarted { .. } => None,
-    }
-}
-
 /// What woke the event pump's stream branch: the vendor, or the deadline of
 /// text it is holding (#209).
 enum PumpWake {
@@ -21506,12 +23144,13 @@ fn gateway_pending_ttl() -> std::time::Duration {
 }
 
 fn parse_vendor(raw: &str) -> Result<AgentVendor> {
-    match raw {
-        "pi" => Ok(AgentVendor::Pi),
-        other => Err(anyhow!(
-            "unknown vendor: {other} (this fork drives pi only)"
-        )),
+    if let Some(vendor) = AgentVendor::parse_wire(raw) {
+        return Ok(vendor);
     }
+    Err(anyhow!(
+        "unknown vendor: {} (expected one of: pi-bolt, pi)",
+        raw.trim()
+    ))
 }
 
 /// Everything `/new` resolves before it touches the session spine.
@@ -21527,13 +23166,14 @@ struct NewSessionArgs {
 /// The one-line `/new` syntax, echoed by every parse error so a chat user
 /// never has to leave the conversation to find the shape.
 const NEW_COMMAND_SYNTAX: &str =
-    "/new [pi] [role] [terminal|acp] [model=<id>] [effort=<level>] [mode=<mode>]";
+    "/new [pi-bolt|pi] [role] [terminal|acp] [model=<id>] [effort=<level>] [mode=<mode>]";
 
 /// Parse the tokens after `/new`.
 ///
 /// Token grammar (all order-free after the leading vendor):
-/// - **vendor** — the FIRST token when it names a harness; omitted ⇒ pi
-///   (this fork drives pi only).
+/// - **vendor** — the FIRST token when it names a harness (`pi-bolt` / `pi`);
+///   omitted ⇒ the preferred installed backend ([`patele_harness::default_vendor`]:
+///   Pi-Bolt when installed, else upstream Pi).
 /// - **`key=value`** — the spawn-tuning facets `model=` / `effort=`
 ///   (`m=` / `e=` short forms). Matched BEFORE the bare-token arms so a
 ///   mistyped key (`modle=opus`) surfaces as an error instead of quietly
@@ -21550,7 +23190,10 @@ const NEW_COMMAND_SYNTAX: &str =
 /// a `terminal`/`acp` flag is validated but never changes the channel.
 fn parse_new_command_args(args: &[&str]) -> Result<NewSessionArgs> {
     let mut rest = args.iter().copied();
-    let vendor = parse_vendor(rest.next().unwrap_or("pi"))?;
+    let vendor = match rest.next() {
+        Some(token) if !token.is_empty() => parse_vendor(token)?,
+        _ => patele_harness::default_vendor(),
+    };
     let mut role = String::new();
     let mut role_set = false;
     // The channel is fixed to stream-json: Pi RPC is canonical stream-json at
@@ -21633,8 +23276,7 @@ fn session_index(id: &str) -> u64 {
 
 fn event_text(evt: &ThreadEvent) -> Option<String> {
     match evt {
-        // Same legacy harness delta-vs-final dedup as `async_event_text`: only the
-        // final `ItemCompleted` agent message is a reply. The sync reply
+        // Only the final `ItemCompleted` agent message is a reply. The sync reply
         // path breaks on the first hit, so forwarding a delta here would
         // return a partial fragment instead of the full text.
         ThreadEvent::ItemCompleted { item } => match &item.details {

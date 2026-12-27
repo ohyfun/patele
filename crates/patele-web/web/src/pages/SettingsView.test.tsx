@@ -18,27 +18,25 @@ import { renderToString } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 
 import SettingsView, {
-  AccountPanel,
   AdminPanel,
   GeneralPanel,
-  maskToken,
   resolveSettingsTab,
   visibleSettingsItems,
 } from "./SettingsView";
 
 describe("visibleSettingsItems (fail-closed ACL)", () => {
-  it("tenant sees 通用 + 账号", () => {
-    expect(visibleSettingsItems(false)).toEqual(["general", "account"]);
+  it("tenant sees 通用 + 分享", () => {
+    expect(visibleSettingsItems(false)).toEqual(["general", "share"]);
   });
 
-  it("admin sees the shared tabs + 管理员", () => {
-    expect(visibleSettingsItems(true)).toEqual(["general", "account", "admin"]);
+  it("admin sees 通用 + 分享 + 控制台 + 管理员", () => {
+    expect(visibleSettingsItems(true)).toEqual(["general", "share", "console", "admin"]);
   });
 
-  it("the admin tab is the ONLY difference between the two menus", () => {
+  it("the admin-only differences are 控制台 (host bash) + 管理员", () => {
     const tenant = visibleSettingsItems(false);
     const admin = visibleSettingsItems(true);
-    expect(admin.filter((id) => !tenant.includes(id))).toEqual(["admin"]);
+    expect(admin.filter((id) => !tenant.includes(id))).toEqual(["console", "admin"]);
     expect(tenant.filter((id) => !admin.includes(id))).toEqual([]);
   });
 });
@@ -46,8 +44,19 @@ describe("visibleSettingsItems (fail-closed ACL)", () => {
 describe("resolveSettingsTab", () => {
   it("honors a visible routed tab", () => {
     expect(resolveSettingsTab("general", false)).toBe("general");
-    expect(resolveSettingsTab("account", true)).toBe("account");
+    expect(resolveSettingsTab("share", false)).toBe("share");
+    expect(resolveSettingsTab("share", true)).toBe("share");
+    expect(resolveSettingsTab("console", true)).toBe("console");
     expect(resolveSettingsTab("admin", true)).toBe("admin");
+  });
+
+  it("keeps 控制台 admin-only (tenant falls back to general)", () => {
+    expect(resolveSettingsTab("console", false)).toBe("general");
+  });
+
+  it("retires the old 账号 tab (falls back to general)", () => {
+    expect(resolveSettingsTab("account", true)).toBe("general");
+    expect(resolveSettingsTab("account", false)).toBe("general");
   });
 
   it("keeps only the admin tab fail-closed and falls back to general", () => {
@@ -81,11 +90,13 @@ describe("SettingsView SSR (identity unresolved = fail-closed tenant view)", () 
     );
     expect(html).toContain('data-testid="settings-view"');
     expect(html).toContain('data-testid="set-item-general"');
-    expect(html).toContain('data-testid="set-item-account"');
+    expect(html).toContain('data-testid="set-item-share"');
+    expect(html).not.toContain('data-testid="set-item-account"');
     expect(html).not.toContain('data-testid="set-item-ops"');
     expect(html).not.toContain('data-testid="set-item-access"');
-    // User management must never flash to a tenant.
+    // User management / host shell must never flash to a tenant.
     expect(html).not.toContain('data-testid="set-item-admin"');
+    expect(html).not.toContain('data-testid="set-item-console"');
   });
 
   it("defaults an unresolved identity to the general panel", () => {
@@ -140,64 +151,29 @@ describe("GeneralPanel (语言 + 主题 segs)", () => {
     const themeSeg = html.slice(html.indexOf('data-testid="theme-seg"'));
     expect(themeSeg.indexOf('class="active"')).toBeGreaterThan(-1);
   });
-});
 
-describe("AccountPanel", () => {
-  it("renders avatar swatches + name + the API-token control + logout", () => {
+  it("renders the reload (重新加载) control with its hint", () => {
     const html = renderToString(
-      <AccountPanel
-        lang="zh"
-        isAdmin
-        handle="owner"
-        displayName="rob"
-        avatar="#f59e0b"
-        onName={() => {}}
-        onAvatar={() => {}}
-      />,
+      <GeneralPanel lang="zh" theme="light" onLang={() => {}} onTheme={() => {}} />,
     );
-    expect(html).toContain('data-testid="settings-account"');
-    expect(html).toContain('data-testid="account-name"');
-    expect(html).toContain('data-testid="account-api-token"');
-    expect(html).toContain('data-testid="account-logout"');
-    expect(html.replace(/<!-- -->/g, "")).toContain("@owner");
-    expect(html).toContain("—");
+    expect(html).toContain('data-testid="reload-field"');
+    expect(html).toContain('data-testid="reload-button"');
+    expect(html).toContain("重新加载");
+    expect(html).toContain("/reload");
   });
 
-  it("every caller can issue and revoke a personal API token", () => {
-    globalThis.fetch = vi.fn().mockReturnValue(new Promise(() => {}));
-    const admin = renderToString(
-      <AccountPanel
-        lang="zh"
-        isAdmin
-        handle="owner"
-        displayName=""
-        avatar="#f59e0b"
-        onName={() => {}}
-        onAvatar={() => {}}
-      />,
+  it("hosts the sign-out control moved from the retired 账号 tab", () => {
+    const zh = renderToString(
+      <GeneralPanel lang="zh" theme="light" onLang={() => {}} onTheme={() => {}} />,
     );
-    expect(admin).toContain('data-testid="account-token-issue"');
-    expect(admin).toContain("生成 API 令牌");
-    expect(admin).toContain('data-testid="account-token-revoke"');
-
-    const tenant = renderToString(
-      <AccountPanel
-        lang="zh"
-        isAdmin={false}
-        handle="alice"
-        displayName=""
-        avatar="#3b82f6"
-        onName={() => {}}
-        onAvatar={() => {}}
-      />,
+    expect(zh).toContain('data-testid="general-logout"');
+    expect(zh).toContain("退出登录");
+    const en = renderToString(
+      <GeneralPanel lang="en" theme="light" onLang={() => {}} onTheme={() => {}} />,
     );
-    expect(tenant).toContain('data-testid="account-token-issue"');
-  });
-});
-
-describe("maskToken", () => {
-  it("masks to the last 4 chars and never echoes the secret", () => {
-    expect(maskToken("patele:deadbeefcafe")).toBe("••••••••cafe");
-    expect(maskToken(null)).toBe("—");
+    expect(en).toContain("Log out");
+    // Account-only token/avatar controls are gone from settings.
+    expect(zh).not.toContain("生成 API 令牌");
+    expect(zh).not.toContain("account-api-token");
   });
 });

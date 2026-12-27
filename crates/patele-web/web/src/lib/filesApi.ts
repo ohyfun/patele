@@ -42,6 +42,20 @@ export function supportsPreviewPath(path: string): boolean {
 const projectUrl = (slug: string) =>
   `/api/v1/projects/${encodeURIComponent(slug)}`;
 
+/** Which file root a request addresses: a project's tree, or the Settings
+ *  console's current working directory (admin-only). */
+export type FileScope = { kind: "project"; slug: string } | { kind: "console" };
+type FileSource = string | FileScope;
+
+function resolveScope(source: FileSource): FileScope {
+  return typeof source === "string" ? { kind: "project", slug: source } : source;
+}
+
+function scopeUrl(source: FileSource): string {
+  const scope = resolveScope(source);
+  return scope.kind === "project" ? projectUrl(scope.slug) : "/api/v1/console";
+}
+
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
   if (!response.ok) throw await httpError(response);
@@ -54,13 +68,13 @@ export interface ProjectFilesOptions {
 }
 
 export const getProjectFiles = (
-  slug: string,
+  source: FileSource,
   options?: ProjectFilesOptions | AbortSignal,
 ) => {
   const dir = options instanceof AbortSignal ? undefined : options?.dir;
   const signal = options instanceof AbortSignal ? options : options?.signal;
   const query = dir ? `?${new URLSearchParams({ dir })}` : "";
-  return json<ProjectFiles>(`${projectUrl(slug)}/files${query}`, { signal });
+  return json<ProjectFiles>(`${scopeUrl(source)}/files${query}`, { signal });
 };
 
 export function normalizeDirPath(dir: string): string {
@@ -118,21 +132,21 @@ export function mergeSubdirectoryFiles(
   };
 }
 export const getProjectFile = (
-  slug: string,
+  source: FileSource,
   path: string,
   signal?: AbortSignal,
 ) =>
   json<ProjectFile>(
-    `${projectUrl(slug)}/file?${new URLSearchParams({ path })}`,
+    `${scopeUrl(source)}/file?${new URLSearchParams({ path })}`,
     { signal },
   );
 export const mintFilePreview = (
-  slug: string,
+  source: FileSource,
   path: string,
   signal?: AbortSignal,
 ) =>
   json<{ url: string; expires_in: number }>(
-    `${projectUrl(slug)}/files/preview`,
+    `${scopeUrl(source)}/files/preview`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -140,6 +154,56 @@ export const mintFilePreview = (
       signal,
     },
   );
+
+/** Download a file via the authenticated fetch wrapper (works with Bearer or
+ *  cookie auth) and hand it to the browser as an attachment. */
+export async function downloadFile(
+  source: FileSource,
+  path: string,
+): Promise<void> {
+  const res = await fetch(
+    `${scopeUrl(source)}/files/download?${new URLSearchParams({ path })}`,
+    { credentials: "same-origin" },
+  );
+  if (!res.ok) throw await httpError(res);
+  const blob = await res.blob();
+  const name = path.split("/").filter(Boolean).at(-1) || "download";
+  const href = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = href;
+  anchor.download = name;
+  anchor.rel = "noopener";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 1500);
+}
+
+export interface UploadedFile {
+  name: string;
+  path: string;
+  size: number;
+}
+
+/** Upload one file into the scope's root (console cwd / project root); the
+ *  server never overwrites existing files (collisions get a numeric suffix). */
+export async function uploadFile(
+  source: FileSource,
+  file: File,
+): Promise<UploadedFile> {
+  const name = file.name || "upload.bin";
+  const res = await fetch(
+    `${scopeUrl(source)}/files/upload?${new URLSearchParams({ name })}`,
+    {
+      method: "POST",
+      credentials: "same-origin",
+      headers: file.type ? { "Content-Type": file.type } : undefined,
+      body: file,
+    },
+  );
+  if (!res.ok) throw await httpError(res);
+  return (await res.json()) as UploadedFile;
+}
 
 /** Local Markdown references only; ordinary web/navigation links retain their
  * browser behavior. Project containment is checked again by the server. */
@@ -188,12 +252,12 @@ export function fileLinkTarget(href: string, origin?: string): FileTarget | null
 
 /** One resolver per mounted conversation: share root discovery and preview
  * requests across its messages, without caching capabilities across logins. */
-export function createFilePreviewResolver(slug: string) {
+export function createFilePreviewResolver(source: FileSource) {
   let root: Promise<string> | undefined;
   const previews = new Map<string, { expires: number; url: Promise<string> }>();
   return async (target: FileTarget, renew = false): Promise<string | null> => {
     if (target.line || !supportsPreviewPath(target.path)) return null;
-    root ??= getProjectFiles(slug).then((tree) => tree.root).catch((error: unknown) => {
+    root ??= getProjectFiles(source).then((tree) => tree.root).catch((error: unknown) => {
       root = undefined;
       throw error;
     });
@@ -203,7 +267,7 @@ export function createFilePreviewResolver(slug: string) {
     if (cached && (cached.expires === Infinity || (!renew && cached.expires > Date.now()))) return cached.url;
     const entry = {
       expires: Infinity,
-      url: mintFilePreview(slug, path).then((preview) => {
+      url: mintFilePreview(source, path).then((preview) => {
         entry.expires = Date.now() + Math.max(0, preview.expires_in * 1000 - 5000);
         return preview.url;
       }).catch((error: unknown) => {

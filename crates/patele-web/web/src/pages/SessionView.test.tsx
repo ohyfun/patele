@@ -723,6 +723,7 @@ describe("SessionView header status dot (WEB-STATUS-1)", () => {
     connectionEpoch: number;
     lastError: string | null;
     gatewayUnavailable: boolean;
+    streamText?: string;
   }
 
   const healthyStream = (): StreamState => ({
@@ -876,6 +877,7 @@ describe("SessionView history seed vs live stream (GitHub #186)", () => {
     connectionEpoch: number;
     lastError: string | null;
     gatewayUnavailable: boolean;
+    streamText?: string;
   }
   const healthy = (): StreamState => ({
     events: [],
@@ -1023,6 +1025,7 @@ describe("SessionView working state across interim answers (#209)", () => {
     connectionEpoch: number;
     lastError: string | null;
     gatewayUnavailable: boolean;
+    streamText?: string;
   }
   const STATUS = { model: "m", context: null, turn: 3, cost_usd: null, tokens_total: null };
 
@@ -1141,6 +1144,37 @@ describe("SessionView working state across interim answers (#209)", () => {
       tree = push(box, render, { id: "a2", kind: "answer", content: "all green", status: STATUS });
       expect(collectElementText(tree)).toContain("all green");
       expect(composerOf(tree)?.busy).toBe(false);
+      expect(findByTestId(tree, "streaming-cursor")).toBeNull();
+    } finally {
+      unmockTurnView();
+    }
+  });
+
+  it("renders streamed delta text in the live bubble until the answer lands", async () => {
+    const box = { stream: { ...healthy(), streamText: "partial answer" } };
+    try {
+      const render = await mountTurnView(box);
+      render();
+      await settle();
+      let tree = render();
+      expect(collectElementText(tree)).toContain("partial answer");
+      expect(findByTestId(tree, "streaming-cursor")).not.toBeNull();
+
+      // The final answer arrives (the hook clears streamText and appends the
+      // authoritative answer frame): the partial bubble is replaced by the
+      // persisted reply and the streaming cursor disappears.
+      box.stream = {
+        ...box.stream,
+        streamText: "",
+        events: [
+          ...box.stream.events,
+          { id: "a-final", kind: "answer", content: "partial answer complete", status: STATUS },
+        ],
+      };
+      render();
+      tree = render();
+      const text = collectElementText(tree);
+      expect(text).toContain("partial answer complete");
       expect(findByTestId(tree, "streaming-cursor")).toBeNull();
     } finally {
       unmockTurnView();

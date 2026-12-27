@@ -45,7 +45,6 @@ describe("usersApi", () => {
         username: "bob",
         role: "member",
         must_change_password: true,
-        has_api_token: true,
         created_at: "x",
       }),
     );

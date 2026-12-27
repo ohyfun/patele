@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   createSession,
+  fetchRail,
   getHistory,
   getSessionStatus,
   interruptSession,
@@ -147,6 +148,91 @@ describe("sessionsApi", () => {
     );
   });
 
+  it("getHistory sends If-None-Match and maps 304 to notModified", async () => {
+    const fetchMock = vi.mocked(globalThis.fetch);
+    fetchMock.mockResolvedValueOnce(
+      new Response(null, { status: 304, headers: { etag: '"hist-1"' } }),
+    );
+    const got = await getHistory("s1", {}, { etag: '"hist-1"' });
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/sessions/s1", {
+      headers: { Accept: "application/json", "If-None-Match": '"hist-1"' },
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    expect(got.notModified).toBe(true);
+    expect(got.etag).toBe('"hist-1"');
+    expect(got.events).toEqual([]);
+  });
+
+  it("getHistory returns the response ETag for the next conditional poll", async () => {
+    const fetchMock = vi.mocked(globalThis.fetch);
+    const history = { sid: "s1", events: [], next_before: null, has_more: false };
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(history), {
+        status: 200,
+        headers: { "content-type": "application/json", etag: '"hist-2"' },
+      }),
+    );
+    const got = await getHistory("s1", {}, { etag: '"hist-1"' });
+    expect(got.notModified).toBeUndefined();
+    expect(got.etag).toBe('"hist-2"');
+  });
+
+  it("fetchRail GETs /api/v1/rail with ETag and returns snapshot + etag", async () => {
+    const fetchMock = vi.mocked(globalThis.fetch);
+    const snapshot = {
+      projects: {
+        demo: {
+          live: [],
+          history: [
+            {
+              sid: "s1",
+              slug: "demo",
+              vendor: "pi-bolt",
+              protocol: "pi-rpc",
+              role: "",
+              owner: "operator",
+              vendor_uuid: "patele-s1",
+              created_at: "2026-01-01T00:00:00Z",
+              last_active: "2026-01-01T00:00:00Z",
+              origin: "patele",
+              transcript_present: true,
+            },
+          ],
+        },
+      },
+    };
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(snapshot), {
+        status: 200,
+        headers: { "content-type": "application/json", etag: '"rail-1"' },
+      }),
+    );
+    const got = await fetchRail();
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/rail", {
+      headers: { Accept: "application/json" },
+      credentials: "same-origin",
+    });
+    expect(got.notModified).toBe(false);
+    expect(got.etag).toBe('"rail-1"');
+    expect(got.snapshot?.projects.demo.history[0]?.sid).toBe("s1");
+  });
+
+  it("fetchRail sends If-None-Match and maps 304 to notModified", async () => {
+    const fetchMock = vi.mocked(globalThis.fetch);
+    fetchMock.mockResolvedValueOnce(
+      new Response(null, { status: 304, headers: { etag: '"rail-1"' } }),
+    );
+    const got = await fetchRail('"rail-1"', { background: true });
+    const init = fetchMock.mock.calls[0]?.[1];
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/v1/rail");
+    expect(new Headers(init?.headers).get("If-None-Match")).toBe('"rail-1"');
+    expect(new Headers(init?.headers).get("X-Patele-Background")).toBe("1");
+    expect(init?.cache).toBe("no-store");
+    expect(got.notModified).toBe(true);
+    expect(got.etag).toBe('"rail-1"');
+  });
+
   it("getSessionStatus GETs /sessions/{sid}/status and returns the payload", async () => {
     const payload: SessionStatus = {
       sid: "s8",
@@ -204,14 +290,14 @@ describe("sessionsApi", () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(202, { accepted: true }));
     await submitTurn("s2", "look", [
       { kind: "image", path: "/p/.patele/uploads/1-a.png", name: "a.png" },
-      { kind: "skill", name: "deep-research" },
+      { kind: "file", path: "/p/.patele/uploads/2-notes.txt", name: "notes.txt" },
     ]);
     const [, init] = fetchMock.mock.calls[0]!;
     expect(JSON.parse(String(init?.body))).toEqual({
       text: "look",
       attachments: [
         { kind: "image", path: "/p/.patele/uploads/1-a.png", name: "a.png" },
-        { kind: "skill", name: "deep-research" },
+        { kind: "file", path: "/p/.patele/uploads/2-notes.txt", name: "notes.txt" },
       ],
     });
     // Empty attachments stay OFF the wire (older servers see the same body).

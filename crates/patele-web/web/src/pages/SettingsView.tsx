@@ -1,22 +1,35 @@
 // Settings top-level view: the set-nav second column of sub-pages.
-// Every identity sees 通用 / 账号; only an admin sees 管理员 (user management).
+// Every identity sees 通用; an admin also sees 控制台 and 管理员 (user management).
 
-import { useMemo, useState } from "react";
-import { SlidersHorizontal, User, Users } from "lucide-react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { RefreshCw, Share2, SlidersHorizontal, Terminal, Users } from "lucide-react";
+// Admin-only, rarely visited flow: keep the console (and its SSE client) out
+// of the initial chunk so login → first chat paints sooner.
+const ConsolePanel = lazy(() => import("./ConsolePanel"));
 import { UserManagementSection } from "./SettingsPage";
-import { copyText } from "../lib/clipboard";
-import { makeT, type Lang } from "../lib/i18n";
+import SharesPanel from "./SharesPanel";
+import { makeT, tReloadDone, tReloadFailed, type Lang } from "../lib/i18n";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useMe } from "../hooks/useMe";
-import { issueApiToken, logout as apiLogout, revokeApiToken } from "../lib/authApi";
+import { logout as apiLogout } from "../lib/authApi";
 import { confirmLabel, useArmedConfirm } from "../hooks/useArmedConfirm";
 import { toastBus } from "../lib/toastBus";
+import { reloadModels } from "../lib/modelsApi";
+import { Button } from "../components/ui/button";
+import { vendorCatalogStore } from "../hooks/useVendorCatalog";
+import { resetHomeDraftModel } from "../lib/vendors";
 
-export type SettingsTab = "general" | "account" | "admin";
+export type SettingsTab = "general" | "share" | "console" | "admin";
 
 const ITEMS: { id: SettingsTab; labelKey: string; adminOnly: boolean; icon: React.ReactNode }[] = [
   { id: "general", labelKey: "setGeneral", adminOnly: false, icon: <SlidersHorizontal /> },
-  { id: "account", labelKey: "setAccount", adminOnly: false, icon: <User /> },
+  // Every logged-in user manages the share links of chats they can see (the
+  // server filters the list by project visibility).
+  { id: "share", labelKey: "setShare", adminOnly: false, icon: <Share2 /> },
+  // 控制台 = a bash shell as the daemon OS user (host RCE): admin/operator only,
+  // same fail-closed gate as 管理员. Tenants never see the item and the console
+  // API denies them server-side (`deny_non_admin`).
+  { id: "console", labelKey: "setConsole", adminOnly: true, icon: <Terminal /> },
   { id: "admin", labelKey: "setAdmin", adminOnly: true, icon: <Users /> },
 ];
 
@@ -36,8 +49,6 @@ export function resolveSettingsTab(tab: string | undefined, isAdmin: boolean): S
   return "general";
 }
 
-const AVATARS = ["#f59e0b", "#3b82f6", "#22c55e", "#a855f7", "#64748b"];
-
 export default function SettingsView({
   tab: routeTab,
   onNav,
@@ -48,11 +59,29 @@ export default function SettingsView({
   const { settings, update } = useWebSettings();
   const lang = settings.language;
   const t = makeT(lang);
-  const { me, isAdmin } = useMe();
+  const { isAdmin } = useMe();
   const [localTab, setLocalTab] = useState<SettingsTab | null>(null);
   const active = resolveSettingsTab(routeTab ?? localTab ?? undefined, isAdmin);
 
   const items = useMemo(() => ITEMS.filter((it) => isAdmin || !it.adminOnly), [isAdmin]);
+  const navRef = useRef<HTMLDivElement>(null);
+
+  // On narrow screens the settings tabs scroll horizontally; keep the active
+  // tab centred so a tab at the far right (管理员 / 控制台) is never stranded
+  // half-clipped off-screen when the page opens.
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav || nav.scrollWidth <= nav.clientWidth) return;
+    const item = nav.querySelector<HTMLElement>(".set-item.active");
+    if (!item) return;
+    const navRect = nav.getBoundingClientRect();
+    const itemRect = item.getBoundingClientRect();
+    const target =
+      nav.scrollLeft +
+      (itemRect.left - navRect.left) -
+      (nav.clientWidth - itemRect.width) / 2;
+    nav.scrollTo({ left: Math.max(0, target), behavior: "auto" });
+  }, [active, items]);
 
   const pick = (id: SettingsTab) => {
     setLocalTab(id);
@@ -61,8 +90,8 @@ export default function SettingsView({
 
   return (
     <section className="view active row" data-testid="settings-view">
-      <div className="set-nav" data-testid="set-nav">
-        <h2>{t("settings")}</h2>
+      <div className="set-nav" data-testid="set-nav" ref={navRef}>
+        <h2 className="text-balance">{t("settings")}</h2>
         {items.map((it) => (
           <button
             key={it.id}
@@ -77,9 +106,20 @@ export default function SettingsView({
         ))}
       </div>
 
-      <div className="set-detail">
-        <div className={`set-detail-inner fade-in ${active === "admin" && isAdmin ? "wide" : ""}`} key={active}>
+      <div className={`set-detail${active === "console" ? " console-detail" : ""}`}>
+        <div
+          className={`set-detail-inner fade-in ${
+            (active === "admin" && isAdmin) || active === "console" ? "wide" : ""
+          } ${active === "console" ? "console" : ""}`}
+          key={active}
+        >
           {active === "admin" && isAdmin ? <AdminPanel lang={lang} /> : null}
+
+          {active === "console" && isAdmin ? (
+            <Suspense fallback={<div data-testid="console-loading" />}>
+              <ConsolePanel lang={lang} />
+            </Suspense>
+          ) : null}
 
           {active === "general" ? (
             <GeneralPanel
@@ -87,20 +127,12 @@ export default function SettingsView({
               theme={settings.theme}
               onLang={(l) => update({ language: l })}
               onTheme={(th) => update({ theme: th })}
+              isAdmin={isAdmin}
             />
           ) : null}
 
-          {active === "account" ? (
-            <AccountPanel
-              lang={lang}
-              isAdmin={isAdmin}
-              handle={me?.handle ?? null}
-              displayName={settings.displayName}
-              avatar={settings.avatar}
-              onName={(n) => update({ displayName: n })}
-              onAvatar={(a) => update({ avatar: a })}
-            />
-          ) : null}
+          {active === "share" ? <SharesPanel lang={lang} /> : null}
+
         </div>
       </div>
     </section>
@@ -114,9 +146,9 @@ export function AdminPanel({ lang }: { lang: Lang }) {
   return (
     <div data-testid="settings-admin" className="flex flex-col gap-5">
       <header>
-        <h1>{t("setAdmin")}</h1>
+        <h1 className="text-balance">{t("setAdmin")}</h1>
       </header>
-      <UserManagementSection />
+      <UserManagementSection lang={lang} />
     </div>
   );
 }
@@ -126,17 +158,46 @@ export function GeneralPanel({
   theme,
   onLang,
   onTheme,
+  isAdmin = true,
 }: {
   lang: Lang;
   theme: "light" | "dark";
   onLang: (l: Lang) => void;
   onTheme: (t: "light" | "dark") => void;
+  isAdmin?: boolean;
 }) {
   const t = makeT(lang);
+  const logoutConfirm = useArmedConfirm();
+  const [reloading, setReloading] = useState(false);
+  const signOut = () => {
+    void apiLogout().then(() => {
+      if (typeof window !== "undefined") window.location.assign("/app/");
+    });
+  };
+  const doReload = async () => {
+    if (reloading) return;
+    setReloading(true);
+    try {
+      const result = await reloadModels();
+      // Drop the cached catalog so every composer re-fetches `GET /api/v1/models`
+      // and picks up the newly configured models AND default model right away.
+      vendorCatalogStore.refresh();
+      // New sessions follow the config's default model again (drop any older
+      // Home draft explicit model pin).
+      resetHomeDraftModel();
+      toastBus.handler?.info(tReloadDone(lang, result.models, result.default_model));
+    } catch (err) {
+      toastBus.handler?.error(
+        tReloadFailed(lang, err instanceof Error ? err.message : String(err)),
+      );
+    } finally {
+      setReloading(false);
+    }
+  };
   return (
     <div data-testid="settings-general" className="flex flex-col gap-5">
       <header>
-        <h1>{t("setGeneral")}</h1>
+        <h1 className="text-balance">{t("setGeneral")}</h1>
       </header>
       <div className="form">
         <div className="field">
@@ -181,229 +242,36 @@ export function GeneralPanel({
             </button>
           </div>
         </div>
-      </div>
-    </div>
-  );
-}
-
-/** Mask a token to its last 4 characters (never echo the full secret). */
-// eslint-disable-next-line react-refresh/only-export-components -- pure helper co-located for unit tests.
-export function maskToken(token: string | null): string {
-  if (!token) return "—";
-  const tail = token.slice(-4);
-  return `••••••••${tail}`;
-}
-
-export function AccountPanel({
-  lang,
-  isAdmin,
-  handle,
-  displayName,
-  avatar,
-  onName,
-  onAvatar,
-}: {
-  lang: Lang;
-  isAdmin: boolean;
-  handle: string | null;
-  displayName: string;
-  avatar: string;
-  onName: (n: string) => void;
-  onAvatar: (a: string) => void;
-}) {
-  const t = makeT(lang);
-  const initial = ((displayName || "").trim() || handle || "C").slice(0, 1).toUpperCase();
-  // The browser login is a session cookie (not a token in this page). What CAN
-  // be managed here is the account's PERSONAL API token — the credential
-  // scripts and the CLI use. It is shown once, when issued.
-  // Sign-out confirms once, in-app (a stray click must not end the session).
-  const logoutConfirm = useArmedConfirm();
-  const [tokenBusy, setTokenBusy] = useState(false);
-  const [revealed, setRevealed] = useState<string | null>(null);
-  const [revokeArmed, setRevokeArmed] = useState(false);
-
-  const doIssue = async () => {
-    setTokenBusy(true);
-    try {
-      const res = await issueApiToken();
-      if (res.ok) {
-        setRevealed(res.wireToken);
-        toastBus.handler?.info(
-          lang === "en"
-            ? "New API token issued — copy it now, it is shown once."
-            : "已生成新的 API 令牌 —— 只显示这一次,请立即复制。",
-        );
-      } else {
-        toastBus.handler?.error(res.message);
-      }
-    } finally {
-      setTokenBusy(false);
-    }
-  };
-
-  const doRevoke = async () => {
-    if (!revokeArmed) {
-      setRevokeArmed(true);
-      return;
-    }
-    setRevokeArmed(false);
-    setTokenBusy(true);
-    try {
-      const res = await revokeApiToken();
-      if (res.ok) {
-        setRevealed(null);
-        toastBus.handler?.info(
-          lang === "en" ? "API token revoked." : "API 令牌已撤销。",
-        );
-      } else {
-        toastBus.handler?.error(res.message);
-      }
-    } finally {
-      setTokenBusy(false);
-    }
-  };
-
-  const copyRevealed = () => {
-    if (!revealed) return;
-    void copyText(revealed).then((ok) =>
-      ok
-        ? toastBus.handler?.info(lang === "en" ? "Copied" : "已复制")
-        : toastBus.handler?.error(lang === "en" ? "Copy failed" : "复制失败"),
-    );
-  };
-
-  const signOut = () => {
-    void apiLogout().then(() => {
-      if (typeof window !== "undefined") window.location.assign("/app/");
-    });
-  };
-
-  return (
-    <div data-testid="settings-account" className="flex flex-col gap-5">
-      <header>
-        <h1>{t("setAccount")}</h1>
-        {handle ? (
-          <p>
-            @{handle}
-            {isAdmin ? " · admin" : ""}
-          </p>
+        {isAdmin ? (
+          <div className="field" data-testid="reload-field">
+            <label>{t("reloadTitle")}</label>
+            <span className="hint text-pretty">{t("reloadHint")}</span>
+            <div>
+              <Button
+                type="button"
+                variant="outline"
+                data-testid="reload-button"
+                disabled={reloading}
+                onClick={() => void doReload()}
+              >
+                <RefreshCw aria-hidden="true" />
+                {reloading ? t("reloading") : t("reloadButton")}
+              </Button>
+            </div>
+          </div>
         ) : null}
-      </header>
-      <div className="form">
-        <div className="field">
-          <label>{t("accAvatar")}</label>
-          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-            <span className="avatar" style={{ background: avatar }}>
-              {initial}
-            </span>
-            <input
-              type="text"
-              data-testid="account-name"
-              value={displayName}
-              placeholder={handle ?? "you"}
-              onChange={(e) => onName(e.target.value)}
-              style={{ width: 200 }}
-            />
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4 }}>
-            {AVATARS.map((a) => (
-              <button
-                key={a}
-                type="button"
-                data-testid={`avatar-swatch-${a}`}
-                aria-pressed={avatar === a}
-                aria-label={a}
-                onClick={() => onAvatar(a)}
-                style={{
-                  width: 22,
-                  height: 22,
-                  borderRadius: "50%",
-                  background: a,
-                  border: "none",
-                  opacity: avatar === a ? 1 : 0.5,
-                  outline: avatar === a ? "2px solid var(--ink)" : "none",
-                  outlineOffset: 2,
-                }}
-              />
-            ))}
-          </div>
-        </div>
-        <div className="field">
-          <label>{t("accApiToken")}</label>
-          <input
-            type="text"
-            readOnly
-            value={revealed ?? maskToken(null)}
-            data-testid="account-api-token"
-            className="font-mono"
-          />
-          <span className="hint">{t("accApiTokenHint")}</span>
-          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            <button
+        <div className="field" data-testid="logout-field">
+          <div>
+            <Button
               type="button"
-              className="btn ghost mini"
-              data-testid="account-token-issue"
-              disabled={tokenBusy}
-              onClick={() => void doIssue()}
+              variant={logoutConfirm.armed ? "destructive" : "outline"}
+              data-testid="general-logout"
+              aria-pressed={logoutConfirm.armed}
+              onClick={() => logoutConfirm.press(signOut)}
             >
-              {tokenBusy
-                ? lang === "en"
-                  ? "Working…"
-                  : "处理中…"
-                : revealed
-                  ? lang === "en"
-                    ? "Issue another"
-                    : "重新生成"
-                  : lang === "en"
-                    ? "Issue API token"
-                    : "生成 API 令牌"}
-            </button>
-            {revealed ? (
-              <button
-                type="button"
-                className="btn ghost mini"
-                data-testid="account-token-copy"
-                onClick={copyRevealed}
-              >
-                {lang === "en" ? "Copy" : "复制"}
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className={`btn mini ${revokeArmed ? "primary" : "ghost"}`}
-              data-testid="account-token-revoke"
-              disabled={tokenBusy}
-              onClick={() => void doRevoke()}
-            >
-              {revokeArmed
-                ? lang === "en"
-                  ? "Confirm revoke? scripts stop at once"
-                  : "确认撤销?脚本立即失效"
-                : lang === "en"
-                  ? "Revoke token"
-                  : "撤销令牌"}
-            </button>
-            {revokeArmed ? (
-              <button
-                type="button"
-                className="btn ghost mini"
-                onClick={() => setRevokeArmed(false)}
-              >
-                {lang === "en" ? "Cancel" : "取消"}
-              </button>
-            ) : null}
+              {confirmLabel(logoutConfirm.armed, t("logout"), t("logoutConfirm"))}
+            </Button>
           </div>
-        </div>
-        <div>
-          <button
-            type="button"
-            className={`btn ${logoutConfirm.armed ? "danger" : "ghost"}`}
-            data-testid="account-logout"
-            aria-pressed={logoutConfirm.armed}
-            onClick={() => logoutConfirm.press(signOut)}
-          >
-            {confirmLabel(logoutConfirm.armed, t("logout"), t("logoutConfirm"))}
-          </button>
         </div>
       </div>
     </div>

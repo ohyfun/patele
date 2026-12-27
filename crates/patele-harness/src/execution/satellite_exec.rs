@@ -43,7 +43,18 @@ use super::remote_exec::{ExecExit, ExecFile, ExecSpec, ExecStarted};
 /// override / default `PATH` name. The wire `vendor` token is checked
 /// against this allowlist — an unlisted vendor is rejected
 /// (`vendor-not-allowed`), never run.
-const ALLOWED_VENDORS: &[(&str, &str, &str)] = &[("pi", "PATELE_PI_BIN", "pi")];
+const ALLOWED_VENDORS: &[(&str, &str, &str)] = &[
+    (
+        "pi-bolt",
+        super::pi_rpc::spawn_spec::PI_BOLT_BIN_ENV,
+        super::pi_rpc::spawn_spec::PI_BOLT_BIN_NAME,
+    ),
+    (
+        "pi",
+        super::pi_rpc::spawn_spec::PI_BIN_ENV,
+        super::pi_rpc::spawn_spec::PI_BIN_NAME,
+    ),
+];
 
 /// How long the engine waits for the daemon's [`ExecSpec`] first frame
 /// after the exec link is up.

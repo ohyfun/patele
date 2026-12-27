@@ -23,8 +23,8 @@ Open the Web address printed in your terminal from any desktop or mobile browser
 
 - **Projects & Sessions:** Click **+ New project…** on Home to add any local directory. Pick a Pi model, paste screenshots or files, and chat. Click any past session in the sidebar to resume it with full context.
 - **Files:** Open the right-side file browser to read source files or preview Markdown / HTML beside your chat.
-- **Team:** Watch live cross-agent delegation trees, active models, and daily spend; click any node to open its chat.
-- **Settings:** General (language / theme) and Account (avatar, personal API token, sign out); admins also manage users.
+- **Schedule & Share:** Use the clock icon in the composer for one-shot delayed messages, the sidebar **Schedule task** page for recurring cron tasks, and a chat's gear menu to publish one read-only share link.
+- **Settings:** **General** (English / 中文, light / dark theme, reload Pi config, sign out), **Shares** (manage public links); admins also get **Console** (bash/fish shell as the daemon user + files) and **Admin** (user management).
 
 ---
 

@@ -48,14 +48,14 @@ fn trait_signature_compile_time_guarantee() {
 
 #[test]
 fn adapter_names_are_stable_strings() {
-    let adapter = PiRpcAdapter::new(role_reader());
+    let adapter = PiRpcAdapter::new(AgentVendor::Pi, role_reader());
     assert_eq!(adapter.name(), PI_RPC_ADAPTER_NAME);
     assert_eq!(adapter.name(), "pi-rpc");
 }
 
 #[test]
 fn adapter_vendor_routing() {
-    let adapter = PiRpcAdapter::new(role_reader());
+    let adapter = PiRpcAdapter::new(AgentVendor::Pi, role_reader());
     assert_eq!(adapter.vendor(), AgentVendor::Pi);
 }
 

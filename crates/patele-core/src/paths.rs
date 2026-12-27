@@ -26,9 +26,10 @@ const DEFAULT_ROUTING_NOTES: &str = "# patele routing notes\n\n\
 Your division of labor, in your own words. Sessions that call `status` receive\n\
 this file verbatim; patele never parses, merges, or acts on it.\n\n\
 ## Harness patele drives\n\n\
-This fork drives one agent harness (hire it via `agent` or the web/IM\n\
-entry points):\n\n\
-- `pi` — Pi (local-only harness)\n\n\
+This fork drives two Pi-compatible backends (hire one via `agent` or the\n\
+web/IM entry points; they share one protocol, agent dir and session format):\n\n\
+- `pi-bolt` — Pi-Bolt, the faster rewrite of Pi (default when installed)\n\
+- `pi` — Pi (upstream Node CLI, fallback when Pi-Bolt is absent)\n\n\
 Whether it is actually installed on this machine — with its version and\n\
 advisory model + effort catalog — arrives live in the vendor panel of the\n\
 same `status` response as these notes. Trust that panel, not a list here.\n\n\
@@ -175,12 +176,6 @@ impl PatelePaths {
     /// `~/.patele/` subdir.
     pub fn hub_cache_dir(&self) -> PathBuf {
         self.cache_dir().join("hub")
-    }
-
-    /// `~/.patele/skills/` — the user-level global skill library. Skills may
-    /// use nested ids and are discovered by their `<id>/SKILL.md` entrypoint.
-    pub fn skills_dir(&self) -> PathBuf {
-        self.root.join("skills")
     }
 
     /// Global user-authored routing notes. They are an advisory fallback for
@@ -374,8 +369,8 @@ pub struct ProjectSessionContext {
 /// hook.sh dispatcher), `run/` (live sockets), `state/` (everything the daemon
 /// writes — `progress/`, `im/`, `harness/`, `pty/`, the pidfile), `secrets/`
 /// (0700 — `web-token`, `im-credentials.json`, `users/<id>.json`), and `cache/`
-/// (deletable — `hub/`), and `skills/` (the user-level global skill library).
-/// Subdirectories are created lazily by their writers (`create_dir_all`);
+/// (deletable — `hub/`). Subdirectories are created lazily by their writers
+/// (`create_dir_all`);
 /// this is the top-level manifest the doctor tolerates.
 ///
 /// `runs/` holds one directory per `patele flow run` (journal + script +
@@ -385,12 +380,9 @@ pub struct ProjectSessionContext {
 ///
 /// `flows/` is the user-global rung of flow-script lookup — the fallback under
 /// a project's own `.agents/flows/`, exactly as `hooks/` is the fallback under
-/// a project's `.patele/hooks/`. It sits beside `skills/` because it is the
-/// same kind of thing: user-authored content the engine only ever reads.
+/// a project's `.patele/hooks/`.
 pub fn canonical_home_dirs() -> &'static [&'static str] {
-    &[
-        "hooks", "run", "state", "secrets", "cache", "skills", "runs", "flows",
-    ]
+    &["hooks", "run", "state", "secrets", "cache", "runs", "flows"]
 }
 
 /// Idempotently materialize the global `~/.patele/` home so any
@@ -729,17 +721,6 @@ mod tests {
                 .join(".patele")
                 .join("routing.md")
         );
-    }
-
-    #[test]
-    fn skills_dir_is_in_canonical_manifest_and_home_ensure_creates_it() {
-        let tmp = TempDir::new().unwrap();
-        let paths = paths(&tmp);
-
-        assert_eq!(paths.skills_dir(), paths.root.join("skills"));
-        assert!(canonical_home_dirs().contains(&"skills"));
-        ensure_patele_home(&paths).unwrap();
-        assert!(paths.skills_dir().is_dir());
     }
 
     #[test]

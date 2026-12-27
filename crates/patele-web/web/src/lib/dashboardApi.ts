@@ -63,18 +63,35 @@ export interface DashboardRequestOptions {
   background?: boolean;
 }
 
+// Conditional-GET memo: the dashboard route serves a strong ETag, so an
+// unchanged project list answers 304 with no body (and no re-render work).
+let dashboardEtag: string | null = null;
+let dashboardRows: DashboardRow[] | null = null;
+
 export async function fetchDashboard(options: DashboardRequestOptions = {}): Promise<DashboardRow[]> {
+  const headers = new Headers(options.background ? backgroundHeaders() : undefined);
+  if (dashboardEtag) headers.set("If-None-Match", dashboardEtag);
   const init: RequestInit = { credentials: "same-origin" };
   if (options.signal) init.signal = options.signal;
-  if (options.background) init.headers = backgroundHeaders();
+  if (options.background) init.headers = headers;
+  else if (dashboardEtag) init.headers = headers;
   const resp = await fetch("/api/v1/projects", init);
   if (resp.status === 401) {
+    dashboardEtag = null;
+    dashboardRows = null;
     throw new Error("UNAUTHENTICATED");
+  }
+  if (resp.status === 304 && dashboardRows) {
+    return dashboardRows;
   }
   if (!resp.ok) {
     throw new Error(`/api/v1/projects: ${resp.status}`);
   }
-  return (await resp.json()) as DashboardRow[];
+  const rows = (await resp.json()) as DashboardRow[];
+  const etag = resp.headers.get("etag");
+  dashboardEtag = etag;
+  dashboardRows = rows;
+  return rows;
 }
 
 /** The created-project resource returned by a 201 from `POST /api/v1/projects`

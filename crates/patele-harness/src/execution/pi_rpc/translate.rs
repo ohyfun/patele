@@ -101,6 +101,24 @@ impl PiTurnTranslator {
                     TranslateOutput::default()
                 }
             },
+            PiEvent::MessageDelta { delta } => {
+                // Streaming text: a display-only ItemUpdated pulse carrying the
+                // delta. The pump forwards it web-only; the terminal
+                // `MessageEnd` still produces the authoritative AgentMessage.
+                if delta.is_empty() {
+                    TranslateOutput::default()
+                } else {
+                    TranslateOutput {
+                        events: vec![ThreadEvent::ItemUpdated {
+                            item: crate::ThreadItem {
+                                id: format!("{}-stream", active.turn_id),
+                                details: crate::ThreadItemDetails::AgentMessage(delta),
+                            },
+                        }],
+                        settled: false,
+                    }
+                }
+            }
             PiEvent::CompactionEnd { usage } => {
                 if let Some(usage) = usage {
                     active.add_usage(usage);
@@ -230,22 +248,24 @@ impl PiTurnTranslator {
             "length" => {
                 terminal_failure(active, "max_tokens", "Pi exhausted the output token window")
             }
-            "error" => terminal_failure(
-                active,
-                "vendor_error",
-                terminal
+            "error" => {
+                let message = terminal
                     .error_message
                     .as_deref()
-                    .unwrap_or("Pi provider returned an error"),
-            ),
-            "aborted" => terminal_failure(
-                active,
-                "aborted",
-                terminal
+                    .map(crate::execution::error_text::condense_vendor_error)
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| "Pi provider returned an error".to_string());
+                terminal_failure(active, "vendor_error", &message)
+            }
+            "aborted" => {
+                let message = terminal
                     .error_message
                     .as_deref()
-                    .unwrap_or("Pi turn aborted"),
-            ),
+                    .map(crate::execution::error_text::condense_vendor_error)
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| "Pi turn aborted".to_string());
+                terminal_failure(active, "aborted", &message)
+            }
             unknown => terminal_failure(
                 active,
                 "protocol",
@@ -266,6 +286,13 @@ impl TurnBuffer {
     fn ingest_message(&mut self, message: &Value) -> Result<Option<String>, String> {
         match message.get("role").and_then(Value::as_str) {
             Some("assistant") => {
+                // A preliminary `stopReason: "pending"` message is not the
+                // finished one: its usage must not be folded (the final
+                // message_end for the same turn reports the same usage).
+                let stop_reason = required_string(message, "stopReason")?;
+                if stop_reason == "pending" {
+                    return Ok(None);
+                }
                 let usage: PiUsage =
                     serde_json::from_value(message.get("usage").cloned().unwrap_or(Value::Null))
                         .map_err(|error| format!("invalid Pi assistant usage: {error}"))?;
@@ -277,10 +304,6 @@ impl TurnBuffer {
                     .or_else(|| message.get("model").and_then(Value::as_str))
                     .ok_or_else(|| "Pi assistant message missing model".to_string())?;
                 self.model = Some(format!("{provider}/{model}"));
-                let stop_reason = required_string(message, "stopReason")?;
-                if stop_reason == "pending" {
-                    return Ok(None);
-                }
                 let content = message
                     .get("content")
                     .and_then(Value::as_array)

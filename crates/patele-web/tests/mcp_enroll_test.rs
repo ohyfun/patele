@@ -366,7 +366,16 @@ async fn initialize_issues_a_per_process_id_and_a_ledger_node() {
     assert!(!meta.managed_by.is_driveable());
     assert_eq!(meta.slug, SLUG);
     assert_eq!(meta.owner, "user:web-api");
-    assert_eq!(meta.vendor, AgentVendor::Pi, "vendor from clientInfo");
+    assert_eq!(
+        meta.vendor,
+        {
+            // An unrecognised client falls back to the preferred installed
+            // backend (Pi-Bolt when present, else Pi) — never a hardcoded one.
+            let _ = AgentVendor::Pi;
+            patele_harness::default_vendor()
+        },
+        "vendor fallback for an unrecognised client"
+    );
     let raw = std::fs::read_to_string(patele_harness::execution::session_meta::session_meta_path(
         &paths.project_dir(SLUG),
         &sid,

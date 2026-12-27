@@ -57,8 +57,8 @@ async fn tenant_token_keeps_only_user_management() {
     let addr = spawn(state).await;
     let c = client();
 
-    // Shared operational/library surfaces are available to every identity.
-    for path in ["/api/v1/hosts", "/api/v1/skills"] {
+    // Shared operational surfaces are available to every identity.
+    for path in ["/api/v1/hosts"] {
         let r = c
             .get(format!("http://{addr}{path}"))
             .header("Authorization", format!("Bearer patele:{tenant_tok}"))
@@ -101,28 +101,6 @@ async fn tenant_token_keeps_only_user_management() {
         .unwrap();
     assert_eq!(me_tenant["is_admin"], serde_json::json!(false));
     assert_eq!(me_tenant["handle"], serde_json::json!("alice"));
-
-    // `/auth/token` returns the CALLER's own wire token — NEVER the admin's (a
-    // tenant getting the bootstrap token would be a privilege escalation).
-    let tok: serde_json::Value = c
-        .get(format!("http://{addr}/api/v1/auth/token"))
-        .header("Authorization", format!("Bearer patele:{tenant_tok}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(
-        tok["wire_token"],
-        serde_json::json!(format!("patele:{tenant_tok}")),
-        "tenant gets its OWN token",
-    );
-    assert_ne!(
-        tok["wire_token"],
-        serde_json::json!(format!("patele:{ADMIN_HEX}")),
-        "must NOT leak the admin/bootstrap token",
-    );
 
     // Projects: the tenant owns none → empty list (admin's projects don't leak).
     let projects: serde_json::Value = c
@@ -271,24 +249,6 @@ async fn session_cookie_beats_stale_bearer_header() {
         "the tenant's session must beat a stale admin Bearer",
     );
     assert_eq!(me["handle"], serde_json::json!("alice"));
-
-    // Account endpoints act on the SESSION's account even when a stale bearer is
-    // present: rotating issues the tenant's token, never the admin's.
-    let tok: serde_json::Value = c
-        .post(format!("http://{addr}/api/v1/auth/token"))
-        .header("Cookie", format!("patele_session={session}"))
-        .header("Authorization", format!("Bearer patele:{ADMIN_HEX}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let wire = tok["wire_token"].as_str().unwrap_or_default().to_string();
-    assert!(
-        wire.starts_with("patele:") && wire != format!("patele:{ADMIN_HEX}"),
-        "the rotated token belongs to the session's account: {tok}",
-    );
 
     // Fallback intact: a Bearer with NO cookie still resolves (scripts / CLI).
     let me_bearer: serde_json::Value = c
@@ -486,4 +446,40 @@ async fn fleet_surfaces_are_owner_scoped() {
         serde_json::json!("adminproj"),
         "the owner still sees its own projects on the host page",
     );
+}
+
+#[tokio::test]
+async fn tenant_cannot_reload_models_or_call_internal_hooks() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    std::fs::create_dir_all(&paths.root).unwrap();
+    let mut reg = TenantRegistry::default();
+    let tenant = reg.add("alice");
+    reg.save(&paths.users_dir()).unwrap();
+    let tenant_tok = tenant.web_token.clone();
+
+    let state = AppState::with_auth(paths, AuthState::enabled(ADMIN_HEX.into()));
+    let addr = spawn(state).await;
+    let c = client();
+    let auth = format!("Bearer patele:{tenant_tok}");
+
+    // Reload spawns a host-local probe and rewrites shared state: admin-only.
+    let reload = c
+        .post(format!("http://{addr}/api/v1/reload"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reload.status(), 403, "tenant cannot trigger reload");
+
+    // The local hook feed resolves arbitrary cwd/sid and writes .patele
+    // markers: admin-only for every kind.
+    let hook = c
+        .post(format!("http://{addr}/internal/hook/progress-append/turn"))
+        .header("Authorization", &auth)
+        .json(&serde_json::json!({"cwd": "/tmp", "session_id": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hook.status(), 403, "tenant cannot drive the hook feed");
 }

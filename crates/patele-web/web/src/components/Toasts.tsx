@@ -28,20 +28,52 @@ interface Toast {
 const ToastContext = createContext<ToastApi | null>(null);
 
 const TOAST_LIFETIME_MS = 6000;
+/** Cap visible toasts so a burst of failures cannot cover the mobile composer. */
+const MAX_VISIBLE_TOASTS = 4;
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const nextId = useRef(1);
+  const timers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
 
   const dismiss = useCallback((id: number) => {
+    const timer = timers.current.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timers.current.delete(id);
+    }
     setToasts((t) => t.filter((toast) => toast.id !== id));
+  }, []);
+
+  useEffect(() => {
+    const pending = timers.current;
+    return () => {
+      for (const timer of pending.values()) clearTimeout(timer);
+      pending.clear();
+    };
   }, []);
 
   const push = useCallback(
     (message: string, kind: ToastKind = "info") => {
       const id = nextId.current++;
-      setToasts((t) => [...t, { id, kind, message }]);
-      setTimeout(() => dismiss(id), TOAST_LIFETIME_MS);
+      setToasts((t) => {
+        const next = [...t, { id, kind, message }];
+        while (next.length > MAX_VISIBLE_TOASTS) {
+          const dropped = next.shift();
+          if (dropped) {
+            const timer = timers.current.get(dropped.id);
+            if (timer !== undefined) {
+              clearTimeout(timer);
+              timers.current.delete(dropped.id);
+            }
+          }
+        }
+        return next;
+      });
+      timers.current.set(
+        id,
+        setTimeout(() => dismiss(id), TOAST_LIFETIME_MS),
+      );
     },
     [dismiss],
   );
@@ -60,10 +92,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       {children}
       {/* v0.8.24 Track A — prototype `#toast`: bottom-center ink pill.
           Errors keep a red wash so failures stay distinguishable. */}
-      <div
-        className="fixed bottom-[26px] left-1/2 -translate-x-1/2 z-[200] flex flex-col items-center gap-2 max-w-[90vw]"
-        style={{ pointerEvents: "none" }}
-      >
+      <div className="toast-stack">
         {toasts.map((t) => (
           <div
             key={t.id}
@@ -83,8 +112,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             <span className="flex-1 break-words">{t.message}</span>
             <button
               onClick={() => dismiss(t.id)}
-              className="cursor-pointer opacity-70 hover:opacity-100"
-              aria-label="Dismiss"
+              className="ml-1 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-base leading-none opacity-70 hover:opacity-100"
+              aria-label={typeof document !== "undefined" && document.documentElement.lang.startsWith("zh") ? "关闭" : "Dismiss"}
             >
               &times;
             </button>

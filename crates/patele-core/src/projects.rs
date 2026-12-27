@@ -260,31 +260,110 @@ pub struct NewProjectReport {
 /// anything is written, so no entry can register a second project over the
 /// same `.patele/` (or restamp another owner's `state.json`). Callers resolve
 /// it to the existing project (see [`local_project_at`]).
+///
+/// The reverse direction is refused too: a slug already registered for a
+/// DIFFERENT directory is [`ProjectSlugTaken`] rather than silently retargeted.
+/// Retargeting used to be what `upsert_project` did, which made `create_project`
+/// drop the previous project out of the catalog while its directory stayed on
+/// disk. Only `patele init --force` may retarget
+/// ([`create_project_retargeting`]).
+///
+/// The directory/slug checks run again under the config-registry lock right
+/// before the entry is written, so two concurrent creates that picked the same
+/// slug (`pick_unused_project_slug` + `create_project` is not one atomic step)
+/// cannot overwrite each other's entry — the loser gets [`ProjectSlugTaken`]
+/// and re-picks.
 pub fn create_project(paths: &PatelePaths, new: &NewProject<'_>) -> Result<NewProjectReport> {
-    if let Some(existing) = local_project_at(&paths.root, new.dir)? {
-        if existing.slug != new.slug {
+    create_project_inner(paths, new, false)
+}
+
+/// Like [`create_project`] but allowed to point an already-registered slug at
+/// a different directory (the entry is rewritten). ONLY for an explicit
+/// `patele init --force`; every other entry point must use [`create_project`]
+/// so one project can never silently replace another.
+pub fn create_project_retargeting(
+    paths: &PatelePaths,
+    new: &NewProject<'_>,
+) -> Result<NewProjectReport> {
+    create_project_inner(paths, new, true)
+}
+
+fn create_project_inner(
+    paths: &PatelePaths,
+    new: &NewProject<'_>,
+    allow_retarget: bool,
+) -> Result<NewProjectReport> {
+    // Fail before writing anything: the directory is another project, or the
+    // slug belongs to another directory.
+    let cfg = crate::config::load(&paths.root).context("read ~/.patele/config.yaml")?;
+    check_registry_conflicts(&cfg, new, allow_retarget)?;
+    let report = scaffold_project(paths, new)?;
+    let entry = crate::config::ProjectEntry {
+        slug: new.slug.to_string(),
+        path: new.dir.to_path_buf(),
+        host: crate::host_registry::LOCAL_HOST.to_string(),
+        remote_slug: None,
+        remote_path: None,
+        team: report.team.clone(),
+        installed_at: chrono::Utc::now(),
+    };
+    // Re-check under the registry lock: a concurrent create may have registered
+    // this slug (or this directory) since the pre-flight read.
+    crate::config::mutate(&paths.root, |cfg| {
+        check_registry_conflicts(cfg, new, allow_retarget)?;
+        if let Some(existing) = cfg.projects.iter_mut().find(|p| p.slug == new.slug) {
+            *existing = entry;
+        } else {
+            cfg.projects.push(entry);
+        }
+        Ok(())
+    })
+    .context("register project in ~/.patele/config.yaml")?;
+    Ok(report)
+}
+
+/// The registry rules a create must satisfy: one directory is one project and
+/// one slug names one directory.
+fn check_registry_conflicts(
+    cfg: &crate::config::PateleConfig,
+    new: &NewProject<'_>,
+    allow_retarget: bool,
+) -> Result<()> {
+    let wanted = dir_identity(new.dir);
+    for entry in &cfg.projects {
+        let local = entry.host == crate::host_registry::LOCAL_HOST;
+        let same_dir = local && dir_identity(&entry.path) == wanted;
+        if same_dir && entry.slug != new.slug {
             return Err(ProjectDirTaken {
-                slug: existing.slug,
-                dir: existing.path,
+                slug: entry.slug.clone(),
+                dir: entry.path.clone(),
+            }
+            .into());
+        }
+        if !same_dir && entry.slug == new.slug && !allow_retarget {
+            return Err(ProjectSlugTaken {
+                slug: entry.slug.clone(),
+                path: entry.path.clone(),
             }
             .into());
         }
     }
-    let report = scaffold_project(paths, new)?;
-    crate::config::upsert_project(
-        &paths.root,
-        crate::config::ProjectEntry {
-            slug: new.slug.to_string(),
-            path: new.dir.to_path_buf(),
-            host: crate::host_registry::LOCAL_HOST.to_string(),
-            remote_slug: None,
-            remote_path: None,
-            team: report.team.clone(),
-            installed_at: chrono::Utc::now(),
-        },
-    )
-    .context("register project in ~/.patele/config.yaml")?;
-    Ok(report)
+    Ok(())
+}
+
+/// [`create_project`] refused to move an already-registered slug onto another
+/// directory. Callers re-pick a free slug (the catalog's numeric suffix) and
+/// retry; nothing on disk belongs to the refused attempt's slug.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "slug `{slug}` is already registered for {} (refusing to silently retarget it)",
+    path.display()
+)]
+pub struct ProjectSlugTaken {
+    /// The slug that is already in the catalog.
+    pub slug: String,
+    /// The directory it currently points at.
+    pub path: PathBuf,
 }
 
 /// [`create_project`] refused a second slug for a directory that already is a
@@ -1343,5 +1422,184 @@ mod tests {
         assert!(!data_home.join(".claude").exists());
         assert!(!data_home.join("AGENTS.md").exists());
         assert!(!data_home.join("CLAUDE.md").exists());
+    }
+
+    fn race_paths(tmp: &tempfile::TempDir) -> PatelePaths {
+        PatelePaths {
+            root: tmp.path().join("home"),
+            projects_root: tmp.path().join("projects"),
+        }
+    }
+
+    /// A slug already registered for ANOTHER directory must never be
+    /// retargeted silently — that is how an existing workspace drops out of the
+    /// catalog. The refused attempt writes nothing.
+    #[test]
+    fn create_project_refuses_to_retarget_a_registered_slug() {
+        ensure_isolation();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = race_paths(&tmp);
+        let first = tmp.path().join("first");
+        create_project(
+            &paths,
+            &NewProject {
+                slug: "demo",
+                dir: &first,
+                team: None,
+                owner: Some("user:alice"),
+            },
+        )
+        .unwrap();
+
+        let second = tmp.path().join("second");
+        let err = create_project(
+            &paths,
+            &NewProject {
+                slug: "demo",
+                dir: &second,
+                team: None,
+                owner: Some("user:bob"),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.downcast_ref::<ProjectSlugTaken>().is_some(),
+            "expected ProjectSlugTaken, got: {err:#}"
+        );
+        assert!(
+            !second.exists(),
+            "the refused attempt must not touch the second directory"
+        );
+        let cfg = crate::config::load(&paths.root).unwrap();
+        assert_eq!(cfg.projects.len(), 1);
+        assert_eq!(cfg.projects[0].slug, "demo");
+        assert_eq!(
+            std::fs::canonicalize(&cfg.projects[0].path).unwrap(),
+            std::fs::canonicalize(&first).unwrap(),
+            "the existing entry must still point at its own directory"
+        );
+        let state = ProjectState::load(&PatelePaths::project_state_in(&first)).unwrap();
+        assert_eq!(state.owner.as_deref(), Some("user:alice"));
+    }
+
+    /// `patele init --force` is the one caller allowed to retarget a slug.
+    #[test]
+    fn create_project_retargeting_moves_the_entry_explicitly() {
+        ensure_isolation();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = race_paths(&tmp);
+        let first = tmp.path().join("first");
+        create_project(
+            &paths,
+            &NewProject {
+                slug: "demo",
+                dir: &first,
+                team: None,
+                owner: None,
+            },
+        )
+        .unwrap();
+        let second = tmp.path().join("second");
+        create_project_retargeting(
+            &paths,
+            &NewProject {
+                slug: "demo",
+                dir: &second,
+                team: None,
+                owner: None,
+            },
+        )
+        .unwrap();
+        let cfg = crate::config::load(&paths.root).unwrap();
+        assert_eq!(cfg.projects.len(), 1);
+        assert_eq!(
+            std::fs::canonicalize(&cfg.projects[0].path).unwrap(),
+            std::fs::canonicalize(&second).unwrap()
+        );
+        // The old directory keeps its files: retargeting moves the catalog
+        // entry, never the data.
+        assert!(PatelePaths::project_state_in(&first).is_file());
+    }
+
+    /// Two concurrent creates that picked the SAME slug: exactly one keeps the
+    /// slug, the other is refused with ProjectSlugTaken instead of overwriting
+    /// the winner's catalog entry.
+    #[test]
+    fn concurrent_creates_with_the_same_slug_keep_one_owner() {
+        ensure_isolation();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = race_paths(&tmp);
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let paths = paths.clone();
+            let dir = tmp.path().join(format!("race-{i}"));
+            handles.push(std::thread::spawn(move || {
+                let result = create_project(
+                    &paths,
+                    &NewProject {
+                        slug: "race",
+                        dir: &dir,
+                        team: None,
+                        owner: None,
+                    },
+                );
+                (result.is_ok(), result.err().map(|e| format!("{e:#}")))
+            }));
+        }
+        let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let winners = outcomes.iter().filter(|(ok, _)| *ok).count();
+        assert_eq!(
+            winners, 1,
+            "exactly one create may register the slug: {outcomes:?}"
+        );
+        for (ok, err) in &outcomes {
+            if !ok {
+                let msg = err.clone().unwrap_or_default();
+                assert!(
+                    msg.contains("already registered"),
+                    "losers must report the slug collision, got: {msg}"
+                );
+            }
+        }
+        let cfg = crate::config::load(&paths.root).unwrap();
+        let race: Vec<_> = cfg.projects.iter().filter(|p| p.slug == "race").collect();
+        assert_eq!(race.len(), 1, "the catalog holds exactly one `race` entry");
+    }
+
+    /// Concurrent creates with distinct slugs must all survive in the registry
+    /// (config.yaml is read-modify-write; unlocked, the last saver dropped the
+    /// others).
+    #[test]
+    fn concurrent_creates_with_distinct_slugs_register_every_project() {
+        ensure_isolation();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = race_paths(&tmp);
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let paths = paths.clone();
+            let dir = tmp.path().join(format!("proj-{i}"));
+            handles.push(std::thread::spawn(move || {
+                let slug = format!("proj-{i}");
+                create_project(
+                    &paths,
+                    &NewProject {
+                        slug: &slug,
+                        dir: &dir,
+                        team: None,
+                        owner: None,
+                    },
+                )
+                .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let cfg = crate::config::load(&paths.root).unwrap();
+        assert_eq!(
+            cfg.projects.len(),
+            8,
+            "every concurrent create must have its catalog entry"
+        );
     }
 }

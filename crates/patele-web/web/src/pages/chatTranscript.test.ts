@@ -660,3 +660,10 @@ describe("chatTranscript fold row time (GitHub #186 B)", () => {
     expect(rows[0]!.content).toContain("×2");
   });
 });
+
+describe("chatTranscript streaming deltas", () => {
+  it("never turns delta frames into transcript rows (display-only streamText)", () => {
+    expect(appendEvent([], { kind: "delta", content: "tok" })).toEqual([]);
+    expect(appendEvent([], { kind: "delta", content: "tok" })).toHaveLength(0);
+  });
+});

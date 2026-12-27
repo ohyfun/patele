@@ -31,7 +31,7 @@ const EXPERIENCE_REL: &str = ".patele/experience.jsonl";
 /// One line in `experience.jsonl` — tagged by `kind`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-#[allow(clippy::large_enum_variant)] // turn carries usage + skills map; line-oriented
+#[allow(clippy::large_enum_variant)] // turn carries usage; line-oriented
 pub enum ExperienceRecord {
     Turn(TurnExperience),
     Verdict(VerdictExperience),
@@ -60,9 +60,6 @@ pub struct TurnExperience {
     /// First 12 hex of sha256(`.claude/agents/<role>.md`) at spawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_sha: Option<String>,
-    /// Per-skill content digests at spawn (see [`skills_fingerprint`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skills_sha: Option<BTreeMap<String, String>>,
     pub signals: TurnSignals,
 }
 
@@ -144,79 +141,8 @@ pub fn role_fingerprint(project_dir: &Path, role: &str) -> Option<String> {
     Some(short_sha256(&bytes))
 }
 
-/// Per-skill digests under `.claude/skills/<id>/`.
-///
-/// For each skill directory, digest = first 12 hex of sha256 over the sorted
-/// lines `"<relpath>:<sha256(content)>"` of every regular file under that
-/// skill (recursive, deterministic). Returns `None` when no skill directories
-/// exist; `Some(map)` when at least one skill dir is present (values may
-/// still hash empty dirs as the digest of zero lines).
-pub fn skills_fingerprint(project_dir: &Path) -> Option<BTreeMap<String, String>> {
-    let skills_root = project_dir.join(".claude").join("skills");
-    let entries = fs::read_dir(&skills_root).ok()?;
-    let mut map = BTreeMap::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(id) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        map.insert(id, skill_dir_digest(&path));
-    }
-    if map.is_empty() {
-        None
-    } else {
-        Some(map)
-    }
-}
-
-/// Digest of one skill directory: sha256 over sorted `"relpath:content_sha"` lines.
-fn skill_dir_digest(skill_dir: &Path) -> String {
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    collect_skill_files(skill_dir, skill_dir, &mut pairs);
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut hasher = Sha256::new();
-    for (rel, content_sha) in &pairs {
-        hasher.update(rel.as_bytes());
-        hasher.update(b":");
-        hasher.update(content_sha.as_bytes());
-        hasher.update(b"\n");
-    }
-    hex12(hasher.finalize())
-}
-
-fn collect_skill_files(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            collect_skill_files(root, &path, out);
-        } else if meta.is_file() {
-            let Ok(rel) = path.strip_prefix(root) else {
-                continue;
-            };
-            let relpath = rel.to_string_lossy().replace('\\', "/");
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            out.push((relpath, full_sha256_hex(&bytes)));
-        }
-    }
-}
-
 fn short_sha256(bytes: &[u8]) -> String {
     hex12(Sha256::digest(bytes))
-}
-
-fn full_sha256_hex(bytes: &[u8]) -> String {
-    hex_full(Sha256::digest(bytes))
 }
 
 fn hex_full(digest: impl AsRef<[u8]>) -> String {
@@ -305,10 +231,6 @@ pub fn rebuild_experience(
                     role_fingerprint(project_dir, &role)
                 }
             });
-            let skills_sha = meta
-                .as_ref()
-                .and_then(|m| m.skills_sha.clone())
-                .or_else(|| skills_fingerprint(project_dir));
             let cost_vendor = meta
                 .as_ref()
                 .map(|m| m.vendor.cost_vendor())
@@ -356,7 +278,6 @@ pub fn rebuild_experience(
                     cost_usd,
                     duration_ms: None,
                     role_sha: role_sha.clone(),
-                    skills_sha: skills_sha.clone(),
                     signals: TurnSignals {
                         tool_calls,
                         steered: false,
@@ -425,7 +346,6 @@ mod tests {
             cost_usd: Some(0.001),
             duration_ms: Some(100),
             role_sha: Some("ab12cd34ef56".into()),
-            skills_sha: None,
             signals: TurnSignals {
                 tool_calls: 3,
                 steered: false,
@@ -522,24 +442,6 @@ mod tests {
     }
 
     #[test]
-    fn skills_fingerprint_deterministic_and_changes_with_content() {
-        let tmp = TempDir::new().unwrap();
-        assert!(skills_fingerprint(tmp.path()).is_none());
-
-        let skill = tmp.path().join(".claude").join("skills").join("ci-watcher");
-        fs::create_dir_all(&skill).unwrap();
-        fs::write(skill.join("SKILL.md"), b"watch ci").unwrap();
-        let a = skills_fingerprint(tmp.path()).unwrap();
-        let b = skills_fingerprint(tmp.path()).unwrap();
-        assert_eq!(a, b);
-        assert_eq!(a.get("ci-watcher").unwrap().len(), 12);
-
-        fs::write(skill.join("SKILL.md"), b"watch ci harder").unwrap();
-        let c = skills_fingerprint(tmp.path()).unwrap();
-        assert_ne!(a.get("ci-watcher"), c.get("ci-watcher"));
-    }
-
-    #[test]
     fn rebuild_prefers_vendor_reported_turn_cost() {
         let tmp = TempDir::new().unwrap();
         let project = tmp.path();
@@ -567,11 +469,11 @@ mod tests {
             origin: super::super::session_meta::SessionOrigin::Patele,
             title: None,
             title_source: None,
+            title_updated_at: None,
             turn_count: 1,
             cost_usd: None,
             tokens_total: None,
             role_sha: None,
-            skills_sha: None,
             trigger: None,
             parent_sid: None,
             spawned_by_role: None,
@@ -645,11 +547,11 @@ mod tests {
             origin: super::super::session_meta::SessionOrigin::Patele,
             title: None,
             title_source: None,
+            title_updated_at: None,
             turn_count: 1,
             cost_usd: None,
             tokens_total: None,
             role_sha: Some("deadbeef0001".into()),
-            skills_sha: None,
             trigger: None,
             parent_sid: None,
             spawned_by_role: None,

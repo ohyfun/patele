@@ -1133,9 +1133,9 @@ async fn rename_session_denies_cross_tenant_project() {
     );
 }
 
-// ── composer attachments (uploads + skills + turn weaving) ─────────────────────
+// ── composer attachments (uploads + turn weaving) ──────────────────────────────
 
-/// Seed `<project_dir>/.patele/state.json` so the uploads/skills endpoints'
+/// Seed `<project_dir>/.patele/state.json` so the uploads endpoint's
 /// unknown-project gate passes (existence check only).
 fn seed_project_state(project_dir: &std::path::Path, slug: &str) {
     let dir = project_dir.join(".patele");
@@ -1227,411 +1227,11 @@ async fn upload_then_turn_weaves_attachment_lines_into_turn_text() {
     );
 }
 
-/// Skills: GET lists the project's installed `.claude/skills/<id>/SKILL.md`;
-/// attaching one to a (text-less) turn appends a self-describing
-/// read-and-follow line — the vendor-generic skill mechanism.
-#[tokio::test]
-async fn skill_list_and_attach_names_skill_file_in_turn() {
-    let tmp = TempDir::new().unwrap();
-    let paths = fake_paths(tmp.path());
-    let project_dir = paths.projects_root.join("demo");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    seed_project_state(&project_dir, "demo");
-    let skill_dir = project_dir
-        .join(".claude")
-        .join("skills")
-        .join("deep-research");
-    std::fs::create_dir_all(&skill_dir).unwrap();
-    std::fs::write(
-        skill_dir.join("SKILL.md"),
-        "---\nname: deep-research\ndescription: fan-out research harness\n---\nbody\n",
-    )
-    .unwrap();
-
-    let factory = Arc::new(|vendor, _protocol| {
-        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
-    });
-    let gateway =
-        patele_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
-    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
-    let client = reqwest::Client::new();
-    let base = format!("http://{addr}/api/v1");
-
-    // 1. The picker face lists the installed skill with its description.
-    let skills: Value = client
-        .get(format!("{base}/projects/demo/skills"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(skills[0]["skill"], "deep-research");
-    assert_eq!(skills[0]["description"], "fan-out research harness");
-
-    // 2. Attach the skill to a turn with EMPTY text (attachments make a bare
-    //    send meaningful) → 202 + the self-describing skill line.
-    let created = client
-        .post(format!("{base}/projects/demo/sessions"))
-        .json(&serde_json::json!({"role": "", "vendor": "pi"}))
-        .send()
-        .await
-        .unwrap();
-    let sid = created.json::<Value>().await.unwrap()["sid"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let turned = client
-        .post(format!("{base}/sessions/{sid}/turn"))
-        .json(&serde_json::json!({
-            "text": "",
-            "attachments": [{"kind": "skill", "name": "deep-research"}],
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(turned.status(), 202);
-    let turns =
-        patele_harness::execution::turns_mirror::read_all_turns(&project_dir, &sid).unwrap();
-    let user_text = turns
-        .iter()
-        .map(|t| t.user.clone())
-        .find(|u| !u.is_empty())
-        .expect("user turn mirrored");
-    // The one neutral rendering (this fork drives pi only): the line names
-    // the skill and points at its SKILL.md — no vendor sigil anywhere.
-    assert!(
-        user_text.contains("[skill \"deep-research\" attached"),
-        "the turn carries the neutral skill line: {user_text}"
-    );
-    assert!(
-        user_text.contains("SKILL.md"),
-        "the line names the SKILL.md path: {user_text}"
-    );
-}
-
-/// The user-level library is injected through `AppState.paths`, lists nested
-/// ids, and attaches by absolute path without creating a project skill copy.
-#[tokio::test]
-async fn global_skill_list_and_nested_attach_use_library_path_only() {
-    let tmp = TempDir::new().unwrap();
-    let paths = fake_paths(tmp.path());
-    let project_dir = paths.projects_root.join("demo");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    seed_project_state(&project_dir, "demo");
-    let id = "baoyu-skills/baoyu-comic";
-    let skill_md = patele_core::write_library_skill(
-        &paths.skills_dir(),
-        id,
-        "---\nname: baoyu-comic\ndescription: make a comic\n---\nbody\n",
-        false,
-    )
-    .unwrap();
-
-    let factory = Arc::new(|vendor, _protocol| {
-        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
-    });
-    let gateway =
-        patele_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
-    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
-    let client = reqwest::Client::new();
-    let base = format!("http://{addr}/api/v1");
-
-    let listed: Value = client
-        .get(format!("{base}/skills"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let skills = listed["skills"].as_array().unwrap();
-    assert_eq!(skills.len(), 1);
-    assert_eq!(skills[0]["id"], id);
-    assert_eq!(skills[0]["description"], "make a comic");
-    assert_eq!(skills[0]["path"], skill_md.to_string_lossy().as_ref());
-
-    let created = client
-        .post(format!("{base}/projects/demo/sessions"))
-        .json(&serde_json::json!({"role": "", "vendor": "pi"}))
-        .send()
-        .await
-        .unwrap();
-    let sid = created.json::<Value>().await.unwrap()["sid"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let turned = client
-        .post(format!("{base}/sessions/{sid}/turn"))
-        .json(&serde_json::json!({
-            "text": "draw this",
-            "attachments": [{"kind": "skill", "name": id, "scope": "global"}],
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(turned.status(), 202);
-
-    let turns =
-        patele_harness::execution::turns_mirror::read_all_turns(&project_dir, &sid).unwrap();
-    let user_text = turns
-        .iter()
-        .map(|turn| turn.user.as_str())
-        .find(|text| !text.is_empty())
-        .expect("global-skill user turn mirrored");
-    assert!(user_text.contains(id), "nested id is named: {user_text}");
-    assert!(
-        user_text.contains(skill_md.to_string_lossy().as_ref()),
-        "library path is named: {user_text}"
-    );
-    assert!(
-        !project_dir.join(".claude/skills").exists(),
-        "global attach must not create a project skill copy"
-    );
-}
-
-/// Global ids use the nested-library validator, never path joining as a
-/// substitute for validation; a valid but absent id is also a readable 400.
-#[tokio::test]
-async fn global_skill_attach_rejects_invalid_missing_and_unknown_scope() {
-    let tmp = TempDir::new().unwrap();
-    let paths = fake_paths(tmp.path());
-    let project_dir = paths.projects_root.join("demo");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    seed_project_state(&project_dir, "demo");
-
-    let factory = Arc::new(|vendor, _protocol| {
-        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
-    });
-    let gateway =
-        patele_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
-    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
-    let client = reqwest::Client::new();
-    let base = format!("http://{addr}/api/v1");
-    let created = client
-        .post(format!("{base}/projects/demo/sessions"))
-        .json(&serde_json::json!({"role": "", "vendor": "pi"}))
-        .send()
-        .await
-        .unwrap();
-    let sid = created.json::<Value>().await.unwrap()["sid"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    for id in ["../x", "a//b", "UPPER", "/absolute"] {
-        let response = client
-            .post(format!("{base}/sessions/{sid}/turn"))
-            .json(&serde_json::json!({
-                "text": "use it",
-                "attachments": [{"kind": "skill", "name": id, "scope": "global"}],
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 400, "invalid global id: {id}");
-        let body: Value = response.json().await.unwrap();
-        assert!(
-            body["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("invalid skill id"),
-            "readable invalid-id error for {id}: {body}"
-        );
-    }
-
-    let missing = client
-        .post(format!("{base}/sessions/{sid}/turn"))
-        .json(&serde_json::json!({
-            "text": "use it",
-            "attachments": [{"kind": "skill", "name": "missing/tool", "scope": "global"}],
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(missing.status(), 400);
-    let body: Value = missing.json().await.unwrap();
-    assert_eq!(body["error"], "skill not in library: missing/tool");
-
-    let unknown_scope = client
-        .post(format!("{base}/sessions/{sid}/turn"))
-        .json(&serde_json::json!({
-            "text": "use it",
-            "attachments": [{"kind": "skill", "name": "tool", "scope": "workspace"}],
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unknown_scope.status(), 400);
-    let body: Value = unknown_scope.json().await.unwrap();
-    assert_eq!(body["error"], "invalid attachment scope: workspace");
-}
-
-/// The global library is shared: a tenant can list and attach from it in a
-/// session belonging to their own project.
-#[tokio::test]
-async fn tenant_can_list_and_attach_global_skills_in_own_session() {
-    let tmp = TempDir::new().unwrap();
-    let paths = fake_paths(tmp.path());
-    let project_dir = paths.projects_root.join("demo");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    patele_core::write_library_skill(
-        &paths.skills_dir(),
-        "private/tool",
-        "---\ndescription: owner only\n---\nbody\n",
-        false,
-    )
-    .unwrap();
-
-    let mut registry = patele_core::tenants::TenantRegistry::default();
-    let tenant = registry.add("alice");
-    let tenant_token = tenant.web_token.clone();
-    registry.save(&paths.users_dir()).unwrap();
-    let state_path = paths.project_state("demo");
-    std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
-    let mut project_state =
-        patele_core::ProjectState::initial_for_team("demo".into(), "dev".into());
-    project_state.owner = Some(format!("user:{}", tenant.id));
-    project_state.save(&state_path).unwrap();
-    // Tenant workspaces must live under <workspace_root>/<username>/.
-    let new_project_dir = paths.workspace_root().join("alice").join("demo");
-    std::fs::create_dir_all(new_project_dir.parent().unwrap()).unwrap();
-    std::fs::rename(&project_dir, &new_project_dir).unwrap();
-    patele_core::config::upsert_project(
-        &paths.root,
-        patele_core::config::ProjectEntry {
-            slug: "demo".into(),
-            path: new_project_dir.clone(),
-            host: patele_core::LOCAL_HOST.to_string(),
-            remote_slug: None,
-            remote_path: None,
-            team: "dev".into(),
-            installed_at: chrono::Utc::now(),
-        },
-    )
-    .unwrap();
-    let project_dir = new_project_dir;
-
-    let factory = Arc::new(|vendor, _protocol| {
-        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
-    });
-    let gateway =
-        patele_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
-    const ADMIN_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd";
-    let state = AppState::with_auth(paths, patele_web::AuthState::enabled(ADMIN_HEX.into()))
-        .with_gateway_owned(gateway);
-    let addr = spawn_server(state).await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let base = format!("http://{addr}/api/v1");
-    let auth = format!("Bearer patele:{tenant_token}");
-
-    let listed = client
-        .get(format!("{base}/skills"))
-        .header("Authorization", &auth)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(listed.status(), 200);
-
-    let created = client
-        .post(format!("{base}/projects/demo/sessions"))
-        .header("Authorization", &auth)
-        .json(&serde_json::json!({"role": "", "vendor": "pi"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(created.status(), 201);
-    let sid = created.json::<Value>().await.unwrap()["sid"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let attached = client
-        .post(format!("{base}/sessions/{sid}/turn"))
-        .header("Authorization", &auth)
-        .json(&serde_json::json!({
-            "text": "use it",
-            "attachments": [{"kind": "skill", "name": "private/tool", "scope": "global"}],
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(attached.status(), 202);
-}
-
-/// A daemon-local library path is meaningless to a satellite session. The
-/// catalog host binding is authoritative and returns the F7 maintenance hint.
-#[tokio::test]
-async fn global_skill_attach_rejects_remote_host_project() {
-    let tmp = TempDir::new().unwrap();
-    let paths = fake_paths(tmp.path());
-    let project_dir = paths.projects_root.join("demo");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    seed_project_state(&project_dir, "demo");
-    patele_core::write_library_skill(
-        &paths.skills_dir(),
-        "shared/tool",
-        "---\ndescription: shared\n---\nbody\n",
-        false,
-    )
-    .unwrap();
-
-    let factory = Arc::new(|vendor, _protocol| {
-        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
-    });
-    let gateway =
-        patele_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
-    let addr = spawn_server(AppState::new(paths.clone()).with_gateway_owned(gateway)).await;
-    let client = reqwest::Client::new();
-    let base = format!("http://{addr}/api/v1");
-    let created = client
-        .post(format!("{base}/projects/demo/sessions"))
-        .json(&serde_json::json!({"role": "", "vendor": "pi"}))
-        .send()
-        .await
-        .unwrap();
-    let sid = created.json::<Value>().await.unwrap()["sid"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    patele_core::config::upsert_project(
-        &paths.root,
-        patele_core::ProjectEntry {
-            slug: "demo".into(),
-            path: project_dir,
-            host: "sat-east".into(),
-            remote_slug: Some("demo".into()),
-            remote_path: Some("/srv/demo".into()),
-            team: "dev".into(),
-            installed_at: chrono::Utc::now(),
-        },
-    )
-    .unwrap();
-
-    let response = client
-        .post(format!("{base}/sessions/{sid}/turn"))
-        .json(&serde_json::json!({
-            "text": "use it",
-            "attachments": [{"kind": "skill", "name": "shared/tool", "scope": "global"}],
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 400);
-    let body: Value = response.json().await.unwrap();
-    let error = body["error"].as_str().unwrap_or_default();
-    assert!(error.contains("sat-east"), "host is named: {error}");
-    assert!(
-        error.contains("~/.patele/skills") && error.contains("execution host"),
-        "remote maintenance hint is actionable: {error}"
-    );
-}
-
 /// The turn attachment face accepts no arbitrary paths: only files under the
-/// session project's `.patele/uploads/` (stored by the upload endpoint) and
-/// installed skill ids pass; everything else is a readable 400.
+/// session project's `.patele/uploads/` (stored by the upload endpoint) pass;
+/// everything else is a readable 400.
 #[tokio::test]
-async fn turn_attachments_reject_foreign_paths_and_unknown_skills() {
+async fn turn_attachments_reject_foreign_paths_and_removed_skill_kind() {
     let tmp = TempDir::new().unwrap();
     let paths = fake_paths(tmp.path());
     let project_dir = paths.projects_root.join("demo");
@@ -1664,10 +1264,6 @@ async fn turn_attachments_reject_foreign_paths_and_unknown_skills() {
         (
             serde_json::json!({"kind": "file", "path": outside.to_string_lossy()}),
             "uploads dir",
-        ),
-        (
-            serde_json::json!({"kind": "skill", "name": "not-installed"}),
-            "not installed",
         ),
         (
             serde_json::json!({"kind": "weird", "path": "/x"}),
@@ -1808,4 +1404,881 @@ async fn a_recorded_step_is_served_whole_by_its_step_id() {
         .await
         .unwrap();
     assert_eq!(running.status(), 404);
+}
+
+/// A turn appended to the session's Pi transcript from the CLI (`pi --resume`
+/// / `pi-bolt`) is imported into the daemon mirror on the next history fetch,
+/// so a web refresh shows the conversation the CLI continued.
+#[tokio::test]
+async fn session_history_imports_turns_appended_in_the_pi_cli() {
+    use patele_harness::execution::turns_mirror::{append_turn, TurnRecord};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let (addr, gateway) = spawn_demo_gateway(paths, project_dir.clone()).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+
+    // Create a web session, then stop it (stopped sessions are what a later
+    // refresh reads from disk).
+    let created = client
+        .post(format!("{base}/projects/demo/sessions"))
+        .json(&serde_json::json!({"role": "", "vendor": "pi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let sid = created.json::<Value>().await.unwrap()["sid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    gateway
+        .lock()
+        .await
+        .stop_session_detached(&sid)
+        .await
+        .unwrap();
+
+    // The web turn as patele mirrored it: a prompt row + an answer row.
+    let row = |id: &str, user: &str, assistant: &str| TurnRecord {
+        turn_id: id.to_string(),
+        exec_turn_id: None,
+        continues_exec_turn: None,
+        ts: chrono::Utc::now(),
+        vendor: "pi".into(),
+        role: String::new(),
+        user: user.to_string(),
+        assistant: assistant.to_string(),
+        conclusion: None,
+        usage: serde_json::Value::Null,
+        status: None,
+        tool_calls: Vec::new(),
+        attachments: Vec::new(),
+        outcome: None,
+        error_kind: None,
+        error: None,
+    };
+    append_turn(&project_dir, &sid, &row("input-web-1", "from web", "")).unwrap();
+    append_turn(&project_dir, &sid, &row("s1-1", "", "web answer")).unwrap();
+
+    // The Pi transcript for the session: the web turn plus a turn the user
+    // appended later from the Pi CLI.
+    let transcript = project_dir.join("patele-s1.jsonl");
+    let lines = [
+        serde_json::json!({"type":"session","version":3,"id":"patele-s1","timestamp":"2026-01-01T00:00:00.000Z","cwd":project_dir}),
+        serde_json::json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"from web"}],"timestamp":1000}}),
+        serde_json::json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"web answer"}],"provider":"m","model":"m1","stopReason":"stop"}}),
+        serde_json::json!({"type":"message","id":"u2","parentId":"a1","timestamp":"2026-01-02T00:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"from pi cli"}],"timestamp":2000}}),
+        serde_json::json!({"type":"message","id":"a2","parentId":"u2","timestamp":"2026-01-02T00:00:01.000Z","message":{"role":"assistant","content":[{"type":"text","text":"cli answer"}],"provider":"m","model":"m1","stopReason":"stop"}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&transcript, lines + "\n").unwrap();
+    let chat_dir = project_dir.join(".patele/chat").join(&sid);
+    std::fs::write(
+        chat_dir.join("pi-state.json"),
+        serde_json::json!({"sessionId": format!("patele-{sid}"), "sessionFile": transcript})
+            .to_string(),
+    )
+    .unwrap();
+
+    // What the SPA does on reload: GET /api/v1/sessions/{sid}.
+    let history: Value = client
+        .get(format!("{base}/sessions/{sid}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let events = history["events"].as_array().unwrap();
+    let imported = events
+        .iter()
+        .find(|ev| ev["user"] == "from pi cli")
+        .unwrap_or_else(|| panic!("CLI-appended turn must be in the web history: {history}"));
+    assert_eq!(imported["assistant"], "cli answer");
+    assert_eq!(events.len(), 3, "2 web rows + 1 imported turn: {history}");
+
+    // A second refresh imports nothing twice.
+    let again: Value = client
+        .get(format!("{base}/sessions/{sid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(again["events"].as_array().unwrap().len(), 3);
+
+    // The history listing reflects the imported activity (turn count + last
+    // activity from the CLI turn).
+    let listed: Value = client
+        .get(format!("{base}/projects/demo/sessions/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row0 = listed.as_array().unwrap().first().expect("history row");
+    assert_eq!(row0["sid"], sid.as_str());
+    assert_eq!(row0["turn_count"], 1, "{row0}");
+    let last_active = row0["last_active"].as_str().unwrap_or_default();
+    assert!(
+        last_active.starts_with("2026-01-02") || last_active > "2026-01-02",
+        "last_active follows the imported CLI turn: {row0}"
+    );
+}
+
+/// Multi-endpoint single-writer conflict over HTTP: while an external
+/// `pi-bolt` CLI process holds the session transcript, driving it from the web
+/// (turn / delete) answers 409 `external_session_active` and never touches the
+/// files; once the CLI exits, delete removes BOTH the patele chat dir and the
+/// Pi transcript file (so `pi --resume` no longer lists the deleted session).
+#[tokio::test]
+async fn external_pi_cli_conflict_is_409_and_delete_removes_the_pi_transcript() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let (addr, gateway) = spawn_demo_gateway(paths, project_dir.clone()).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+
+    let created = client
+        .post(format!("{base}/projects/demo/sessions"))
+        .json(&serde_json::json!({"role": "", "vendor": "pi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let sid = created.json::<Value>().await.unwrap()["sid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    gateway
+        .lock()
+        .await
+        .stop_session_detached(&sid)
+        .await
+        .unwrap();
+
+    let transcript = project_dir.join(format!("patele-{sid}.jsonl"));
+    std::fs::write(
+        &transcript,
+        serde_json::json!({
+            "type":"session","version":3,"id":format!("patele-{sid}"),
+            "timestamp":"2026-01-01T00:00:00.000Z","cwd":project_dir
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project_dir
+            .join(".patele/chat")
+            .join(&sid)
+            .join("pi-state.json"),
+        serde_json::json!({"sessionId": format!("patele-{sid}"), "sessionFile": transcript})
+            .to_string(),
+    )
+    .unwrap();
+
+    // An external pi-bolt CLI process holding `--session <transcript>`.
+    let mut cli = std::process::Command::new("bash")
+        .arg("-c")
+        .arg("exec -a pi-bolt python3 -c 'import time; time.sleep(30)' --session \"$1\"")
+        .arg("bash")
+        .arg(&transcript)
+        .current_dir(&project_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if let Ok(raw) = std::fs::read(format!("/proc/{}/cmdline", cli.id())) {
+            if String::from_utf8_lossy(&raw).contains("pi-bolt") {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let turn = client
+        .post(format!("{base}/sessions/{sid}/turn"))
+        .json(&serde_json::json!({"text": "hello from web"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        turn.status(),
+        409,
+        "turn while an external CLI holds the session"
+    );
+    let body: Value = turn.json().await.unwrap();
+    assert_eq!(body["error_code"], "external_session_active");
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("pi/pi-bolt"),
+        "{body}"
+    );
+
+    let delete = client
+        .delete(format!("{base}/sessions/{sid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        delete.status(),
+        409,
+        "delete while an external CLI holds the session"
+    );
+    let body: Value = delete.json().await.unwrap();
+    assert_eq!(body["error_code"], "external_session_active");
+    assert!(transcript.is_file(), "refused delete leaves the transcript");
+    assert!(
+        project_dir.join(".patele/chat").join(&sid).is_dir(),
+        "refused delete leaves the chat dir"
+    );
+
+    // CLI exits → delete succeeds and removes the Pi transcript too.
+    let _ = cli.kill();
+    let _ = cli.wait();
+    let delete = client
+        .delete(format!("{base}/sessions/{sid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), 200, "delete after the CLI exits");
+    assert!(!transcript.exists(), "Pi transcript removed by delete");
+    assert!(!project_dir.join(".patele/chat").join(&sid).exists());
+
+    let listed: Value = client
+        .get(format!("{base}/projects/demo/sessions/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["sid"] == sid.as_str()),
+        "deleted session must not come back: {listed}"
+    );
+}
+
+/// Polling efficiency: `GET /api/v1/rail` returns every visible project's live
+/// + history rows in ONE response and honors ETag/`If-None-Match` (304 with no
+/// body) until something changes; `GET /api/v1/sessions/{sid}` history does
+/// the same for the SessionView 5s poll.
+#[tokio::test]
+async fn rail_and_session_history_serve_etag_304_polls() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let state_path = paths.project_state("demo");
+    std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+    patele_core::ProjectState::initial_for_team("demo".into(), "dev".into())
+        .save(&state_path)
+        .unwrap();
+    let (addr, gateway) = spawn_demo_gateway(paths, project_dir.clone()).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+
+    let created = client
+        .post(format!("{base}/projects/demo/sessions"))
+        .json(&serde_json::json!({"role": "", "vendor": "pi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let sid = created.json::<Value>().await.unwrap()["sid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // One rail request carries live + history for the visible project.
+    let rail = client.get(format!("{base}/rail")).send().await.unwrap();
+    assert_eq!(rail.status(), 200);
+    let etag = rail
+        .headers()
+        .get("etag")
+        .expect("rail carries an ETag")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(etag.starts_with('"'), "{etag}");
+    let body: Value = rail.json().await.unwrap();
+    assert!(
+        body["projects"]["demo"]["live"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["sid"] == sid.as_str()),
+        "live session in rail: {body}"
+    );
+    assert!(body["projects"]["demo"]["history"].is_array());
+
+    // Unchanged rail with If-None-Match → 304, empty body.
+    let again = client
+        .get(format!("{base}/rail"))
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 304);
+    assert!(again.bytes().await.unwrap().is_empty());
+
+    // Stopping the session moves it live → history: the rail changes and the
+    // old ETag no longer matches.
+    gateway
+        .lock()
+        .await
+        .stop_session_detached(&sid)
+        .await
+        .unwrap();
+    let changed = client
+        .get(format!("{base}/rail"))
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), 200);
+    let new_etag = changed
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(new_etag, etag);
+    let body: Value = changed.json().await.unwrap();
+    assert!(body["projects"]["demo"]["live"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(
+        body["projects"]["demo"]["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["sid"] == sid.as_str()),
+        "stopped session in history: {body}"
+    );
+
+    // Session history ETag: full body first, then 304 on If-None-Match.
+    let first = client
+        .get(format!("{base}/sessions/{sid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    let hist_etag = first
+        .headers()
+        .get("etag")
+        .expect("history carries an ETag")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let replay = client
+        .get(format!("{base}/sessions/{sid}"))
+        .header("if-none-match", &hist_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), 304);
+    assert!(replay.bytes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn session_vendor_endpoint_switches_live_and_records_stopped_sessions() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    seed_role_with_model(&project_dir, "cto", None);
+    let (addr, gateway) = spawn_demo_gateway(paths, project_dir.clone()).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+
+    let created = client
+        .post(format!("{base}/projects/demo/sessions"))
+        .json(&serde_json::json!({"role": "cto", "vendor": "pi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let sid = created.json::<Value>().await.unwrap()["sid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Unknown backend → 400.
+    let bad = client
+        .post(format!("{base}/sessions/{sid}/vendor"))
+        .json(&serde_json::json!({"vendor": "claude"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    // Live session switches immediately (respawned on the new backend).
+    let switched = client
+        .post(format!("{base}/sessions/{sid}/vendor"))
+        .json(&serde_json::json!({"vendor": "pi-bolt"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switched.status(), 200);
+    let body: Value = switched.json().await.unwrap();
+    assert_eq!(body["vendor"], "pi-bolt");
+    assert_eq!(body["applied"], true);
+    let live: Value = client
+        .get(format!("{base}/projects/demo/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(live.as_array().unwrap()[0]["vendor"], "pi-bolt");
+
+    // Stopped session records the choice for its next resume.
+    gateway
+        .lock()
+        .await
+        .stop_session_detached(&sid)
+        .await
+        .unwrap();
+    let stopped = client
+        .post(format!("{base}/sessions/{sid}/vendor"))
+        .json(&serde_json::json!({"vendor": "pi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopped.status(), 200);
+    let body: Value = stopped.json().await.unwrap();
+    assert_eq!(body["vendor"], "pi");
+    assert_eq!(body["applied"], false);
+    let meta_path = project_dir
+        .join(".patele")
+        .join("chat")
+        .join(&sid)
+        .join("meta.json");
+    let meta: Value = serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["vendor"], "pi");
+}
+
+#[tokio::test]
+async fn scheduled_message_can_be_edited_while_pending() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    seed_role_with_model(&project_dir, "cto", None);
+    let (addr, gateway) = spawn_demo_gateway(paths, project_dir.clone()).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+
+    let created = client
+        .post(format!("{base}/projects/demo/sessions"))
+        .json(&serde_json::json!({"role": "cto", "vendor": "pi"}))
+        .send()
+        .await
+        .unwrap();
+    let sid = created.json::<Value>().await.unwrap()["sid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let item: Value = client
+        .post(format!("{base}/sessions/{sid}/scheduled"))
+        .json(&serde_json::json!({"text": "first draft", "when": "+30m"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = item["id"].as_str().unwrap().to_string();
+
+    // Edit text only: the fire time stays untouched (not rounded/rewritten).
+    let edited: Value = client
+        .patch(format!("{base}/sessions/{sid}/scheduled/{id}"))
+        .json(&serde_json::json!({"text": "second draft"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(edited["id"], id);
+    assert_eq!(edited["text"], "second draft");
+    assert_eq!(edited["send_at"], item["send_at"]);
+
+    // Edit the time too (daemon-local `YYYY-MM-DD HH:MM` parser).
+    let future = (chrono::Local::now() + chrono::Duration::minutes(45))
+        .format("%Y-%m-%d %H:%M")
+        .to_string();
+    let edited: Value = client
+        .patch(format!("{base}/sessions/{sid}/scheduled/{id}"))
+        .json(&serde_json::json!({"text": "final", "when": future}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(edited["text"], "final");
+    assert_ne!(edited["send_at"], item["send_at"]);
+
+    // Invalid edits are rejected with a JSON error.
+    let blank = client
+        .patch(format!("{base}/sessions/{sid}/scheduled/{id}"))
+        .json(&serde_json::json!({"text": "   "}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blank.status(), 400);
+    let past = client
+        .patch(format!("{base}/sessions/{sid}/scheduled/{id}"))
+        .json(&serde_json::json!({"when": "+0m"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(past.status(), 400);
+    let unknown = client
+        .patch(format!("{base}/sessions/{sid}/scheduled/d999"))
+        .json(&serde_json::json!({"text": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 404);
+
+    // The list reflects the edit; the queue is still one pending row.
+    let list: Value = client
+        .get(format!("{base}/sessions/{sid}/scheduled"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["text"], "final");
+
+    // The gateway itself owns the failed-row rejection (409) — covered by the
+    // `scheduled_edit_updates_pending_text_and_time_only` unit test.
+    let _ = gateway;
+}
+
+#[tokio::test]
+async fn cron_task_endpoints_and_preview_work() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    seed_role_with_model(&project_dir, "cto", None);
+    let (addr, gateway) = spawn_demo_gateway(paths, project_dir.clone()).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+
+    let created = client
+        .post(format!("{base}/projects/demo/sessions"))
+        .json(&serde_json::json!({"role": "cto", "vendor": "pi"}))
+        .send()
+        .await
+        .unwrap();
+    let sid = created.json::<Value>().await.unwrap()["sid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Preview validates standard 5-field cron and returns the next runs.
+    let preview: Value = client
+        .post(format!("{base}/cron/preview"))
+        .json(&serde_json::json!({"cron": "*/15 * * * *"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview["valid"], true);
+    assert_eq!(preview["next"].as_array().unwrap().len(), 3);
+    assert!(preview["timezone"].as_str().is_some());
+    let bad = client
+        .post(format!("{base}/cron/preview"))
+        .json(&serde_json::json!({"cron": "99 * * * *"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    // Create a cron task on the session.
+    let task: Value = client
+        .post(format!("{base}/sessions/{sid}/cron-tasks"))
+        .json(&serde_json::json!({"text": "check the build", "cron": "0 9 * * 1-5"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = task["id"].as_str().unwrap().to_string();
+    assert_eq!(task["text"], "check the build");
+    assert_eq!(task["cron"], "0 9 * * 1-5");
+    assert_eq!(task["enabled"], true);
+    assert!(task["next_run_at"].as_str().is_some());
+
+    // Invalid cron on create → 400.
+    let bad_create = client
+        .post(format!("{base}/sessions/{sid}/cron-tasks"))
+        .json(&serde_json::json!({"text": "x", "cron": "not cron"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_create.status(), 400);
+
+    // List returns the task.
+    let list: Value = client
+        .get(format!("{base}/sessions/{sid}/cron-tasks"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], id);
+
+    // The rail carries the cron-marked session ids (sidebar clock icon) and
+    // the future-task session ids (sidebar badge count).
+    let rail: Value = client
+        .get(format!("{base}/rail"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        rail["cron_sids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == &sid),
+        "rail cron_sids must include the session with a cron task: {rail}"
+    );
+    assert!(
+        rail["scheduled_sids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == &sid),
+        "rail scheduled_sids counts sessions with future tasks: {rail}"
+    );
+
+    // Global history endpoint lists the task across projects.
+    let all: Value = client
+        .get(format!("{base}/cron-tasks"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tasks = all["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{all}");
+    assert_eq!(tasks[0]["id"], id);
+    assert_eq!(tasks[0]["project"], "demo");
+
+    // Disable, edit text/cron, then delete.
+    let patched: Value = client
+        .patch(format!("{base}/sessions/{sid}/cron-tasks/{id}"))
+        .json(&serde_json::json!({"enabled": false, "text": "updated", "cron": "0 9 * * *"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["enabled"], false);
+    assert_eq!(patched["text"], "updated");
+    assert_eq!(patched["cron"], "0 9 * * *");
+
+    let deleted = client
+        .delete(format!("{base}/sessions/{sid}/cron-tasks/{id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 200);
+    let list: Value = client
+        .get(format!("{base}/sessions/{sid}/cron-tasks"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(list.as_array().unwrap().is_empty());
+    let rail: Value = client
+        .get(format!("{base}/rail"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !rail["cron_sids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == &sid),
+        "deleted cron task clears the rail mark: {rail}"
+    );
+    assert!(
+        !rail["scheduled_sids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == &sid),
+        "deleted cron task clears the future count: {rail}"
+    );
+    let all: Value = client
+        .get(format!("{base}/cron-tasks"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(all["tasks"].as_array().unwrap().is_empty());
+    let _ = gateway;
+}
+
+#[tokio::test]
+async fn deferred_project_cron_task_does_not_create_session_until_due() {
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    seed_role_with_model(&project_dir, "cto", None);
+    let (addr, gateway) = spawn_demo_gateway(paths, project_dir.clone()).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+
+    let created = client
+        .post(format!("{base}/projects/demo/cron-tasks"))
+        .json(&serde_json::json!({
+            "text": "morning summary",
+            "cron": "30 9 * * *",
+            "vendor": "pi",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let task: Value = created.json().await.unwrap();
+    let id = task["id"].as_str().unwrap().to_string();
+    assert_eq!(task["sid"], "");
+    assert_eq!(task["deferred"], true);
+    assert_eq!(task["project"], "demo");
+
+    // No empty session was created before the first fire.
+    assert!(gateway.lock().await.session_views().is_empty());
+    assert_eq!(
+        patele_im::cron::read_pending_cron(&project_dir)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let all: Value = client
+        .get(format!("{base}/cron-tasks"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tasks = all["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["id"], id);
+    assert_eq!(tasks[0]["project"], "demo");
+    assert_eq!(tasks[0]["deferred"], true);
+
+    let rail: Value = client
+        .get(format!("{base}/rail"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rail["cron_sids"].as_array().unwrap().is_empty());
+    assert!(
+        rail["scheduled_sids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == &format!("deferred:demo:{id}")),
+        "deferred tasks count as future scheduled sessions: {rail}"
+    );
+
+    // Deferred tasks are edited/deleted through the project-scoped routes.
+    let patched: Value = client
+        .patch(format!("{base}/projects/demo/cron-tasks/{id}"))
+        .json(&serde_json::json!({"text": "edited summary", "cron": "45 9 * * *"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["text"], "edited summary");
+    assert_eq!(patched["cron"], "45 9 * * *");
+    assert_eq!(patched["deferred"], true);
+
+    let deleted = client
+        .delete(format!("{base}/projects/demo/cron-tasks/{id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 200);
+    assert!(gateway.lock().await.session_views().is_empty());
+    assert!(patele_im::cron::read_pending_cron(&project_dir)
+        .unwrap()
+        .is_empty());
+    let all: Value = client
+        .get(format!("{base}/cron-tasks"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(all["tasks"].as_array().unwrap().is_empty());
+    let rail: Value = client
+        .get(format!("{base}/rail"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rail["scheduled_sids"].as_array().unwrap().is_empty());
 }

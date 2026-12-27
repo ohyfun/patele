@@ -8,6 +8,7 @@ function VendorMark({ vendor }: { vendor: string }) {
   // color drives the brand accent without per-vendor fill hacks.
   switch (id) {
     case "pi":
+    case "pi-bolt":
       // Pi's own mathematical mark; deliberately not another code/moon icon.
       return (
         <svg viewBox="0 0 16 16" aria-hidden className="vendor-ico">

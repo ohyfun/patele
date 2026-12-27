@@ -30,6 +30,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
@@ -37,6 +38,11 @@ use serde::{Deserialize, Serialize};
 
 /// File name relative to `paths.root` (`~/.patele/`).
 pub const CONFIG_FILENAME: &str = "config.yaml";
+/// Sidecar flock file that serialises every read-modify-write of the project
+/// registry across processes (daemon, CLI, web). The lock lives on a separate
+/// file because `config.yaml` itself is replaced by rename, which would drop a
+/// lock taken on the file being replaced.
+pub const CONFIG_LOCK_FILENAME: &str = "config.yaml.lock";
 /// Environment override for [`DaemonConfig::workers`].
 pub const DAEMON_WORKERS_ENV: &str = "PATELE_DAEMON_WORKERS";
 
@@ -313,30 +319,127 @@ pub fn load(patele_root: &Path) -> Result<PateleConfig> {
     serde_yaml::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
 }
 
+/// Exclusive flock on `<root>/config.yaml.lock`. Dropping releases it.
+struct ConfigLock {
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl ConfigLock {
+    fn acquire(patele_root: &Path) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+
+        std::fs::create_dir_all(patele_root)
+            .with_context(|| format!("create {}", patele_root.display()))?;
+        let path = config_lock_path(patele_root);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        let fd = file.as_raw_fd();
+        loop {
+            // SAFETY: flock on a valid owned fd; failure is reported via errno.
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).with_context(|| format!("flock {}", path.display()));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the fd is still owned by `_file` at drop time.
+        let _ = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+#[cfg(not(unix))]
+impl ConfigLock {
+    fn acquire(_patele_root: &Path) -> Result<Self> {
+        // Best-effort no-op outside Unix: the registry is still written
+        // atomically (unique tmp + rename) even without cross-process locking.
+        Ok(Self {
+            _file: std::fs::File::open("/dev/null")?,
+        })
+    }
+}
+
+/// Absolute path of the registry lock file under `patele_root`.
+pub fn config_lock_path(patele_root: &Path) -> PathBuf {
+    patele_root.join(CONFIG_LOCK_FILENAME)
+}
+
+/// Read-modify-write the registry under the exclusive config lock.
+///
+/// Every mutation of `config.yaml` goes through this: without the lock two
+/// concurrent writers (web create + CLI init + daemon) each load the same
+/// snapshot and the second `save` silently drops the first writer's entry — a
+/// workspace that vanishes from the catalog while its directory stays on disk.
+/// `f` runs on a fresh load; the file is only rewritten when it actually
+/// changed, so no-op calls do not churn `.bak` / mtime.
+pub fn mutate<T>(patele_root: &Path, f: impl FnOnce(&mut PateleConfig) -> Result<T>) -> Result<T> {
+    let _lock = ConfigLock::acquire(patele_root)?;
+    let before = load(patele_root)?;
+    let mut cfg = before.clone();
+    let out = f(&mut cfg)?;
+    if cfg != before {
+        save(patele_root, &cfg)?;
+    }
+    Ok(out)
+}
+
 /// Persist `cfg` atomically. Steps:
 ///
 /// 1. Ensure `<root>/` exists.
-/// 2. If `config.yaml` already exists, copy it to `config.yaml.bak`.
-/// 3. Write serialized YAML to `config.yaml.tmp`.
+/// 2. Write serialized YAML to a unique `config.yaml.tmp.<pid>.<seq>`.
+/// 3. If `config.yaml` already exists, copy it to `config.yaml.bak`.
 /// 4. `rename` tmp → final.
 ///
-/// This mirrors `ProjectState::save` so a crash between steps leaves
-/// either the prior `.bak` or the next-version `.tmp` recoverable.
+/// The temporary name is unique per call so two concurrent savers cannot
+/// scribble over each other's half-written file, and the `.bak` is a copy (not
+/// a rename) so the old content stays readable until the rename lands.
+/// Callers that read-modify-write must use [`mutate`] so the whole operation is
+/// serialised, not just the final rename.
 pub fn save(patele_root: &Path, cfg: &PateleConfig) -> Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     std::fs::create_dir_all(patele_root)
         .with_context(|| format!("create {}", patele_root.display()))?;
     let path = config_path(patele_root);
     let yaml = serde_yaml::to_string(cfg).context("serialize patele config")?;
 
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = patele_root.join(format!(
+        "{CONFIG_FILENAME}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    if let Err(err) = std::fs::write(&tmp, yaml.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("write {}", tmp.display()));
+    }
     if path.exists() {
         let bak = path.with_extension("yaml.bak");
-        std::fs::copy(&path, &bak)
-            .with_context(|| format!("backup {} → {}", path.display(), bak.display()))?;
+        if let Err(err) = std::fs::copy(&path, &bak) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err)
+                .with_context(|| format!("backup {} → {}", path.display(), bak.display()));
+        }
     }
-    let tmp = path.with_extension("yaml.tmp");
-    std::fs::write(&tmp, yaml.as_bytes()).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path)
-        .with_context(|| format!("rename {} → {}", tmp.display(), path.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("rename {} → {}", tmp.display(), path.display()));
+    }
     Ok(())
 }
 
@@ -345,42 +448,43 @@ pub fn save(patele_root: &Path, cfg: &PateleConfig) -> Result<()> {
 /// collision earlier so the user gets a clearer error, but this is
 /// the last line of defense.
 pub fn append_project(patele_root: &Path, entry: ProjectEntry) -> Result<()> {
-    let mut cfg = load(patele_root)?;
-    if cfg.projects.iter().any(|p| p.slug == entry.slug) {
-        return Err(anyhow!(
-            "slug `{}` already registered in {}",
-            entry.slug,
-            config_path(patele_root).display()
-        ));
-    }
-    cfg.projects.push(entry);
-    save(patele_root, &cfg)
+    mutate(patele_root, move |cfg| {
+        if cfg.projects.iter().any(|p| p.slug == entry.slug) {
+            return Err(anyhow!(
+                "slug `{}` already registered in {}",
+                entry.slug,
+                config_path(patele_root).display()
+            ));
+        }
+        cfg.projects.push(entry);
+        Ok(())
+    })
 }
 
-/// Update or insert `entry`. Used by `patele init` re-runs against an
+/// Update or insert `entry` by slug. Used by `patele init` re-runs against an
 /// already-registered slug — refresh `path` / `team` / `installed_at`
-/// without erroring on collision.
+/// without erroring on collision. Callers that must NOT silently move a slug
+/// onto another directory (everything except an explicit `--force`) go through
+/// `patele_core::create_project`, which refuses that case.
 pub fn upsert_project(patele_root: &Path, entry: ProjectEntry) -> Result<()> {
-    let mut cfg = load(patele_root)?;
-    if let Some(existing) = cfg.projects.iter_mut().find(|p| p.slug == entry.slug) {
-        *existing = entry;
-    } else {
-        cfg.projects.push(entry);
-    }
-    save(patele_root, &cfg)
+    mutate(patele_root, move |cfg| {
+        if let Some(existing) = cfg.projects.iter_mut().find(|p| p.slug == entry.slug) {
+            *existing = entry;
+        } else {
+            cfg.projects.push(entry);
+        }
+        Ok(())
+    })
 }
 
 /// Remove `slug` from the registry. Returns `true` iff the slug was
 /// present.
 pub fn remove_project(patele_root: &Path, slug: &str) -> Result<bool> {
-    let mut cfg = load(patele_root)?;
-    let before = cfg.projects.len();
-    cfg.projects.retain(|p| p.slug != slug);
-    if cfg.projects.len() == before {
-        return Ok(false);
-    }
-    save(patele_root, &cfg)?;
-    Ok(true)
+    mutate(patele_root, |cfg| {
+        let before = cfg.projects.len();
+        cfg.projects.retain(|p| p.slug != slug);
+        Ok(cfg.projects.len() != before)
+    })
 }
 
 /// Find a registered project by slug.
@@ -668,5 +772,88 @@ mod tests {
         save(tmp.path(), &PateleConfig::default()).unwrap();
         let yaml = std::fs::read_to_string(config_path(tmp.path())).unwrap();
         assert!(!yaml.contains("sessions:"), "{yaml}");
+    }
+
+    /// Registry mutations are read-modify-write; without the config lock two
+    /// concurrent writers load the same snapshot and the second `save` silently
+    /// drops the first writer's project entry (a workspace that vanishes from
+    /// the catalog while its directory stays on disk).
+    #[test]
+    fn concurrent_project_registrations_do_not_lose_entries() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let root = root.clone();
+            handles.push(std::thread::spawn(move || {
+                let entry = sample_entry(&format!("p{i}"), &PathBuf::from(format!("/x/p{i}")));
+                upsert_project(&root, entry).unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let mut slugs: Vec<String> = load(&root)
+            .unwrap()
+            .projects
+            .into_iter()
+            .map(|entry| entry.slug)
+            .collect();
+        slugs.sort();
+        let expected: Vec<String> = (0..8).map(|i| format!("p{i}")).collect();
+        assert_eq!(
+            slugs, expected,
+            "every concurrent registration must survive in config.yaml"
+        );
+    }
+
+    /// A concurrent remove must not clobber a concurrent append either.
+    #[test]
+    fn concurrent_remove_and_append_keep_each_other() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        append_project(&root, sample_entry("stale", Path::new("/x/stale"))).unwrap();
+        let remover = {
+            let root = root.clone();
+            std::thread::spawn(move || remove_project(&root, "stale").unwrap())
+        };
+        let appender = {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                append_project(&root, sample_entry("fresh", Path::new("/x/fresh"))).unwrap()
+            })
+        };
+        assert!(remover.join().unwrap());
+        appender.join().unwrap();
+        let slugs: Vec<String> = load(&root)
+            .unwrap()
+            .projects
+            .into_iter()
+            .map(|entry| entry.slug)
+            .collect();
+        assert_eq!(slugs, vec!["fresh".to_string()]);
+    }
+
+    #[test]
+    fn mutate_skips_save_when_nothing_changed() {
+        let tmp = TempDir::new().unwrap();
+        append_project(tmp.path(), sample_entry("keep", Path::new("/x/keep"))).unwrap();
+        let bak = config_path(tmp.path()).with_extension("yaml.bak");
+        let before_mtime = std::fs::metadata(config_path(tmp.path()))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let bak_before = std::fs::read(&bak).unwrap_or_default();
+        mutate(tmp.path(), |cfg| {
+            assert_eq!(cfg.projects.len(), 1);
+            Ok(())
+        })
+        .unwrap();
+        let after_mtime = std::fs::metadata(config_path(tmp.path()))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(before_mtime, after_mtime);
+        assert_eq!(bak_before, std::fs::read(&bak).unwrap_or_default());
     }
 }

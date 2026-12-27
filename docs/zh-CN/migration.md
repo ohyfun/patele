@@ -9,7 +9,7 @@
 - **Web 控制台**：DSH 相关页面、路由、菜单、组件、状态、API、配置、日志与权限全部删除（不是隐藏）。
 - **MCP**：移除多 vendor 的 `install_*_mcp` / `mcp_register` 配置写入；保留 6 个工具：`status`、`chat_send_file`、`agent`、`agent_read`、`agent_stop`、`pi_agent_status`。
 - **CLI**：移除 `--dsh-web-bind`、relay/DSH 参数以及 `dsh-plugins/` 伴生插件包。
-- **环境变量**：只保留 `PATELE_PI_BIN` 作为 agent 二进制覆盖；其它 `*_BIN` 与 vendor 专属变量被忽略。
+- **环境变量**：`PATELE_PI_BOLT_BIN` / `PATELE_PI_BIN` 覆盖两个 Pi 兼容后端的二进制（装了 Pi-Bolt 就是默认后端）；其它 `*_BIN` 与 vendor 专属变量被忽略。
 
 ### 1.1 Web 控制台登录（账号密码，不再是 token）
 

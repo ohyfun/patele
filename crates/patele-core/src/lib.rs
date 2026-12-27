@@ -9,10 +9,6 @@
 //! `patele-flow`.
 
 pub mod actions;
-// V0.6.1 F128 — file-mutation helpers for `/patele-control
-// change-persona` + `add-tool` MCP admin tools. Pure IO over a chat
-// bot's agent definition file.
-pub mod admin_actions;
 // Budget-ledger helpers only (the advise product surface was removed).
 pub mod advise;
 // V0.6.0 Wave 2 F114 — scientist nickname pool used when minting bot
@@ -73,8 +69,6 @@ pub mod projects;
 pub mod queries;
 // Read-side helper for `.claude/agents/<role>.md` used by the session runtime.
 pub mod roles;
-// Project-local and user-level skill readers.
-pub mod skills;
 // v0.8.7 review-fix (R-M1) — per-session cto-gate secret (mint + ct_eq).
 pub mod session_secret;
 // Enrollment credentials — the "whose is this" pointer a vendor's global MCP
@@ -110,12 +104,6 @@ pub mod watchdog;
 pub use actions::{
     inject_decision, next_inbox_seq, pause, resume, send_to_session, send_to_session_with,
     DecisionInput, SendOptions, SendResult,
-};
-// Skill file write primitives (project skill face + user-level library).
-pub use admin_actions::{
-    sanitize_skill_library_id, skill_dir_path, skill_md_path, validate_skill_library_file_relpath,
-    validate_skill_library_id, write_library_skill, write_library_skill_file, write_skill,
-    write_skill_file,
 };
 // Ledger-only re-exports (product vote/parallel APIs deleted in v0.8.24 C2).
 pub use advise::{
@@ -220,10 +208,10 @@ pub use progress::{
     AgentSessionStatus, AgentSessionSummary,
 };
 pub use projects::{
-    bootstrap_project, create_project, ensure_project_data_home, local_project_at,
-    pick_unused_slug, pick_unused_slug_verbatim, read_current_branch, refuses_active_session,
-    slugify, slugify_brief, validate_slug_format, ActiveSessionRefusal, NewProject,
-    NewProjectReport, ProjectDirTaken,
+    bootstrap_project, create_project, create_project_retargeting, ensure_project_data_home,
+    local_project_at, pick_unused_slug, pick_unused_slug_verbatim, read_current_branch,
+    refuses_active_session, slugify, slugify_brief, validate_slug_format, ActiveSessionRefusal,
+    NewProject, NewProjectReport, ProjectDirTaken, ProjectSlugTaken,
 };
 // v0.8.6 W5b ResDisk — read-side role reader for the resource API.
 pub use queries::{
@@ -234,10 +222,6 @@ pub use queries::{
     ArtifactStatusGroup, CostHistoryBucket, CostSummary, ProjectSummary, WorkflowSummary,
 };
 pub use roles::{agents_dir, read_role, RoleDetail};
-pub use skills::{
-    list_default_library_skills, list_default_library_skills_in, list_library_skills, list_skills,
-    LibrarySkillSummary, SkillSummary,
-};
 // v0.8.24 Track D — multi-host registry.
 pub use host::read_hostname;
 pub use host_registry::{

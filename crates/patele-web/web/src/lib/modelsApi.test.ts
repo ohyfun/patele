@@ -3,7 +3,14 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { fetchModels, indexCatalog, MODELS_URL, type ModelsResponse } from "./modelsApi";
+import {
+  fetchModels,
+  indexCatalog,
+  MODELS_URL,
+  RELOAD_URL,
+  reloadModels,
+  type ModelsResponse,
+} from "./modelsApi";
 
 const realFetch = globalThis.fetch;
 
@@ -125,5 +132,36 @@ describe("indexCatalog", () => {
       ],
     });
     expect(catalog.grok).toEqual({ models: [{ id: "grok-4.5" }], efforts: ["low", "high"] });
+  });
+});
+
+describe("reloadModels", () => {
+  beforeEach(() => {
+    globalThis.fetch = vi.fn();
+  });
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    vi.restoreAllMocks();
+  });
+
+  it("POSTs /api/v1/reload with same-origin creds and returns the receipt", async () => {
+    const fetchMock = vi.mocked(globalThis.fetch);
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, { reloaded: true, models: 16, observed_at: "2026-12-27T00:00:00Z" }),
+    );
+    const got = await reloadModels();
+    expect(RELOAD_URL).toBe("/api/v1/reload");
+    expect(fetchMock).toHaveBeenCalledWith(RELOAD_URL, {
+      method: "POST",
+      headers: { Accept: "application/json" },
+      credentials: "same-origin",
+    });
+    expect(got).toEqual({ reloaded: true, models: 16, observed_at: "2026-12-27T00:00:00Z" });
+  });
+
+  it("lifts the server error detail on failure", async () => {
+    const fetchMock = vi.mocked(globalThis.fetch);
+    fetchMock.mockResolvedValueOnce(jsonResponse(502, { error: "reload failed: pi missing" }));
+    await expect(reloadModels()).rejects.toThrow("HTTP 502: reload failed: pi missing");
   });
 });

@@ -10,7 +10,7 @@
 //! monotonic sid counter (`state/sessions/next-sid`); on restart it cold-start
 //! rebuilds the live map from these `meta.json` files.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -96,6 +96,10 @@ pub fn truncate_title(raw: &str) -> Option<String> {
 /// (never clears a title). Returns `true` iff the title was actually written
 /// — callers that only persist on change (e.g. avoiding a redundant
 /// `write_session_meta`) can skip the write on `false`.
+///
+/// A successful write also stamps `title_updated_at`, which is what orders a
+/// patele-side rename against the vendor's own title edits (Pi's `/name` — see
+/// `execution::title_sync`) so the two front ends converge on the latest edit.
 pub fn apply_title(meta: &mut SessionMeta, candidate: String, source: TitleSource) -> bool {
     if candidate.trim().is_empty() {
         return false;
@@ -108,6 +112,7 @@ pub fn apply_title(meta: &mut SessionMeta, candidate: String, source: TitleSourc
     }
     meta.title = Some(candidate);
     meta.title_source = Some(source);
+    meta.title_updated_at = Some(Utc::now().to_rfc3339());
     true
 }
 
@@ -227,6 +232,14 @@ pub struct SessionMeta {
     /// title (nothing set yet). `#[serde(default)]` for the same reason.
     #[serde(default)]
     pub title_source: Option<TitleSource>,
+    /// RFC3339 timestamp of the last title write on EITHER side: a patele
+    /// rename/auto-title ([`apply_title`]), or a Pi `session_info` entry
+    /// adopted into this meta. It orders patele's title against the vendor's
+    /// own `/name` edits (see `execution::title_sync`) so a rename on either
+    /// front end wins by recency instead of the two copies drifting apart.
+    /// `None` on metas written before the sync existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_updated_at: Option<String>,
     /// v0.8.22 P1 — number of turns recorded in this session's
     /// `turns.jsonl` (best-effort, refreshed on each completed turn).
     /// `#[serde(default)]` keeps older metas parseable (reads back `0`).
@@ -251,12 +264,6 @@ pub struct SessionMeta {
     /// missing agent files. Legacy metas parse as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_sha: Option<String>,
-    /// v0.9 T5 — per-skill content digests under `.claude/skills/` at
-    /// (re)spawn (see [`super::experience::skills_fingerprint`]). Snapshot
-    /// at spawn; mid-session skill edits not re-hashed. Legacy metas
-    /// parse as `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skills_sha: Option<BTreeMap<String, String>>,
     /// v0.8.24 F5 — which surface triggered session creation:
     /// `im` | `web` | `mcp` | `session_spawn`. The last is an event-provenance
     /// TAG whose value predates the `agent` tool rename and is deliberately
@@ -547,11 +554,11 @@ mod title_tests {
             origin: SessionOrigin::Patele,
             title: None,
             title_source: None,
+            title_updated_at: None,
             turn_count: 0,
             cost_usd: None,
             tokens_total: None,
             role_sha: None,
-            skills_sha: None,
             trigger: None,
             parent_sid: None,
             spawned_by_role: None,
@@ -828,7 +835,6 @@ mod title_tests {
         assert!(meta.cost_usd.is_none());
         // v0.9 T5 — pre-fingerprint metas must still load with None digests.
         assert!(meta.role_sha.is_none());
-        assert!(meta.skills_sha.is_none());
         // v0.9.0 W2 — pre-delegation metas load with no parent + depth 0.
         assert!(meta.parent_sid.is_none());
         assert!(meta.spawned_by_role.is_none());

@@ -36,7 +36,8 @@ enum Dialect {
 /// adapter — an unlisted agent is a hard failure, not a silent skip.
 fn dialect_of(agent: &str) -> Option<Dialect> {
     match agent {
-        "pi" => Some(Dialect::BridgeChildEnv),
+        // Both Pi-compatible backends share the managed-session bridge.
+        "pi" | "pi-bolt" => Some(Dialect::BridgeChildEnv),
         _ => None,
     }
 }

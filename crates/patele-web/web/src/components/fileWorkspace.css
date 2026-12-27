@@ -1,4 +1,4 @@
-/* #219: a shared right workspace, with Files and Context in the same tool rail. */
+/* Right workspace: Files drawer beside the conversation. */
 [data-testid="conversation-view"] {
   container: session-view / inline-size;
 }
@@ -10,18 +10,21 @@
   flex: none;
 }
 .right-panel-tools .icon-btn.sm { width: auto; height: 32px; min-height: 32px; gap: 6px; padding: 6px 8px; font-size: 12px; white-space: nowrap; }
-.right-panel-tools .panel-context-pct { font: 11px var(--font-mono); color: var(--text-muted); }
-@media (pointer: coarse) { .right-panel-tools .icon-btn.sm { height: 44px; min-height: 44px; } }
+@media (pointer: coarse) {
+  .right-panel-tools .icon-btn.sm {
+    width: auto; min-width: 44px; height: 44px; min-height: 44px;
+    padding: 0 10px; justify-content: center;
+  }
+}
 /* #246: a phone-width conversation keeps its header on ONE row. The tool
-   toggles go icon-only (Context keeps its %; both keep their aria-label and
-   title), and the title takes whatever width is left instead of a fixed share
-   — so the chat, not the chrome, gets the screen. Sized against the
-   conversation container, like the drawers below, so a tablet with the
-   sidebar open folds the same way. */
+   toggles go icon-only (keeping their aria-label and title), and the title
+   takes whatever width is left instead of a fixed share — so the chat, not
+   the chrome, gets the screen. Sized against the conversation container,
+   like the drawers below. */
 @container session-view (max-width: 640px) {
   [data-testid="conversation-view"] .conv-head { flex-wrap: nowrap; gap: 8px; }
   [data-testid="conversation-view"] .conv-head .title { flex: 0 1 auto; max-width: none; }
-  .right-panel-tools .icon-btn.sm > span:not(.panel-context-pct) { display: none; }
+  .right-panel-tools .icon-btn.sm > span { display: none; }
 }
 .right-panel-tools .on {
   color: var(--text);
@@ -41,11 +44,6 @@
 .workspace-closed #session-right-workspace,
 .workspace-closed .outer-separator {
   display: none !important;
-}
-.right-workspace-panel .ctx-panel {
-  width: 100%;
-  height: 100%;
-  border-left: 0;
 }
 .workspace-separator {
   flex: none;
@@ -279,7 +277,6 @@
     z-index: 30;
   }
   .right-workspace-panel,
-  .right-workspace-panel .ctx-panel,
   .files-workspace {
     pointer-events: auto;
   }
@@ -297,15 +294,6 @@
     width: 100%;
     z-index: 2;
   }
-  .right-workspace-panel .ctx-panel {
-    position: absolute;
-    inset: 0 0 0 auto;
-    width: min(92%, 380px);
-    height: 100%;
-    z-index: 2;
-    background: var(--bg-card);
-    box-shadow: var(--shadow-menu);
-  }
   .outer-separator {
     display: none;
   }
@@ -320,5 +308,34 @@
   }
   .files-head {
     min-height: 44px;
+  }
+}
+
+/* Phone file drawer: single pane instead of a 130px-wide tree squeezed beside
+   an empty preview. No open file → full-width tree; open file → full-width
+   reader with a back arrow in the file bar. */
+.files-mobile-back { display: none; }
+@media (max-width: 820px) {
+  .files-workspace.has-file .files-body #file-tree,
+  .files-workspace.has-file .files-body .workspace-separator { display: none !important; }
+  .files-workspace:not(.has-file) .files-body #file-reader { display: none !important; }
+  .files-workspace .files-body > [data-panel] {
+    flex: 1 1 100% !important; width: 100% !important;
+    max-width: 100% !important; height: 100% !important;
+  }
+  .files-mobile-back { display: inline-flex; }
+  .files-filebar { gap: 4px; padding: 4px 6px; }
+  .files-filebar > span { font-size: 11px; }
+  .files-tabs { min-height: 40px; -webkit-overflow-scrolling: touch; }
+  .files-tab button { padding: 9px 7px; font-size: 12px; }
+  .files-tab-action { min-width: 36px; min-height: 36px; justify-content: center; }
+  .files-modes { padding: 6px 8px; gap: 6px; }
+  .files-modes .tab { font-size: 12px; padding: 7px 11px; }
+  .files-open-external { min-height: 32px; }
+  .files-head { padding: 6px 8px; }
+  /* Larger tree rows on touch so files are not 24px slivers. */
+  .files-tree file-tree-container {
+    --trees-item-height: 38px !important;
+    --trees-density-override: 1 !important;
   }
 }

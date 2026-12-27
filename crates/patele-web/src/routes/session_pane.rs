@@ -61,6 +61,23 @@ pub(crate) fn pane_name_for_vendor(_vendor: &str, slug: &str, sid: &str) -> Stri
 ///
 /// The lock is held only briefly during `session_resolve` (synchronous, no
 /// `.await`), then dropped.
+/// Like [`resolve_session_pane`], but scoped to the addressed project: the URL
+/// `{slug}` was the only thing `project_acl_layer` authorized, so a tenant who
+/// guessed another tenant's sid (`s1..sN` are sequential) must not reach that
+/// session's pane through their own visible slug. A session that belongs to a
+/// different project answers `Unknown` (non-disclosing 404).
+pub(crate) async fn resolve_session_pane_in(
+    app: &AppState,
+    slug: &str,
+    sid: &str,
+) -> Result<(String, SessionResolve), PaneResolveError> {
+    let (pane, resolved) = resolve_session_pane(app, sid).await?;
+    if resolved.project != slug {
+        return Err(PaneResolveError::Unknown);
+    }
+    Ok((pane, resolved))
+}
+
 pub(crate) async fn resolve_session_pane(
     app: &AppState,
     sid: &str,

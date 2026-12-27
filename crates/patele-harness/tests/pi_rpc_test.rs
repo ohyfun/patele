@@ -175,6 +175,58 @@ fn terminal(events: &[ThreadEvent]) -> &ThreadEvent {
         .expect("terminal event")
 }
 
+/// Streaming assistant text deltas survive the RPC transport as coalesced
+/// `ItemUpdated{AgentMessage}` chunks (never one broadcast per token), arrive
+/// strictly before the terminal `ItemCompleted{AgentMessage}` (which carries
+/// the full answer once), and the turn still settles normally.
+#[tokio::test]
+#[serial]
+async fn streaming_text_deltas_are_coalesced_before_the_terminal_message() {
+    let env = PiTestEnv::new().await;
+    let adapter = PiRpcAdapter::new(AgentVendor::Pi, role_reader());
+    let spec = AgentSpecBrief {
+        role: String::new(),
+    };
+    let handle = adapter.start_thread(&spec, &env.ctx("s1")).await.unwrap();
+    let events = submit_and_terminal(&adapter, &handle, "stream-deltas").await;
+    let mut streamed = String::new();
+    let mut chunks = 0usize;
+    let mut seen_final = false;
+    for event in &events {
+        match event {
+            ThreadEvent::ItemUpdated { item } => {
+                if let ThreadItemDetails::AgentMessage(delta) = &item.details {
+                    assert!(
+                        !seen_final,
+                        "delta arrived after the final message: {events:?}"
+                    );
+                    streamed.push_str(delta);
+                    chunks += 1;
+                }
+            }
+            ThreadEvent::ItemCompleted { item } => {
+                if let ThreadItemDetails::AgentMessage(text) = &item.details {
+                    assert_eq!(text, &streamed, "final answer differs from streamed text");
+                    seen_final = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(seen_final, "expected a final AgentMessage: {events:?}");
+    let expected: String = (0..40).map(|i| format!("chunk-{i:02} ")).collect();
+    assert_eq!(streamed, expected);
+    assert!(
+        chunks > 0 && chunks < 20,
+        "40 text_delta records should coalesce into few chunks, got {chunks}"
+    );
+    assert!(matches!(
+        terminal(&events),
+        ThreadEvent::TurnCompleted { .. }
+    ));
+    adapter.close_thread(&handle).await.unwrap();
+}
+
 #[tokio::test]
 #[serial]
 async fn pi_adapter_is_a_user_reachable_vendor() {
@@ -182,7 +234,7 @@ async fn pi_adapter_is_a_user_reachable_vendor() {
     assert!(env.home.path().exists());
     assert!(env.patele_home.exists());
     assert!(env.sessions.exists());
-    let adapter = PiRpcAdapter::new(role_reader());
+    let adapter = PiRpcAdapter::new(AgentVendor::Pi, role_reader());
     assert_eq!(adapter.vendor(), AgentVendor::Pi);
     assert!(AgentVendor::ALL.contains(&AgentVendor::Pi));
     assert_eq!(
@@ -199,7 +251,7 @@ async fn pi_adapter_is_a_user_reachable_vendor() {
 #[serial]
 async fn roleless_roleful_resume_and_transactional_role_restart() {
     let env = PiTestEnv::new().await;
-    let adapter = PiRpcAdapter::new(role_reader());
+    let adapter = PiRpcAdapter::new(AgentVendor::Pi, role_reader());
 
     let roleless_spec = AgentSpecBrief {
         role: String::new(),
@@ -378,7 +430,7 @@ async fn roleless_roleful_resume_and_transactional_role_restart() {
 #[serial]
 async fn settled_terminal_routing_usage_context_and_directives() {
     let env = PiTestEnv::new().await;
-    let adapter = PiRpcAdapter::new(role_reader());
+    let adapter = PiRpcAdapter::new(AgentVendor::Pi, role_reader());
     let handle = adapter
         .start_thread(
             &AgentSpecBrief {
@@ -573,7 +625,7 @@ async fn settled_terminal_routing_usage_context_and_directives() {
 #[serial]
 async fn explicit_spawn_clamp_and_missing_native_session_fail_hard() {
     let env = PiTestEnv::new().await;
-    let adapter = PiRpcAdapter::new(role_reader());
+    let adapter = PiRpcAdapter::new(AgentVendor::Pi, role_reader());
     let spec = AgentSpecBrief {
         role: String::new(),
     };
@@ -621,7 +673,7 @@ async fn explicit_spawn_clamp_and_missing_native_session_fail_hard() {
 #[serial]
 async fn a_persisted_pi_observation_carries_the_spawn_generation() {
     let env = PiTestEnv::new().await;
-    let adapter = PiRpcAdapter::new(role_reader());
+    let adapter = PiRpcAdapter::new(AgentVendor::Pi, role_reader());
     let spec = AgentSpecBrief {
         role: String::new(),
     };

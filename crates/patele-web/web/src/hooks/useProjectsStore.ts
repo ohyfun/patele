@@ -17,8 +17,10 @@ export function createProjectsStore(options: {
     fetcher:
       options.fetcher ??
       ((signal) => fetchDashboard({ signal, background: true })),
-    // Projects are slow-moving: fetch on first subscriber, focus/visibility,
-    // and retry after failure. There is no healthy-state interval.
+    // Projects are slow-moving: fetch on first subscriber, focus/visibility
+    // (throttled to one refresh per 30s), and retry after failure. There is no
+    // healthy-state interval.
+    focusRefreshMinGapMs: 30_000,
     env: options.env,
   });
 }

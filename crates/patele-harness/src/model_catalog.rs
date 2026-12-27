@@ -46,6 +46,108 @@ pub struct VendorModelCatalog {
     pub default_model: Option<String>,
 }
 
+/// Web-level new-session defaults persisted by patele (never written into
+/// Pi's own global config — red line: 配置足迹 = 只写自家注册与显式设置).
+/// The web `POST /sessions/{sid}/model` switch records the model here so a
+/// fresh web session keeps the model the user picked. Keyed by
+/// `<owner>|<vendor>`: per identity (a tenant's pick must never change another
+/// user's default) and per backend (`pi-bolt` vs `pi`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct WebDefaults {
+    #[serde(default)]
+    defaults: BTreeMap<String, String>,
+}
+
+pub fn web_defaults_path_in(root: &Path) -> PathBuf {
+    root.join("web-defaults.json")
+}
+
+fn web_default_key(owner: &str, vendor: &str) -> String {
+    format!("{}|{}", owner.trim(), vendor.trim())
+}
+
+fn load_web_defaults_in(root: &Path) -> WebDefaults {
+    std::fs::read(web_defaults_path_in(root))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<WebDefaults>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Last model `owner` picked for `vendor` in the web console, if any.
+pub fn load_web_default_model_in(root: &Path, owner: &str, vendor: &str) -> Option<String> {
+    load_web_defaults_in(root)
+        .defaults
+        .get(&web_default_key(owner, vendor))
+        .map(|model| model.trim().to_string())
+        .filter(|model| !model.is_empty())
+}
+
+fn write_web_defaults_in(root: &Path, defaults: &WebDefaults) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(defaults).context("serialize web defaults")?;
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("create patele root {}", root.display()))?;
+    atomic_write_durable(&web_defaults_path_in(root), &bytes)
+}
+
+/// Persist (or clear, with `None`) `owner`'s web-picked default model for one
+/// vendor. Other owners'/vendors' picks are preserved.
+pub fn record_web_default_model_in(
+    root: &Path,
+    owner: &str,
+    vendor: &str,
+    model: Option<&str>,
+) -> Result<()> {
+    let mut defaults = load_web_defaults_in(root);
+    let key = web_default_key(owner, vendor);
+    match model.map(str::trim).filter(|model| !model.is_empty()) {
+        Some(model) => {
+            defaults.defaults.insert(key, model.to_string());
+        }
+        None => {
+            defaults.defaults.remove(&key);
+        }
+    }
+    write_web_defaults_in(root, &defaults)
+}
+
+/// Drop every web-picked default `owner` holds (the settings "reload" action
+/// re-reads the Pi config default, so the picker/new sessions follow it).
+pub fn clear_web_defaults_for_owner_in(root: &Path, owner: &str) -> Result<()> {
+    let mut defaults = load_web_defaults_in(root);
+    let prefix = format!("{}|", owner.trim());
+    let before = defaults.defaults.len();
+    defaults.defaults.retain(|key, _| !key.starts_with(&prefix));
+    if defaults.defaults.len() == before {
+        return Ok(());
+    }
+    write_web_defaults_in(root, &defaults)
+}
+
+/// The model a NEW web session should start on: `owner`'s web-picked default
+/// for the vendor, else the user's Pi agent config default, else the vendor's
+/// last observed default. One precedence chain shared by `GET /api/v1/models`,
+/// `POST /api/v1/reload` and `plan_new_session`.
+pub fn effective_default_model_in(
+    root: &Path,
+    owner: &str,
+    vendor: &str,
+    pi_config_default: Option<&str>,
+) -> Option<String> {
+    load_web_default_model_in(root, owner, vendor)
+        .or_else(|| {
+            pi_config_default
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            load_model_catalog_in(root)
+                .0
+                .get(vendor)
+                .and_then(|entry| entry.default_model.clone())
+        })
+}
+
 /// Per-vendor cache. Transparent serialization produces the owner-approved
 /// `{vendor: {observed_at, source, models}}` top-level shape.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +413,73 @@ mod tests {
         assert_eq!(
             load_model_catalog_in(root.path()).0["pi"].models[0].id,
             "k2"
+        );
+    }
+
+    #[test]
+    fn web_default_wins_then_pi_config_then_observed_default() {
+        let root = tempfile::tempdir().unwrap();
+        record_vendor_models_in(root.path(), "pi", "t", vec![model("obs/default")]).unwrap();
+        record_vendor_default_model_in(root.path(), "pi", Some("obs/default")).unwrap();
+        assert_eq!(
+            effective_default_model_in(root.path(), "user:alice", "pi", None).as_deref(),
+            Some("obs/default")
+        );
+        assert_eq!(
+            effective_default_model_in(
+                root.path(),
+                "user:alice",
+                "pi",
+                Some("acme/config-default")
+            )
+            .as_deref(),
+            Some("acme/config-default")
+        );
+        record_web_default_model_in(root.path(), "user:alice", "pi", Some("acme/web-picked"))
+            .unwrap();
+        assert_eq!(
+            load_web_default_model_in(root.path(), "user:alice", "pi").as_deref(),
+            Some("acme/web-picked")
+        );
+        // Per-owner + per-vendor: another user or the other backend is untouched.
+        assert_eq!(
+            load_web_default_model_in(root.path(), "user:bob", "pi"),
+            None
+        );
+        assert_eq!(
+            load_web_default_model_in(root.path(), "user:alice", "pi-bolt"),
+            None
+        );
+        assert_eq!(
+            effective_default_model_in(
+                root.path(),
+                "user:alice",
+                "pi",
+                Some("acme/config-default")
+            )
+            .as_deref(),
+            Some("acme/web-picked")
+        );
+        // Clearing one owner leaves other owners alone.
+        record_web_default_model_in(root.path(), "user:bob", "pi", Some("acme/bob")).unwrap();
+        clear_web_defaults_for_owner_in(root.path(), "user:alice").unwrap();
+        assert_eq!(
+            load_web_default_model_in(root.path(), "user:alice", "pi"),
+            None
+        );
+        assert_eq!(
+            load_web_default_model_in(root.path(), "user:bob", "pi").as_deref(),
+            Some("acme/bob")
+        );
+        assert_eq!(
+            effective_default_model_in(
+                root.path(),
+                "user:alice",
+                "pi",
+                Some("acme/config-default")
+            )
+            .as_deref(),
+            Some("acme/config-default")
         );
     }
 }

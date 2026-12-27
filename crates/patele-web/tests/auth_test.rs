@@ -82,7 +82,7 @@ async fn auth_enabled_rejects_missing_authorization() {
     let addr = spawn(state).await;
     // An `/api/*` route stays gated: no credentials ⇒ 401 "auth required".
     let resp = client()
-        .get(format!("http://{addr}/api/v1/auth/token"))
+        .get(format!("http://{addr}/api/v1/me"))
         .send()
         .await
         .unwrap();
@@ -125,7 +125,7 @@ async fn auth_enabled_serves_spa_shell_unauthenticated() {
 
     // The API surface is still gated — no shell exemption leaks it.
     let resp = client()
-        .get(format!("http://{addr}/api/v1/auth/token"))
+        .get(format!("http://{addr}/api/v1/me"))
         .send()
         .await
         .unwrap();
@@ -164,7 +164,7 @@ async fn valid_cookie_path_does_not_set_cookie() {
     let addr = spawn(state).await;
 
     let resp = client()
-        .get(format!("http://{addr}/api/v1/auth/token"))
+        .get(format!("http://{addr}/api/v1/me"))
         .header("Cookie", format!("patele_token={TOKEN_HEX}"))
         // Stale/different Bearer must NOT force a re-mint when cookie is valid.
         .header("Authorization", format!("Bearer patele:{TOKEN_HEX}"))
@@ -200,7 +200,7 @@ async fn host_join_token_does_not_mint_session_cookie() {
     // Any gated route that host-join can pass the middleware on. /auth/token
     // is fine — we only care that auth_layer does not Set-Cookie.
     let resp = client()
-        .get(format!("http://{addr}/api/v1/auth/token"))
+        .get(format!("http://{addr}/api/v1/me"))
         .header("Authorization", format!("Bearer patele:{join_hex}"))
         .send()
         .await
@@ -231,7 +231,7 @@ async fn auth_enabled_rejects_wrong_bearer_token() {
     // A gated `/api/*` path: a wrong bearer must not authenticate (the SPA shell
     // is served open, but the API surface stays locked).
     let resp = client()
-        .get(format!("http://{addr}/api/v1/auth/token"))
+        .get(format!("http://{addr}/api/v1/me"))
         .header("Authorization", "Bearer patele:nope")
         .send()
         .await
@@ -296,9 +296,7 @@ async fn url_shim_rejects_wrong_token() {
     // to 401. (On the open SPA-shell paths a wrong token instead lands the user
     // on the login UI, covered by `auth_enabled_serves_spa_shell_unauthenticated`.)
     let resp = client
-        .get(format!(
-            "http://{addr}/api/v1/auth/token?token=patele:wrong"
-        ))
+        .get(format!("http://{addr}/api/v1/me?token=patele:wrong"))
         .send()
         .await
         .unwrap();

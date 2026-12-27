@@ -30,13 +30,16 @@ import {
   Check,
   Copy,
   FolderTree,
+  Pencil,
   Settings,
   X,
 } from "lucide-react";
-import { ChatComposer } from "../components/ChatComposer";
+import { ChatComposer, datetimeLocalToMs } from "../components/ChatComposer";
 import { createFilePreviewResolver, type FileTarget } from "../lib/filesApi";
 import "../components/fileWorkspace.css";
-import { ChatSettingsDialog } from "../components/ChatSettingsDialog";
+const ChatSettingsDialog = lazy(() =>
+  import("../components/ChatSettingsDialog").then((m) => ({ default: m.ChatSettingsDialog })),
+);
 import { copyText } from "../lib/clipboard";
 import { toastBus } from "../lib/toastBus";
 import type { TurnAttachment } from "../lib/attachmentsApi";
@@ -45,19 +48,26 @@ import { parseMessageMedia } from "../lib/messageMedia";
 import { Markdown } from "../components/Markdown";
 import { StepInspector } from "../components/StepInspector";
 import {
+  drainFreshSessionEvents,
+  EMPTY_FOLD_WATERMARK,
   foldSessionLiveness,
+  historyMergeBarrier,
   isTurnBoundary,
   turnInFlight,
   useSessionEvents,
+  type FoldWatermark,
   type TurnMark,
 } from "../hooks/useSessionEvents";
 import { makeT, type Lang } from "../lib/i18n";
 import {
   defaultDraft,
   normalizeDraft,
+  rememberHomeDraftModel,
   vendorSpec,
   type ComposerDraft,
+  type VendorId,
 } from "../lib/vendors";
+import { vendorCatalogStore } from "../hooks/useVendorCatalog";
 import {
   getHistory,
   getDaemonTimezone,
@@ -65,8 +75,10 @@ import {
   listScheduled,
   createScheduled,
   cancelScheduled,
+  editScheduled as apiEditScheduled,
   setSessionEffort as apiSetSessionEffort,
   setSessionModel as apiSetSessionModel,
+  setSessionVendor as apiSetSessionVendor,
   interruptSession as apiInterruptSession,
   projectUploadUrl,
   submitTurn,
@@ -88,6 +100,7 @@ import {
   type TranscriptRow,
 } from "./chatTranscript";
 import { formatElapsed, formatTurnStatus } from "../lib/statusLine";
+import { displayAssistantContent } from "../lib/errorText";
 
 const FileWorkspace = lazy(() => import("../components/FileWorkspace"));
 /// The phone/tablet breakpoint the right panel turns into an overlay drawer at
@@ -103,6 +116,14 @@ function isNarrowViewport(
   } catch {
     return false;
   }
+}
+
+/** RFC3339 timestamp → `datetime-local` value in the browser's local clock. */
+function localInputFromIso(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 type RightPanel = "files";
@@ -205,7 +226,7 @@ export function ReplyCopyButton({ content, lang }: { content: string; lang: Lang
   const t = makeT(lang);
   const [result, setResult] = useState<"idle" | "copied" | "failed">("idle");
   useEffect(() => {
-    if (result !== "copied") return;
+    if (result === "idle") return;
     const timer = window.setTimeout(() => setResult("idle"), 2000);
     return () => window.clearTimeout(timer);
   }, [result]);
@@ -306,12 +327,15 @@ function OutboundAttachments({
 export default function SessionView({
   sid,
   session,
+  hasCron = false,
   lang = "zh",
   onRename,
   onDelete,
 }: {
   sid: string;
   session: SessionSummary | null;
+  /** This session has cron tasks → show a clock before its title. */
+  hasCron?: boolean;
   lang?: Lang;
   /** Rename this session's title (the shell owns the request + toast, so the
    *  rail and this header stay in lockstep). Omitted ⇒ the settings dialog's
@@ -375,21 +399,6 @@ export default function SessionView({
   const closeInspector = useCallback(() => setInspected(null), []);
   const toggleFold = useCallback((rowId: string) => {
     setExpandedFolds((prev) => {
-      const next = new Set(prev);
-      if (next.has(rowId)) next.delete(rowId);
-      else next.add(rowId);
-      return next;
-    });
-  }, []);
-  // Reply footers a touch reader has tapped open (#246). Touch devices hide
-  // the `HH:MM · vendor · sid · model · turn · ctx` line until the reply is
-  // tapped; hover devices fade it in on hover/focus (index.css). Per-sid like
-  // `expandedFolds`.
-  const [openFooters, setOpenFooters] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  const toggleFooter = useCallback((rowId: string) => {
-    setOpenFooters((prev) => {
       const next = new Set(prev);
       if (next.has(rowId)) next.delete(rowId);
       else next.add(rowId);
@@ -472,22 +481,33 @@ export default function SessionView({
     setRightPanel(null, false);
     filesToggleRef.current?.focus();
   }, [setRightPanel]);
-  const { events, lastError, gatewayUnavailable, connectionEpoch, turnState } =
-    useSessionEvents(sid);
+  const {
+    events,
+    streamText,
+    lastError,
+    gatewayUnavailable,
+    connectionEpoch,
+    turnState,
+  } = useSessionEvents(sid);
 
   // A turn ending is the moment the window changes, so the panel re-fetches
   // on the newest boundary frame's id (identity, not a count: the ring drops
   // its oldest frames once full, so a count could stand still).
-  const latestTurnEndId = [...events]
-    .reverse()
-    .find((event) => isTurnBoundary(event))?.id;
+  const latestTurnEndId = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const event = events[i];
+      if (event && isTurnBoundary(event)) return event.id;
+    }
+    return undefined;
+  }, [events]);
   // The SSE buffer survives reconnects. Keep both the fold cursor and a live
   // view of its current length so an authoritative history reseed can install
   // a precise barrier: everything already buffered is represented by history;
   // only frames arriving after the reseed append from then on.
-  const foldedRef = useRef(0);
+  const foldedRef = useRef<FoldWatermark>({ ...EMPTY_FOLD_WATERMARK });
   const eventsRef = useRef(events);
   const historyRequestRef = useRef(0);
+  const loadEarlierIdRef = useRef(0);
   const [historyPage, setHistoryPage] = useState({
     hasMore: false,
     nextBefore: null as string | null,
@@ -510,24 +530,50 @@ export default function SessionView({
   // "TG has the answer, web shows a bare completed turn" race — and an
   // A failed fetch is SHOWN
   // (`history-error` banner + retry), never silently left as stale rows.
+  // ETag of the newest full history snapshot the poll last applied; sent as
+  // `If-None-Match` so an unchanged session answers 304 (no body, no render).
+  const historyEtagRef = useRef<string | null>(null);
+  const seedInFlightRef = useRef(false);
   const seedHistory = useCallback(
     (replaceEmpty: boolean) => {
+      // Overlapping seeds (focus + visibilitychange + the 5s poll firing in
+      // the same second) used to send duplicate GETs; one in flight is enough.
+      if (seedInFlightRef.current) return;
+      seedInFlightRef.current = true;
+      const emergency = setTimeout(() => {
+        seedInFlightRef.current = false;
+      }, 10_000);
       const request = ++historyRequestRef.current;
-      const barrier = eventsRef.current.length;
-      getHistory(sid)
+      const barrierLen = eventsRef.current.length;
+      const barrierSeq = foldedRef.current.seq;
+      const etag = historyEtagRef.current;
+      (etag ? getHistory(sid, {}, { etag }) : getHistory(sid))
         .then((h) => {
+          clearTimeout(emergency);
+          seedInFlightRef.current = false;
           if (request !== historyRequestRef.current) return;
+          if (h.etag) historyEtagRef.current = h.etag;
+          if (h.notModified) {
+            setHistoryError(null);
+            return;
+          }
           const seeded = historyToRows(h.events);
           const events = eventsRef.current;
           if (seeded.length > 0 || replaceEmpty) {
+            const barrier = historyMergeBarrier(events, barrierSeq, barrierLen);
             setRows(mergeHistory(seeded, events, barrier));
-            foldedRef.current = events.length;
+            foldedRef.current = drainFreshSessionEvents(events, foldedRef.current).watermark;
           }
           // Newest turn status in the page — a status-only closing row counts
           // even when it had no reply of its own to footer (#209).
-          const latest = [...h.events]
-            .reverse()
-            .find((ev) => ev.status)?.status;
+          let latest = undefined as (typeof h.events)[number]["status"];
+          for (let i = h.events.length - 1; i >= 0; i -= 1) {
+            const event = h.events[i];
+            if (event?.status) {
+              latest = event.status;
+              break;
+            }
+          }
           if (latest) {
             setStatusModel(latest.model ?? null);
           }
@@ -540,6 +586,8 @@ export default function SessionView({
           setHistoryError(null);
         })
         .catch((error) => {
+          clearTimeout(emergency);
+          seedInFlightRef.current = false;
           if (request !== historyRequestRef.current) return;
           setHistoryError(
             error instanceof Error ? error.message : String(error),
@@ -549,9 +597,32 @@ export default function SessionView({
     [sid],
   );
 
+  // A different sid starts with no snapshot; the next seed sends no ETag.
+  useEffect(() => {
+    historyEtagRef.current = null;
+  }, [sid]);
+
   // Mount: the localStorage rows stay when the server has no history yet.
   useEffect(() => {
     seedHistory(false);
+  }, [seedHistory]);
+
+  // A conversation continued in the pi / pi-bolt CLI appends to the SAME
+  // session transcript; the daemon reconciles its turns.jsonl mirror when
+  // history is fetched. Re-seed when the tab or window regains focus so
+  // switching from the terminal back to the browser shows what the CLI
+  // added — without a manual reload.
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof window === "undefined") return;
+    const refresh = () => {
+      if (document.visibilityState === "visible") seedHistory(true);
+    };
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", refresh);
+    return () => {
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("focus", refresh);
+    };
   }, [seedHistory]);
 
   // The first successful open races the mount seed above, so epoch 1 needs no
@@ -560,6 +631,9 @@ export default function SessionView({
   // longer contains every missed answer.
   useEffect(() => {
     if (connectionEpoch <= 1) return;
+    // An authoritative reseed after a reconnect discards any older pagination
+    // response still in flight; its stale handler releases `loadingEarlier`.
+    loadEarlierIdRef.current += 1;
     seedHistory(true);
   }, [seedHistory, connectionEpoch]);
 
@@ -571,11 +645,18 @@ export default function SessionView({
     )
       return;
     const before = historyPage.nextBefore;
-    const request = historyRequestRef.current;
+    // Own request id: a concurrent 5s seed bumping `historyRequestRef` used
+    // to swallow the pagination response and leave `loadingEarlier` stuck.
+    const request = ++loadEarlierIdRef.current;
     setHistoryPage((current) => ({ ...current, loadingEarlier: true }));
     getHistory(sid, { before })
       .then((history) => {
-        if (request !== historyRequestRef.current) return;
+        if (request !== loadEarlierIdRef.current) {
+          setHistoryPage((current) =>
+            current.loadingEarlier ? { ...current, loadingEarlier: false } : current,
+          );
+          return;
+        }
         const earlier = historyToRows(history.events, historyPage.closedBy);
         if (earlier.length > 0) setRows((current) => [...earlier, ...current]);
         setHistoryPage({
@@ -585,17 +666,27 @@ export default function SessionView({
           closedBy: leadingClosingStatus(history.events),
         });
       })
-      .catch(() => {
-        if (request !== historyRequestRef.current) return;
+      .catch((error) => {
+        if (request !== loadEarlierIdRef.current) {
+          setHistoryPage((current) =>
+            current.loadingEarlier ? { ...current, loadingEarlier: false } : current,
+          );
+          return;
+        }
         setHistoryPage((current) => ({ ...current, loadingEarlier: false }));
+        toastBus.handler?.error(
+          `${t("historyLoadFailed")}: ${error instanceof Error ? error.message : String(error)}`,
+        );
       });
-  }, [sid, historyPage]);
+  }, [sid, historyPage, t]);
 
   // ---- live SSE → append into this sid's transcript ------------------------
+  // Watermark by frame seq, not array length: the SSE ring caps at 500 and
+  // drops its oldest frame, so a length cursor freezes the fold once full.
   useEffect(() => {
-    if (events.length <= foldedRef.current) return;
-    const fresh = events.slice(foldedRef.current);
-    foldedRef.current = events.length;
+    const { fresh, watermark } = drainFreshSessionEvents(events, foldedRef.current);
+    if (fresh.length === 0) return;
+    foldedRef.current = watermark;
     setRows((current) => {
       let next = current;
       for (const ev of fresh) {
@@ -606,9 +697,27 @@ export default function SessionView({
   }, [events]);
 
   // ---- persist this sid's transcript ---------------------------------------
+  // Debounced: every SSE frame mutates `rows`, and serializing a long
+  // transcript into localStorage on every activity frame blocked the main
+  // thread dozens of times per turn. A pending write is flushed on unmount /
+  // pagehide so nothing is lost by navigating away inside the window.
+  const saveStateRef = useRef({ sid, rows });
   useEffect(() => {
-    saveRows(sid, rows);
+    saveStateRef.current = { sid, rows };
   }, [sid, rows]);
+  useEffect(() => {
+    const timer = setTimeout(() => saveRows(sid, rows), 600);
+    return () => clearTimeout(timer);
+  }, [sid, rows]);
+  useEffect(() => {
+    const flush = () => saveRows(saveStateRef.current.sid, saveStateRef.current.rows);
+    const target = typeof window !== "undefined" && typeof window.addEventListener === "function" ? window : null;
+    target?.addEventListener("pagehide", flush);
+    return () => {
+      target?.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, []);
 
   // ---- working state of the turn we sent (#209) ------------------------------
   // Ends on the first answer that ends the exchange (`isTurnBoundary`): any
@@ -658,18 +767,29 @@ export default function SessionView({
     };
   }, [sid]);
 
-  const latestTurnStatus = [...rows]
-    .reverse()
-    .find((row) => row.kind === "assistant" && row.status)?.status;
-  const latestEventStatus = [...events]
-    .reverse()
-    .find((event) => event.kind === "answer" && event.status)?.status;
+  const latestTurnStatus = useMemo(() => {
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i];
+      if (row && row.kind === "assistant" && row.status) return row.status;
+    }
+    return undefined;
+  }, [rows]);
+  const latestEventStatus = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const event = events[i];
+      if (event && event.kind === "answer" && event.status) return event.status;
+    }
+    return undefined;
+  }, [events]);
   const reportedModel =
     latestEventStatus?.model ?? latestTurnStatus?.model ?? statusModel ?? session?.model;
   const pushRow = useCallback((row: Omit<TranscriptRow, "id">) => {
-    setRows((current) =>
-      appendRow(current, { ...row, id: nextRowId(row.kind) }),
-    );
+    const id = nextRowId(row.kind);
+    setRows((current) => appendRow(current, { ...row, id }));
+    return id;
+  }, []);
+  const removeRow = useCallback((id: string) => {
+    setRows((current) => current.filter((row) => row.id !== id));
   }, []);
 
   // ---- model switch + record clearing (both act on the SESSION) -------------
@@ -684,6 +804,10 @@ export default function SessionView({
       apiSetSessionModel(sid, model)
         .then((res) => {
           setPendingModel(res.model);
+          // New sessions keep the model just switched in the web console:
+          // persist it as the web default + update the Home draft/catalog.
+          rememberHomeDraftModel(res.model);
+          vendorCatalogStore.refresh();
           pushRow({
             kind: "system",
             content: res.applied
@@ -731,9 +855,13 @@ export default function SessionView({
   // ---- delayed user-message queue ------------------------------------------
   const [scheduled, setScheduled] = useState<ScheduledItem[]>([]);
   const [daemonTimezone, setDaemonTimezone] = useState("local");
-  const scheduledRevision = events.reduce(
-    (count, event) => count + (event.kind === "scheduled_changed" ? 1 : 0),
-    0,
+  const scheduledRevision = useMemo(
+    () =>
+      events.reduce(
+        (count, event) => count + (event.kind === "scheduled_changed" ? 1 : 0),
+        0,
+      ),
+    [events],
   );
   const reloadScheduled = useCallback(() => {
     listScheduled(sid)
@@ -750,6 +878,65 @@ export default function SessionView({
       .then(setDaemonTimezone)
       .catch(() => setDaemonTimezone("local"));
   }, []);
+
+  // ---- edit one pending scheduled message (text and/or fire time) ----------
+  const [editScheduledId, setEditScheduledId] = useState<string | null>(null);
+  const [editScheduledText, setEditScheduledText] = useState("");
+  const [editScheduledWhen, setEditScheduledWhen] = useState("");
+  const [editScheduledOriginalWhen, setEditScheduledOriginalWhen] = useState("");
+  const [editScheduledError, setEditScheduledError] = useState<string | null>(null);
+  const [editScheduledBusy, setEditScheduledBusy] = useState(false);
+  const startEditScheduled = useCallback((item: ScheduledItem) => {
+    const local = localInputFromIso(item.send_at);
+    setEditScheduledId(item.id);
+    setEditScheduledText(item.text);
+    setEditScheduledWhen(local);
+    setEditScheduledOriginalWhen(local);
+    setEditScheduledError(null);
+  }, []);
+  const saveEditScheduled = useCallback(
+    (item: ScheduledItem) => {
+      if (editScheduledBusy) return;
+      const text = editScheduledText.trim();
+      if (!text) {
+        setEditScheduledError(t("scheduleTextRequired"));
+        return;
+      }
+      const patch: { text: string; when?: string } = { text };
+      if (editScheduledWhen !== editScheduledOriginalWhen) {
+        const target = datetimeLocalToMs(editScheduledWhen);
+        const mins = target == null ? 0 : Math.round((target - Date.now()) / 60_000);
+        if (mins <= 0) {
+          setEditScheduledError(t("schedulePickTime"));
+          return;
+        }
+        patch.when = `+${mins}m`;
+      }
+      setEditScheduledBusy(true);
+      setEditScheduledError(null);
+      apiEditScheduled(sid, item.id, patch)
+        .then(() => {
+          setEditScheduledId(null);
+          reloadScheduled();
+          toastBus.handler?.info(t("scheduleUpdated"));
+        })
+        .catch((error) => {
+          const message = error instanceof Error ? error.message : String(error);
+          setEditScheduledError(message);
+          toastBus.handler?.error(`${t("scheduleUpdateFailed")}: ${message}`);
+        })
+        .finally(() => setEditScheduledBusy(false));
+    },
+    [
+      sid,
+      editScheduledBusy,
+      editScheduledText,
+      editScheduledWhen,
+      editScheduledOriginalWhen,
+      reloadScheduled,
+      t,
+    ],
+  );
 
   const scheduleText = useCallback(
     // Resolves the composer's draft (#237): it is kept unless the row landed.
@@ -789,52 +976,58 @@ export default function SessionView({
       // Optimistic transcript row: show the text plus a compact attachment
       // note (the server-side turn text carries the full attachment lines).
       const names = attachments
-        .map((a) =>
-          a.kind === "skill" ? `skill:${a.name}` : (a.name ?? a.path ?? ""),
-        )
+        .map((a) => a.name ?? a.path ?? "")
         .filter(Boolean);
       const shown =
         names.length > 0 ? `${content}\n📎 ${names.join(", ")}` : content;
-      pushRow({ kind: "user", content: shown });
+      const optimisticId = pushRow({ kind: "user", content: shown });
       // The frames this tree RENDERED, not `eventsRef` — that ref catches up
       // in an effect, and a send landing between a commit and its effects
       // would anchor behind a boundary already on screen (ending busy at once).
       setTurnMark({ after: events[events.length - 1] ?? null });
       setBusySince(Date.now());
       // Resolves the composer's draft (#237): a failed send leaves the text
-      // in the composer to retry instead of only in the optimistic row.
+      // in the composer to retry instead of only in the optimistic row. The
+      // optimistic row is REMOVED on failure — keeping it meant a retry showed
+      // the message twice.
       return submitTurn(sid, content, attachments).then(
         () => true,
         (e) => {
           setTurnMark(null);
           setBusySince(null);
+          removeRow(optimisticId);
           const detail = e instanceof Error ? e.message : "unknown";
+          const alreadyPrefixed =
+            detail.startsWith("发送失败") || detail.startsWith("Send failed");
           pushRow({
             kind: "system",
-            content: detail.startsWith("发送失败")
-              ? detail
-              : `发送失败: ${detail}`,
+            content: alreadyPrefixed ? detail : `${t("sendFailed")}: ${detail}`,
           });
           return false;
         },
       );
     },
-    [sid, pushRow, events],
+    [sid, pushRow, removeRow, events, t],
   );
 
   // ---- interrupt the running turn (session kept) ----------------------------
+  const interruptingRef = useRef(false);
   const interruptActive = useCallback(() => {
+    if (interruptingRef.current) return;
+    interruptingRef.current = true;
     apiInterruptSession(sid)
       .then(() => {
-        pushRow({ kind: "system", content: "已中断当前 turn(会话保留)" });
+        interruptingRef.current = false;
+        pushRow({ kind: "system", content: t("interruptedTurn") });
       })
       .catch((e) => {
+        interruptingRef.current = false;
         pushRow({
           kind: "system",
-          content: `中断失败: ${e instanceof Error ? e.message : "unknown"}`,
+          content: `${t("interruptFailed")}: ${e instanceof Error ? e.message : "unknown"}`,
         });
       });
-  }, [sid, pushRow]);
+  }, [sid, pushRow, t]);
 
   // Auto-scroll only when already near the bottom; 「回到最新」 appears when
   // the reader scrolled up (a streaming reply never yanks them down).
@@ -859,7 +1052,7 @@ export default function SessionView({
     if (atBottomRef.current && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [rows]);
+  }, [rows, streamText, busy]);
 
   // conv-head status dot: busy amber › SESSION RESIDENCY. The base is the
   // rail's REST `session.residency`; this sid's live `session_lifecycle`
@@ -872,18 +1065,63 @@ export default function SessionView({
   // (`working|idle|stale|stuck`) the list endpoint resolves, so the old
   // `status === "live"` test could never be true and the dot was permanently
   // grey until a lifecycle frame happened to arrive.
-  const sessionLive = foldSessionLiveness(
-    session?.residency === "resident",
-    events,
+  const sessionLive = useMemo(
+    () => foldSessionLiveness(session?.residency === "resident", events),
+    [session?.residency, events],
   );
   const headDot = busy ? "dot busy" : sessionLive ? "dot on" : "dot off";
   // A broken stream (retries exhausted / no gateway) stays visible as its own
   // red connection dot next to the status dot.
   const connLost = gatewayUnavailable || lastError !== null;
 
+  // Re-seed from the daemon mirror on a short interval while the page is
+  // visible: for a stopped/released/adopted session there is no SSE to carry
+  // CLI-side progress, and for a live session a pi/pi-bolt CLI may have
+  // appended turns to the transcript behind the resident body's back (the
+  // server reconciles them into turns.jsonl, releases the stale body and the
+  // next seed shows them). When nothing changed the fetch is one `stat`.
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") seedHistory(true);
+    }, 8000);
+    return () => window.clearInterval(timer);
+  }, [seedHistory]);
+
   const serverTitle = session?.title || sid;
   const title = pendingTitle ?? serverTitle;
-  const vendor = session?.vendor ?? "pi";
+  const [pendingVendor, setPendingVendor] = useState<VendorId | null>(null);
+  const reportedVendor = session?.vendor ?? "pi-bolt";
+  const vendor =
+    pendingVendor !== null && reportedVendor !== pendingVendor
+      ? pendingVendor
+      : reportedVendor;
+  const switchVendor = useCallback(
+    (next: VendorId) => {
+      const current = vendorSpec(session?.vendor ?? "pi-bolt").id;
+      if (next === current) return;
+      const previous = pendingVendor ?? current;
+      setPendingVendor(next);
+      apiSetSessionVendor(sid, next)
+        .then((res) => {
+          setPendingVendor(vendorSpec(res.vendor).id);
+          vendorCatalogStore.refresh();
+          pushRow({
+            kind: "system",
+            content: res.applied
+              ? `${t("vendorSwitched")}: ${res.vendor}`
+              : `${t("vendorRecorded")}: ${res.vendor}`,
+          });
+        })
+        .catch((e) => {
+          setPendingVendor(previous);
+          toastBus.handler?.error(
+            `${t("vendorSwitchFailed")}: ${e instanceof Error ? e.message : "unknown"}`,
+          );
+        });
+    },
+    [sid, session?.vendor, pendingVendor, pushRow, t],
+  );
 
   // The conversation composer reflects this session's spawn parameters: the
   // vendor and effort are fixed, the MODEL is not — picking it calls the
@@ -894,8 +1132,16 @@ export default function SessionView({
   // own tokens verbatim (unreported ⇒ 默认 / `default`, never a made-up 中).
   // A switch the user just made prints at once; the vendor's own status
   // catches up on its next report and then wins.
-  const displayStatusModel = pendingModel ?? reportedModel;
-  const displayStatusEffort = pendingEffort ?? statusEffort;
+  // The vendor's own report wins as soon as it catches up with the optimistic
+  // pick; otherwise a later CLI-side `/model` could never surface here.
+  const displayStatusModel =
+    pendingModel !== null && reportedModel !== pendingModel
+      ? pendingModel
+      : reportedModel;
+  const displayStatusEffort =
+    pendingEffort !== null && statusEffort !== pendingEffort
+      ? pendingEffort
+      : statusEffort;
   const lockedDraft: ComposerDraft = useMemo(
     () =>
       normalizeDraft({
@@ -917,6 +1163,16 @@ export default function SessionView({
             data-testid="conn-dot"
             title={t("connLost")}
           />
+        ) : null}
+        {hasCron ? (
+          <span
+            className="conv-cron"
+            role="img"
+            aria-label={t("scheduleTask")}
+            title={t("scheduleTask")}
+          >
+            <Clock />
+          </span>
         ) : null}
         <span className="title" data-testid="conv-title" title={title}>
           {title}
@@ -1027,12 +1283,8 @@ export default function SessionView({
                         onClick={loadEarlier}
                       >
                         {historyPage.loadingEarlier
-                          ? lang === "en"
-                            ? "Loading…"
-                            : "加载中…"
-                          : lang === "en"
-                            ? "Load earlier"
-                            : "加载更早消息"}
+                          ? t("loading")
+                          : t("loadEarlier")}
                       </button>
                     ) : null}
                     {rows.map((row) => {
@@ -1137,25 +1389,20 @@ export default function SessionView({
                         );
                       }
                       // assistant — full Markdown document (红线: never plain text).
+                      // A raw provider error payload (429 JSON / HTML page) is
+                      // condensed to one short line instead of filling the screen.
+                      const shown = displayAssistantContent(row.content);
                       return (
                         <div
                           key={row.id}
-                          className={`msg agent fade-in${openFooters.has(row.id) ? " footer-open" : ""}`}
+                          className="msg agent fade-in"
                           data-testid="agent-reply"
-                          onClick={(event) => {
-                            // A tap on the reply body toggles its footer; a tap
-                            // on a link / button / file chip keeps its own job,
-                            // and finishing a text selection is not a tap.
-                            const target = event.target as Element | null;
-                            if (target?.closest("a, button, input, textarea, select, summary, [role=button]")) return;
-                            if (window.getSelection()?.toString()) return;
-                            toggleFooter(row.id);
-                          }}
                         >
                           <div className="bubble md">
-                            {row.content ? (
+                            {shown ? (
                               <Markdown
-                                content={row.content}
+                                content={shown}
+                                lang={lang}
                                 onFileOpen={openFile}
                                 resolveFilePreview={resolveFilePreview}
                               />
@@ -1184,26 +1431,36 @@ export default function SessionView({
                                 <RowTime ts={row.ts} lang={lang} />
                                 {row.ts ? ` · ${tail}` : tail}
                                 </span>
-                                <ReplyCopyButton content={row.content} lang={lang} />
+                                <ReplyCopyButton content={shown} lang={lang} />
                               </div>
                             );
                           })()}
                         </div>
                       );
                     })}
-                    {busy ? (
+                    {busy || streamText ? (
                       <div
-                        className="msg agent"
-                        aria-label="生成中"
+                        className="msg agent fade-in"
+                        aria-label={t("generating")}
                         data-testid="streaming-cursor"
                       >
-                        <div className="bubble">
-                          <span className="cursor" />
-                          <BusyHeartbeat
-                            since={shownBusySince}
-                            lastEventTs={lastEventTs}
-                            lang={lang}
-                          />
+                        <div className="bubble md">
+                          {streamText ? (
+                            <Markdown
+                              content={streamText}
+                              lang={lang}
+                              onFileOpen={openFile}
+                              resolveFilePreview={resolveFilePreview}
+                            />
+                          ) : null}
+                          {busy ? <span className="cursor" /> : null}
+                          {busy ? (
+                            <BusyHeartbeat
+                              since={shownBusySince}
+                              lastEventTs={lastEventTs}
+                              lang={lang}
+                            />
+                          ) : null}
                         </div>
                       </div>
                     ) : null}
@@ -1240,43 +1497,109 @@ export default function SessionView({
                         <span>{t("scheduleQueue")}</span>
                       </div>
                       {scheduled.map((item) => (
-                        <div
-                          key={item.id}
-                          className={`scheduled-row ${item.status}`}
-                        >
-                          <time
-                            dateTime={item.send_at}
-                            title={`${t("scheduleLocalTime")}: ${item.send_at}`}
-                          >
-                            {new Date(item.send_at).toLocaleString(
-                              lang === "en" ? "en-US" : "zh-CN",
-                              {
-                                month: "2-digit",
-                                day: "2-digit",
-                                hour: "2-digit",
-                                minute: "2-digit",
-                              },
-                            )}
-                          </time>
-                          <span className="scheduled-preview" title={item.text}>
-                            {item.text.replace(/\s+/g, " ").trim().slice(0, 80)}
-                          </span>
-                          {item.status === "failed" ? (
-                            <span
-                              className="scheduled-error"
-                              title={item.fail_reason ?? ""}
+                        <div key={item.id} className="scheduled-entry">
+                          <div className={`scheduled-row ${item.status}`}>
+                            <time
+                              dateTime={item.send_at}
+                              title={`${t("scheduleLocalTime")}: ${item.send_at}`}
                             >
-                              {t("scheduleFailed")}
+                              {new Date(item.send_at).toLocaleString(
+                                lang === "en" ? "en-US" : "zh-CN",
+                                {
+                                  month: "2-digit",
+                                  day: "2-digit",
+                                  hour: "2-digit",
+                                  minute: "2-digit",
+                                },
+                              )}
+                            </time>
+                            <span className="scheduled-preview" title={item.text}>
+                              {item.text.replace(/\s+/g, " ").trim().slice(0, 80)}
                             </span>
+                            {item.status === "failed" ? (
+                              <span
+                                className="scheduled-error"
+                                title={item.fail_reason ?? ""}
+                              >
+                                {t("scheduleFailed")}
+                              </span>
+                            ) : null}
+                            <span className="scheduled-actions">
+                              {item.status === "pending" ? (
+                                <button
+                                  type="button"
+                                  data-testid={`scheduled-edit-btn-${item.id}`}
+                                  aria-label={`${t("scheduleEdit")} ${item.id}`}
+                                  title={`${t("scheduleEdit")} ${item.id}`}
+                                  onClick={() => startEditScheduled(item)}
+                                >
+                                  <Pencil />
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                data-testid={`scheduled-cancel-${item.id}`}
+                                aria-label={`${t("scheduleCancel")} ${item.id}`}
+                                title={`${t("scheduleCancel")} ${item.id}`}
+                                onClick={() => {
+                                  if (editScheduledId === item.id) setEditScheduledId(null);
+                                  removeScheduled(item.id);
+                                }}
+                              >
+                                <X />
+                              </button>
+                            </span>
+                          </div>
+                          {editScheduledId === item.id && item.status === "pending" ? (
+                            <div className="scheduled-edit" data-testid="scheduled-edit">
+                              <textarea
+                                className="scheduled-edit-text"
+                                rows={2}
+                                data-testid="scheduled-edit-text"
+                                aria-label={t("scheduleText")}
+                                value={editScheduledText}
+                                onChange={(e) => setEditScheduledText(e.currentTarget.value)}
+                              />
+                              <div className="scheduled-edit-row">
+                                <input
+                                  type="datetime-local"
+                                  data-testid="scheduled-edit-when"
+                                  aria-label={t("scheduleTime")}
+                                  value={editScheduledWhen}
+                                  onChange={(e) => setEditScheduledWhen(e.currentTarget.value)}
+                                />
+                                <button
+                                  type="button"
+                                  className="btn mini primary"
+                                  data-testid="scheduled-edit-save"
+                                  disabled={editScheduledBusy}
+                                  onClick={() => saveEditScheduled(item)}
+                                >
+                                  {t("scheduleSave")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn ghost mini"
+                                  data-testid="scheduled-edit-cancel"
+                                  onClick={() => {
+                                    setEditScheduledId(null);
+                                    setEditScheduledError(null);
+                                  }}
+                                >
+                                  {t("scheduleEditCancel")}
+                                </button>
+                              </div>
+                              {editScheduledError ? (
+                                <span
+                                  className="scheduled-error"
+                                  role="alert"
+                                  data-testid="scheduled-edit-error"
+                                >
+                                  {editScheduledError}
+                                </span>
+                              ) : null}
+                            </div>
                           ) : null}
-                          <button
-                            type="button"
-                            aria-label={`${t("scheduleCancel")} ${item.id}`}
-                            title={`${t("scheduleCancel")} ${item.id}`}
-                            onClick={() => removeScheduled(item.id)}
-                          >
-                            <X />
-                          </button>
                         </div>
                       ))}
                     </div>
@@ -1293,6 +1616,7 @@ export default function SessionView({
                     locked
                     onSwitchModel={switchModel}
                     onSwitchEffort={switchEffort}
+                    onSwitchVendor={switchVendor}
                     modelLabel={displayStatusModel ?? ""}
                     effortLabel={displayStatusEffort ?? ""}
                     uploadSlug={session?.project}
@@ -1337,15 +1661,17 @@ export default function SessionView({
         ) : null}
       </Group>
       {settingsOpen ? (
-        <ChatSettingsDialog
-          open
-          onClose={() => setSettingsOpen(false)}
-          sid={sid}
-          title={title}
-          lang={lang}
-          onRename={onRename ? renameFromSettings : undefined}
-          onDelete={onDelete}
-        />
+        <Suspense fallback={null}>
+          <ChatSettingsDialog
+            open
+            onClose={() => setSettingsOpen(false)}
+            sid={sid}
+            title={title}
+            lang={lang}
+            onRename={onRename ? renameFromSettings : undefined}
+            onDelete={onDelete}
+          />
+        </Suspense>
       ) : null}
     </section>
   );

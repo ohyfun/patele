@@ -376,6 +376,31 @@ for raw in sys.stdin:
         save()
         response(command)
         emit({"type": "agent_start"})
+        if message == "stream-deltas":
+            parts = [f"chunk-{i:02d} " for i in range(40)]
+            for i, part in enumerate(parts):
+                so_far = "".join(parts[: i + 1])
+                emit(
+                    {
+                        "type": "message_update",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": so_far}],
+                        },
+                        "assistantMessageEvent": {
+                            "type": "text_delta",
+                            "contentIndex": 0,
+                            "delta": part,
+                            "partial": {
+                                "role": "assistant",
+                                "content": [{"type": "text", "text": so_far}],
+                            },
+                        },
+                    }
+                )
+            assistant("stop", "".join(parts))
+            emit({"type": "agent_settled"})
+            continue
         if message == "bridge-tools":
             mcp_call("tools/call", {"name": "status", "arguments": {}}, "pi-tool-status")
             mcp_call("tools/call", {"name": "agent_read", "arguments": {}}, "pi-tool-list")

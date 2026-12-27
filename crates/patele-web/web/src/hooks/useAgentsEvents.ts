@@ -191,8 +191,39 @@ function publishStatus(patch: Partial<AgentsStreamStatus>): void {
   for (const sub of broker.subscribers) sub.onStatus(broker.status);
 }
 
+/** Reconnect after sleep / network blip, mirroring `startSessionEventStream`:
+ *  once retries are exhausted (or a background tab's stream was suspended)
+ *  the shared broker used to stay dead until every subscriber unmounted. */
+function reviveBroker(): void {
+  if (broker.subscribers.size === 0) return;
+  if (broker.source !== null && broker.status.connected) return;
+  if (broker.retryTimer !== null) {
+    broker.env.clearTimer(broker.retryTimer);
+    broker.retryTimer = null;
+  }
+  broker.source?.close();
+  broker.source = null;
+  broker.retryCount = 0;
+  publishStatus({ lastError: null });
+  connectBroker();
+}
+
+let brokerLifecycleBound = false;
+function bindBrokerLifecycle(): void {
+  if (brokerLifecycleBound) return;
+  const doc = (globalThis as { document?: Document }).document;
+  const win = (globalThis as { window?: Window }).window;
+  if (!doc || !win) return;
+  brokerLifecycleBound = true;
+  doc.addEventListener("visibilitychange", () => {
+    if (doc.visibilityState === "visible") reviveBroker();
+  });
+  win.addEventListener("online", () => reviveBroker());
+}
+
 function connectBroker(): void {
   if (broker.subscribers.size === 0) return;
+  bindBrokerLifecycle();
   const es = broker.env.createEventSource(agentsEventsUrl(broker.lastSeenSeq));
   broker.source = es;
   // Ignore a stream we have already replaced or closed (a late frame from an

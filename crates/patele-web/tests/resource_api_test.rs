@@ -41,7 +41,7 @@ async fn spawn(state: AppState) -> SocketAddr {
 // --------------------------- capabilities ---------------------------
 
 #[tokio::test]
-async fn get_capabilities_lists_pi_only() {
+async fn get_capabilities_lists_both_pi_backends() {
     let tmp = TempDir::new().unwrap();
     let paths = fake_paths(tmp.path());
     let addr = spawn(AppState::new(paths)).await;
@@ -51,19 +51,19 @@ async fn get_capabilities_lists_pi_only() {
     assert_eq!(resp.status(), 200);
     let v: serde_json::Value = resp.json().await.unwrap();
     let harnesses = v.get("harnesses").unwrap().as_array().unwrap();
-    // This fork drives pi only — availability is PATH-probe dynamic, but the
-    // list always surfaces the one known harness.
+    // Two Pi-compatible backends, preferred default (pi-bolt) first;
+    // availability is PATH-probe dynamic.
     assert_eq!(
         harnesses.len(),
-        1,
-        "expected exactly 1 harness (pi), got {}",
+        2,
+        "expected 2 harnesses (pi-bolt + pi), got {}",
         harnesses.len()
     );
     let ids: Vec<&str> = harnesses
         .iter()
         .map(|h| h.get("id").unwrap().as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["pi"]);
+    assert_eq!(ids, ["pi-bolt", "pi"]);
     // `available` is a bool; `providers` is an array (empty for now).
     for h in harnesses {
         assert!(h.get("available").unwrap().is_boolean());
@@ -71,12 +71,14 @@ async fn get_capabilities_lists_pi_only() {
         assert!(h.get("tool_surface").unwrap().is_string());
         assert!(h.get("vendor").unwrap().is_string());
     }
-    let pi = harnesses.iter().find(|e| e["vendor"] == "pi").unwrap();
-    assert_eq!(pi["tool_surface"], "managed_session_bridge");
-    let expected = patele_core::host_registry::AgentProbeSpec::by_vendor("pi")
-        .and_then(patele_core::host_registry::AgentProbeSpec::tool_surface_notice)
-        .unwrap();
-    assert_eq!(pi["tool_surface_note"], expected);
+    for vendor in ["pi-bolt", "pi"] {
+        let row = harnesses.iter().find(|e| e["vendor"] == vendor).unwrap();
+        assert_eq!(row["tool_surface"], "managed_session_bridge");
+        let expected = patele_core::host_registry::AgentProbeSpec::by_vendor(vendor)
+            .and_then(patele_core::host_registry::AgentProbeSpec::tool_surface_notice)
+            .unwrap();
+        assert_eq!(row["tool_surface_note"], expected);
+    }
 }
 
 // ------------------------------ models ------------------------------
@@ -93,7 +95,7 @@ async fn get_models_reports_pi_with_observed_and_fallback_rows() {
     let root = paths.root.clone();
     let addr = spawn(AppState::new(paths)).await;
 
-    // This fork drives pi only — the vendor axis is exactly one row.
+    // Two Pi-compatible backends — one row each, preferred default first.
     let resp = reqwest::get(format!("http://{addr}/api/v1/models"))
         .await
         .unwrap();
@@ -104,7 +106,7 @@ async fn get_models_reports_pi_with_observed_and_fallback_rows() {
         .iter()
         .map(|e| e["vendor"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["pi"]);
+    assert_eq!(names, ["pi-bolt", "pi"]);
 
     // Never observed: an honest empty model list + null provenance. Pi has
     // no pinned effort ladder, so the ladder is empty too — never invented.

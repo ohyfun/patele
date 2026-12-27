@@ -1,7 +1,9 @@
 // v0.8.24 Track A — the vendor registry driving the composer's
-// model+effort+protocol menu. Pi-only build: pi is the sole agent backend,
-// so the registry carries exactly one spec. The menu structure, gating, and
-// draft logic below stay vendor-generic and unit-testable.
+// model+effort+protocol menu. Two Pi-compatible backends share one RPC
+// protocol, agent dir and session format: **Pi-Bolt** (the faster rewrite —
+// preferred default, listed first) and upstream **Pi** (fallback). The menu
+// structure, gating, and draft logic below stay vendor-generic and
+// unit-testable.
 //
 // What lives here is the STATIC fallback: what patele knows about the agent
 // CLI with no daemon on the line. The live truth is `GET /api/v1/models` (see
@@ -15,7 +17,7 @@
 
 import type { VendorCatalog } from "./modelsApi";
 
-export type VendorId = "pi";
+export type VendorId = "pi-bolt" | "pi";
 
 /** One selectable wire protocol for a vendor. `wire` is the value POSTed to
  *  `POST /projects/{slug}/sessions` (`protocol` field); `label` is what the
@@ -57,6 +59,18 @@ export const MODEL_DEFAULT = "默认";
 export const EFFORT_DEFAULT_LABEL = "default";
 
 export const VENDORS: VendorSpec[] = [
+  {
+    // Pi-Bolt: the faster rewrite of Pi, wire- and session-compatible. Listed
+    // first so it is the preferred default; the host-detail gate falls back
+    // to upstream Pi when Pi-Bolt is not installed on the picked host.
+    id: "pi-bolt",
+    label: "Pi-Bolt",
+    models: [],
+    efforts: [],
+    protocols: [
+      { id: "stream-json", label: "stream-json", sub: "Pi RPC JSONL", wire: "stream-json" },
+    ],
+  },
   {
     id: "pi",
     label: "Pi",
@@ -146,7 +160,9 @@ export function vendorStartingTuning(): Pick<ComposerDraft, "model" | "effort"> 
 
 export function defaultDraft(): ComposerDraft {
   return {
-    vendor: "pi",
+    // Preferred backend: Pi-Bolt when the picked host has it; the HomeView's
+    // host-vendor gate switches to upstream Pi when it does not.
+    vendor: VENDORS[0]!.id,
     ...vendorStartingTuning(),
     protocol: VENDORS[0]!.protocols[0]!.id,
   };
@@ -320,4 +336,38 @@ export function workspacePathProblem(input: string, isAdmin: boolean): "name" | 
   }
   if (trimmed.startsWith("~") || !oneFolder) return "path";
   return null;
+}
+
+
+/** localStorage key of the Home composer's persisted spawn draft. */
+export const HOME_MODEL_DRAFT_KEY = "patele.home.model.v3";
+
+/** Remember a web model switch as the Home draft's model so the NEXT new
+ *  session starts on the model just picked (new sessions must keep the
+ *  current model). Preserves the draft's vendor/effort/protocol fields. */
+export function rememberHomeDraftModel(model: string): void {
+  try {
+    const raw = localStorage.getItem(HOME_MODEL_DRAFT_KEY);
+    let next: Record<string, unknown> = {};
+    if (raw) {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          next = parsed as Record<string, unknown>;
+        }
+      } catch {
+        next = {};
+      }
+    }
+    next.model = model;
+    localStorage.setItem(HOME_MODEL_DRAFT_KEY, JSON.stringify(next));
+  } catch {
+    /* storage optional */
+  }
+}
+
+/** Reset the Home draft's model to the vendor-default row so it follows the
+ *  server's resolved default (Pi config / reloaded config default). */
+export function resetHomeDraftModel(): void {
+  rememberHomeDraftModel(MODEL_DEFAULT);
 }

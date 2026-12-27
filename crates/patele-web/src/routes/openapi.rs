@@ -129,7 +129,6 @@ async fn serve_scalar_js() -> impl IntoResponse {
         (name = "hosts", description = "Host registry + pi report (local + satellites: join-token/join; reverse control channel + exec dial-back ride WS at /hosts/channel and /hosts/exec/{nonce})"),
         (name = "users", description = "Per-user web account management (admin-gated; list, create, reset password, delete)"),
         (name = "projects", description = "Project lifecycle + detail"),
-        (name = "skills", description = "User-level global skill library"),
         (name = "sessions", description = "Live gateway sessions (spawn / turn / events / stop)"),
         (name = "workflow", description = "Project progress/cost dashboard panels (artifacts / cost / jobs)"),
         (name = "agents", description = "Global SSE feed used by the session rail lifecycle refresher"),
@@ -150,11 +149,12 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
         .routes(routes!(super::auth::handle_logout))
         .routes(routes!(super::auth::handle_me))
         .routes(routes!(super::auth::handle_change_password))
-        .routes(routes!(super::auth::handle_issue_api_token))
-        .routes(routes!(super::auth::handle_revoke_api_token))
         // spawn-tuning discovery — the affordance side of `POST .../sessions`
         // taking `model` + `effort` (no project named, so no project ACL).
         .routes(routes!(super::models::handle_models))
+        // Settings “重新加载”: re-probe Pi's own model list (the web peer of
+        // Pi's `/reload`) and rewrite the catalog file.
+        .routes(routes!(super::models::handle_reload))
         // Host-keyed pi report (list / detail).
         .routes(routes!(super::hosts::handle_hosts))
         .routes(routes!(super::hosts::handle_host_detail))
@@ -178,8 +178,6 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
         // Admin-issued password reset (forces a change at next login).
         .routes(routes!(super::users::handle_reset_user_password))
         .routes(routes!(super::api_v1::handle_me))
-        // v0.8.24 — admin self-serve web-token rotation (live, atomic).
-        .routes(routes!(super::api_v1::handle_reset_token))
         // projects — GET list + POST create share `/api/v1/projects`;
         // GET detail + DELETE share `/api/v1/projects/{slug}`.
         .routes(routes!(
@@ -191,18 +189,15 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
             super::projects::handle_delete_project
         ))
         .routes(routes!(super::api_v1::handle_session))
-        .routes(routes!(super::api_v1::handle_auth_token))
         // workflow panels
         .routes(routes!(super::api_v1::handle_artifact_queue))
         .routes(routes!(super::api_v1::handle_artifact_status))
         .routes(routes!(super::api_v1::handle_cost_history))
         .routes(routes!(super::api_v1::handle_active_sessions))
         .routes(routes!(super::api_v1::handle_active_sessions_aggregate))
-        // composer attachments — project uploads + installed-skill picker
+        // composer attachments — project uploads
         .routes(routes!(super::uploads::handle_project_upload))
         .routes(routes!(super::uploads::handle_get_project_upload))
-        .routes(routes!(super::uploads::handle_list_skills))
-        .routes(routes!(super::skills::handle_list_library_skills))
         // sessions (gateway spine) — GET list + POST create share the path.
         .routes(routes!(
             super::sessions_api::handle_list_sessions,
@@ -218,6 +213,8 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
         .routes(routes!(super::sessions_api::handle_session_turn))
         .routes(routes!(super::files::handle_files))
         .routes(routes!(super::files::handle_file))
+        .routes(routes!(super::files::handle_file_download))
+        .routes(routes!(super::files::handle_file_upload))
         .routes(routes!(super::files::handle_mint_preview))
         .routes(routes!(super::files::handle_preview))
         .routes(routes!(super::sessions_api::handle_session_step))
@@ -226,9 +223,20 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
             super::sessions_api::handle_create_scheduled
         ))
         .routes(routes!(super::sessions_api::handle_cancel_scheduled))
+        .routes(routes!(super::sessions_api::handle_edit_scheduled))
+        .routes(routes!(super::sessions_api::handle_list_cron_tasks))
+        .routes(routes!(super::sessions_api::handle_list_all_cron_tasks))
+        .routes(routes!(super::sessions_api::handle_create_cron_task))
+        .routes(routes!(super::sessions_api::handle_create_project_cron_task))
+        .routes(routes!(super::sessions_api::handle_update_project_cron_task))
+        .routes(routes!(super::sessions_api::handle_delete_project_cron_task))
+        .routes(routes!(super::sessions_api::handle_update_cron_task))
+        .routes(routes!(super::sessions_api::handle_delete_cron_task))
+        .routes(routes!(super::sessions_api::handle_cron_preview))
         .routes(routes!(super::sessions_api::handle_session_events))
         .routes(routes!(super::sessions_api::handle_session_model))
         .routes(routes!(super::sessions_api::handle_session_effort))
+        .routes(routes!(super::sessions_api::handle_session_vendor))
         // Read-only public chat share: GET/POST/DELETE the session's share
         // (the public reading page itself is `/share/{id}`, outside auth).
         .routes(routes!(
@@ -236,12 +244,29 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
             super::share::handle_post_session_share,
             super::share::handle_delete_session_share
         ))
+        .routes(routes!(super::share::handle_list_shares))
         // v0.8.19 — interrupt the running turn WITHOUT destroying the session
         // (keeps context for a /model switch).
         .routes(routes!(super::sessions_api::handle_session_interrupt))
         // v0.8.21 — history list, resume stopped session.
         .routes(routes!(super::sessions_api::handle_session_history_list))
         .routes(routes!(super::sessions_api::handle_session_resume))
+        // Unified rail poll: every visible project's live + history rows in one
+        // request, ETag/304 cached.
+        .routes(routes!(super::sessions_api::handle_rail))
+        // Settings → 控制台: admin/operator chat-style bash console.
+        .routes(routes!(super::console::handle_console))
+        .routes(routes!(super::console::handle_console_events))
+        .routes(routes!(super::console::handle_console_exec))
+        .routes(routes!(super::console::handle_console_clear))
+        .routes(routes!(super::console::handle_console_interrupt))
+        // Settings → 控制台 files (rooted at the console's current cwd).
+        .routes(routes!(super::console::handle_console_files))
+        .routes(routes!(super::console::handle_console_file))
+        .routes(routes!(super::console::handle_console_mint_preview))
+        .routes(routes!(super::console::handle_console_preview))
+        .routes(routes!(super::console::handle_console_file_download))
+        .routes(routes!(super::console::handle_console_file_upload))
         // Global SSE feed used by the session rail's lifecycle refresher.
         .routes(routes!(super::agents::handle_agents_events))
 }

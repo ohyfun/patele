@@ -9,7 +9,7 @@ This fork narrows `ccteam` to **Pi** as the only agent harness and **Telegram** 
 - **Web Console**: all DSH pages, routes, menus, stores, APIs, config, logs and permissions are deleted (not hidden).
 - **MCP**: multi-vendor `install_*_mcp` / `mcp_register` configuration writers are removed. Six tools remain: `status`, `chat_send_file`, `agent`, `agent_read`, `agent_stop`, `pi_agent_status`.
 - **CLI**: `--dsh-web-bind`, relay/DSH flags and the `dsh-plugins/` companion package are removed.
-- **Environment**: only `PATELE_PI_BIN` overrides the agent binary. All other `*_BIN` and vendor-specific variables are ignored.
+- **Environment**: `PATELE_PI_BOLT_BIN` / `PATELE_PI_BIN` override the two Pi-compatible agent binaries (Pi-Bolt is the default when installed). All other `*_BIN` and vendor-specific variables are ignored.
 
 ### 1.1 Web Console login (accounts, not tokens)
 

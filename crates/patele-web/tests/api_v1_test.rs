@@ -15,8 +15,6 @@
 //!   synthesized workflow `SessionDetail` (404 on unknown sid). See
 //!   `api_v1_workflow_panels_test.rs` for the full session-detail
 //!   coverage.
-//! - `GET /api/v1/auth/token` returns `{"wire_token":null}` when
-//!   auth is disabled and `"patele:<hex>"` when enabled.
 //! - JSON POST `/api/{slug}/btw` returns `{"ok":true}` with status
 //!   200 (NOT 303 — the SPA contract).
 //! - JSON POST with empty / overlong / bad body returns 400 +
@@ -262,41 +260,6 @@ async fn get_api_v1_session_detail_404_for_unknown_workflow_sid() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 404);
-}
-
-#[tokio::test]
-async fn get_api_v1_auth_token_returns_null_when_auth_disabled() {
-    let tmp = TempDir::new().unwrap();
-    let paths = fake_paths(tmp.path());
-    let addr = spawn(AppState::new(paths)).await;
-    let resp = client()
-        .get(format!("http://{addr}/api/v1/auth/token"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Value = resp.json().await.unwrap();
-    assert!(body["wire_token"].is_null());
-}
-
-#[tokio::test]
-async fn get_api_v1_auth_token_returns_wire_token_when_enabled() {
-    let tmp = TempDir::new().unwrap();
-    let paths = fake_paths(tmp.path());
-    let token_hex = "deadbeefcafebabe".to_string();
-    let state = AppState::with_auth(paths, AuthState::enabled(token_hex.clone()));
-    let addr = spawn(state).await;
-
-    // Auth-on: present Bearer header to satisfy auth_layer.
-    let resp = client()
-        .get(format!("http://{addr}/api/v1/auth/token"))
-        .header("Authorization", format!("Bearer patele:{token_hex}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["wire_token"], format!("patele:{token_hex}"));
 }
 
 #[tokio::test]

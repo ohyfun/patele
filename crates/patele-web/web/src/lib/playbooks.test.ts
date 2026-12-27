@@ -36,9 +36,10 @@ describe("PLAYBOOKS (Home quick-start formation definitions)", () => {
         expect(known.has(vendor), `${pb.id}: ${vendor}`).toBe(true);
       }
     }
-    // Pi-only: the retired multi-vendor contract is replaced by a single-vendor lineup.
+    // Both Pi-compatible backends: the preferred default (pi-bolt) leads,
+    // upstream pi stays as the fallback the host-vendor gate can pick.
     for (const pb of PLAYBOOKS) {
-      expect(pb.vendors, pb.id).toEqual(["pi"]);
+      expect(pb.vendors, pb.id).toEqual(["pi-bolt", "pi"]);
     }
   });
 
@@ -54,12 +55,12 @@ describe("PLAYBOOKS (Home quick-start formation definitions)", () => {
 
   it("applyPlaybook computes the composer patch: `<key>P` prefill + lead vendor", () => {
     const patch = applyPlaybook("commander", "zh");
-    expect(patch).toEqual({ text: I18N.zh.tplCommanderP, vendor: "pi" });
-    // Pi-only: every formation targets the sole vendor; the localized
-    // prefill text is what still differentiates the cards.
+    expect(patch).toEqual({ text: I18N.zh.tplCommanderP, vendor: "pi-bolt" });
+    // Every formation targets the preferred default; the localized prefill
+    // text is what still differentiates the cards.
     expect(applyPlaybook("pyramid", "en")).toEqual({
       text: I18N.en.tplPyramidP,
-      vendor: "pi",
+      vendor: "pi-bolt",
     });
     // Unknown id → null (the handoff simply no-ops; nothing is invented).
     expect(applyPlaybook("nope", "zh")).toBeNull();

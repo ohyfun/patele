@@ -160,8 +160,8 @@ pub(crate) async fn handle_create_project(
     // 4. Bootstrap on disk (leaves existing user files alone; creates the
     //    dir when empty) then register in config.yaml.
     let paths = app.paths.clone();
-    let slug_for_blocking = slug.clone();
     let abs_for_blocking = abs.clone();
+    let base_slug_for_blocking = base_slug.clone();
     let team_for_blocking = form
         .team
         .as_deref()
@@ -172,35 +172,56 @@ pub(crate) async fn handle_create_project(
     // (`user:<id>`; admin → the shared `web-api` pool). Project is the unit of
     // ownership; its sessions inherit it.
     let owner_for_blocking = identity.owner_tag();
-    let scaffold = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        // Scaffold + owner stamp (binds the project to its creator so the
-        // tenant can see its own project) + config.yaml registration, as one
-        // shared creation path (issue #222).
-        patele_core::create_project(
-            &paths,
-            &patele_core::NewProject {
-                slug: &slug_for_blocking,
-                dir: &abs_for_blocking,
-                team: team_for_blocking.as_deref(),
-                owner: Some(&owner_for_blocking),
-            },
-        )?;
-        // Persist workspace metadata: an admin-added directory outside the
-        // creator's own workspace root is an "external workspace" and is
-        // recorded in `.patele/state.json` (the catalog already stores its
-        // path), so it is re-read on the next startup.
-        let inside_own = patele_core::workspaces::is_within_user_workspace(
-            &paths,
-            &workspace_user_for_blocking,
-            &abs_for_blocking,
-        );
-        patele_core::workspaces::set_external_workspace_metadata(&abs_for_blocking, !inside_own)?;
-        Ok(())
+    let scaffold = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        // Picking a free catalogue slug and registering it are two steps; a
+        // concurrent create can take the same slug in between. `create_project`
+        // refuses to overwrite another project's slug entry, so retry with the
+        // next free suffix instead of losing either workspace.
+        for _ in 0..8 {
+            let slug = patele_core::pick_unused_project_slug(&paths.root, &base_slug_for_blocking)?;
+            // Scaffold + owner stamp (binds the project to its creator so the
+            // tenant can see its own project) + config.yaml registration, as
+            // one shared creation path (issue #222).
+            match patele_core::create_project(
+                &paths,
+                &patele_core::NewProject {
+                    slug: &slug,
+                    dir: &abs_for_blocking,
+                    team: team_for_blocking.as_deref(),
+                    owner: Some(&owner_for_blocking),
+                },
+            ) {
+                Ok(_) => {}
+                Err(err)
+                    if err
+                        .downcast_ref::<patele_core::ProjectSlugTaken>()
+                        .is_some() =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+            // Persist workspace metadata: an admin-added directory outside the
+            // creator's own workspace root is an "external workspace" and is
+            // recorded in `.patele/state.json` (the catalog already stores its
+            // path), so it is re-read on the next startup.
+            let inside_own = patele_core::workspaces::is_within_user_workspace(
+                &paths,
+                &workspace_user_for_blocking,
+                &abs_for_blocking,
+            );
+            patele_core::workspaces::set_external_workspace_metadata(
+                &abs_for_blocking,
+                !inside_own,
+            )?;
+            return Ok(slug);
+        }
+        anyhow::bail!("could not allocate a free project slug after 8 attempts")
     })
     .await;
 
     match scaffold {
-        Ok(Ok(())) => {
+        Ok(Ok(slug)) => {
             let body = CreatedProject {
                 slug: slug.clone(),
                 host: patele_core::LOCAL_HOST.to_string(),
