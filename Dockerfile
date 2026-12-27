@@ -23,7 +23,7 @@ FROM node:22-bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git curl openssh-client procps \
     && rm -rf /var/lib/apt/lists/*
-RUN useradd --create-home --uid 1000 --shell /bin/bash patele
+RUN useradd --create-home --uid 1001 --shell /bin/bash patele
 COPY --from=builder /src/target/release/patele /usr/local/bin/patele
 RUN mkdir -p /home/patele/.patele /home/patele/.pi /home/patele/projects /home/patele/workspace \
     && chown -R patele:patele /home/patele
