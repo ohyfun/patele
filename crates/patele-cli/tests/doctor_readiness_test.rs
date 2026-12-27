@@ -65,7 +65,10 @@ fn doctor_command(sb: &Sandbox) -> Command {
         .env("PATELE_PI_BIN", &sb.pi_bin)
         // Pin Pi-Bolt to a missing path so the default sandbox has exactly one
         // backend (the fake pi); pi-bolt-specific tests override this.
-        .env("PATELE_PI_BOLT_BIN", sb._tmp.path().join("does-not-exist-pi-bolt"))
+        .env(
+            "PATELE_PI_BOLT_BIN",
+            sb._tmp.path().join("does-not-exist-pi-bolt"),
+        )
         .env("NO_COLOR", "1")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")

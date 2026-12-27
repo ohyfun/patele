@@ -8,7 +8,7 @@ Start the daemon once, then run everything from your browser.
 
 ## 1. Install & Start
 
-Requires macOS, Linux, or Windows (WSL2) and the Pi coding CLI (`pi`) signed in.
+Requires macOS, Linux, or Windows (WSL2) and the Pi / Pi-Bolt coding CLI (`pi` / `pi-bolt`) signed in.
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/ohyfun/patele/main/install.sh | sh
@@ -46,4 +46,4 @@ curl -sSL https://raw.githubusercontent.com/ohyfun/patele/main/install.sh | sh -
 
 ---
 
-Next: [Telegram](chat-apps.md) · [Multi-Agent & MCP](multi-agent.md)
+Next: [README](../README.md)

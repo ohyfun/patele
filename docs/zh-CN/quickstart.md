@@ -8,7 +8,7 @@
 
 ## 1. 安装与启动
 
-支持 macOS、Linux、Windows（WSL2），并已登录 Pi 编程 CLI（`pi`）。
+支持 macOS、Linux、Windows（WSL2），并已登录 Pi / Pi-Bolt 编程 CLI（`pi` / `pi-bolt`）。
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/ohyfun/patele/main/install.sh | sh
@@ -46,4 +46,4 @@ curl -sSL https://raw.githubusercontent.com/ohyfun/patele/main/install.sh | sh -
 
 ---
 
-继续阅读：[Telegram](chat-apps.md) · [多 Agent 协作与 MCP](multi-agent.md)
+继续阅读：[README](../README.zh-CN.md)

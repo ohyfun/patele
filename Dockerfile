@@ -37,4 +37,4 @@ ENV HOME=/home/patele \
 VOLUME ["/home/patele/.patele", "/home/patele/.pi", "/home/patele/projects", "/home/patele/workspace"]
 EXPOSE 7331
 ENTRYPOINT ["patele", "internal", "daemon-run"]
-CMD ["--web-bind", "0.0.0.0:7331"]
+CMD ["--no-imd", "--web-bind", "0.0.0.0:7331"]

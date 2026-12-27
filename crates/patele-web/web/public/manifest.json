@@ -1,7 +1,7 @@
 {
   "name": "patele",
   "short_name": "patele",
-  "description": "Drive your multi-vendor AI agent team from anywhere",
+  "description": "patele web console for Pi / Pi-Bolt coding sessions",
   "start_url": "/app/",
   "scope": "/",
   "display": "standalone",

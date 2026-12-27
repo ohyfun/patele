@@ -326,138 +326,6 @@ pub fn render_workflow_migration_report(
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    fn paths(tmp: &TempDir) -> PatelePaths {
-        PatelePaths {
-            root: tmp.path().join(".patele"),
-            projects_root: tmp.path().join("projects"),
-        }
-    }
-
-    fn make_v041_project(paths: &PatelePaths, slug: &str, team: &str) {
-        let dir = paths.project_dir(slug);
-        std::fs::create_dir_all(paths.project_patele_dir(slug)).unwrap();
-        let mut state = ProjectState::initial_for_team(slug.into(), team.into());
-        state.tmux_session = format!("patele-{slug}");
-        state.save(&paths.project_state(slug)).unwrap();
-        // Touch the project dir so paths.project_dir resolves.
-        assert!(dir.is_dir());
-    }
-
-    #[test]
-    fn migrate_appends_every_legacy_project_to_config_yaml() {
-        let tmp = TempDir::new().unwrap();
-        let p = paths(&tmp);
-        make_v041_project(&p, "alpha", "dev");
-        make_v041_project(&p, "beta", "research");
-
-        let report = migrate_v041_to_v042(&p).unwrap();
-        assert_eq!(report.registered_slugs, vec!["alpha", "beta"]);
-        assert!(report.already_registered.is_empty());
-
-        let cfg = config::load(&p.root).unwrap();
-        let slugs: Vec<&str> = cfg.projects.iter().map(|e| e.slug.as_str()).collect();
-        assert_eq!(slugs, vec!["alpha", "beta"]);
-        assert_eq!(cfg.projects[0].team, "dev");
-        assert_eq!(cfg.projects[1].team, "research");
-    }
-
-    #[test]
-    fn migrate_is_idempotent_on_rerun() {
-        let tmp = TempDir::new().unwrap();
-        let p = paths(&tmp);
-        make_v041_project(&p, "alpha", "dev");
-
-        let r1 = migrate_v041_to_v042(&p).unwrap();
-        assert_eq!(r1.registered_slugs.len(), 1);
-        let r2 = migrate_v041_to_v042(&p).unwrap();
-        assert!(r2.registered_slugs.is_empty());
-        assert_eq!(r2.already_registered, vec!["alpha"]);
-    }
-
-    #[test]
-    fn migrate_folds_watchdog_yaml_and_archives_it() {
-        let tmp = TempDir::new().unwrap();
-        let p = paths(&tmp);
-        std::fs::create_dir_all(&p.root).unwrap();
-        let watchdog_path = p.root.join(watchdog::WATCHDOG_CONFIG_FILENAME);
-        std::fs::write(
-            &watchdog_path,
-            "notify_on_cycle_count: 5\nnotify_mode: verbose\n",
-        )
-        .unwrap();
-
-        let report = migrate_v041_to_v042(&p).unwrap();
-        assert!(report.watchdog_folded);
-        assert!(report.watchdog_archived_at.is_some());
-
-        let cfg = config::load(&p.root).unwrap();
-        let w = cfg.watchdog.expect("watchdog folded");
-        assert_eq!(w.notify_on_cycle_count, 5);
-        assert!(matches!(w.notify_mode, watchdog::NotifyMode::Verbose));
-
-        assert!(
-            !watchdog_path.exists(),
-            "old watchdog.yaml must be archived"
-        );
-        let archived = watchdog_path.with_extension("yaml.migrated");
-        assert!(archived.is_file());
-    }
-
-    #[test]
-    fn migrate_skips_watchdog_fold_when_config_already_has_watchdog() {
-        let tmp = TempDir::new().unwrap();
-        let p = paths(&tmp);
-        std::fs::create_dir_all(&p.root).unwrap();
-        // Pre-seed config.yaml with a watchdog block.
-        let cfg = config::PateleConfig {
-            watchdog: Some(watchdog::WatchdogConfig {
-                notify_on_cycle_count: 7,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        config::save(&p.root, &cfg).unwrap();
-        // Also drop a stale watchdog.yaml.
-        let watchdog_path = p.root.join(watchdog::WATCHDOG_CONFIG_FILENAME);
-        std::fs::write(&watchdog_path, "notify_on_cycle_count: 99\n").unwrap();
-
-        let report = migrate_v041_to_v042(&p).unwrap();
-        assert!(!report.watchdog_folded);
-        // Old file stays — migration doesn't overwrite user choice.
-        assert!(watchdog_path.is_file());
-        let cfg_after = config::load(&p.root).unwrap();
-        assert_eq!(cfg_after.watchdog.unwrap().notify_on_cycle_count, 7);
-    }
-
-    #[test]
-    fn migrate_reports_skipped_for_corrupt_state_json() {
-        let tmp = TempDir::new().unwrap();
-        let p = paths(&tmp);
-        std::fs::create_dir_all(p.project_patele_dir("corrupt")).unwrap();
-        std::fs::write(p.project_state("corrupt"), "{not json").unwrap();
-
-        let report = migrate_v041_to_v042(&p).unwrap();
-        assert!(report.registered_slugs.is_empty());
-        assert_eq!(report.skipped_paths.len(), 1);
-    }
-
-    #[test]
-    fn migrate_empty_home_is_a_clean_noop() {
-        let tmp = TempDir::new().unwrap();
-        let p = paths(&tmp);
-        let report = migrate_v041_to_v042(&p).unwrap();
-        assert!(report.registered_slugs.is_empty());
-        assert!(!report.watchdog_folded);
-        // No config.yaml should have been written (nothing to write).
-        assert!(!config::config_path(&p.root).exists());
-    }
-}
-
 // -- Legacy per-project `.patelebot` directory -----------------------------
 
 /// Directory name of the pre-rename per-project metadata dir.
@@ -740,4 +608,136 @@ pub fn scan_removed_config_fields(root: &std::path::Path) -> Vec<RemovedFieldHit
         }
     }
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn paths(tmp: &TempDir) -> PatelePaths {
+        PatelePaths {
+            root: tmp.path().join(".patele"),
+            projects_root: tmp.path().join("projects"),
+        }
+    }
+
+    fn make_v041_project(paths: &PatelePaths, slug: &str, team: &str) {
+        let dir = paths.project_dir(slug);
+        std::fs::create_dir_all(paths.project_patele_dir(slug)).unwrap();
+        let mut state = ProjectState::initial_for_team(slug.into(), team.into());
+        state.tmux_session = format!("patele-{slug}");
+        state.save(&paths.project_state(slug)).unwrap();
+        // Touch the project dir so paths.project_dir resolves.
+        assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn migrate_appends_every_legacy_project_to_config_yaml() {
+        let tmp = TempDir::new().unwrap();
+        let p = paths(&tmp);
+        make_v041_project(&p, "alpha", "dev");
+        make_v041_project(&p, "beta", "research");
+
+        let report = migrate_v041_to_v042(&p).unwrap();
+        assert_eq!(report.registered_slugs, vec!["alpha", "beta"]);
+        assert!(report.already_registered.is_empty());
+
+        let cfg = config::load(&p.root).unwrap();
+        let slugs: Vec<&str> = cfg.projects.iter().map(|e| e.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["alpha", "beta"]);
+        assert_eq!(cfg.projects[0].team, "dev");
+        assert_eq!(cfg.projects[1].team, "research");
+    }
+
+    #[test]
+    fn migrate_is_idempotent_on_rerun() {
+        let tmp = TempDir::new().unwrap();
+        let p = paths(&tmp);
+        make_v041_project(&p, "alpha", "dev");
+
+        let r1 = migrate_v041_to_v042(&p).unwrap();
+        assert_eq!(r1.registered_slugs.len(), 1);
+        let r2 = migrate_v041_to_v042(&p).unwrap();
+        assert!(r2.registered_slugs.is_empty());
+        assert_eq!(r2.already_registered, vec!["alpha"]);
+    }
+
+    #[test]
+    fn migrate_folds_watchdog_yaml_and_archives_it() {
+        let tmp = TempDir::new().unwrap();
+        let p = paths(&tmp);
+        std::fs::create_dir_all(&p.root).unwrap();
+        let watchdog_path = p.root.join(watchdog::WATCHDOG_CONFIG_FILENAME);
+        std::fs::write(
+            &watchdog_path,
+            "notify_on_cycle_count: 5\nnotify_mode: verbose\n",
+        )
+        .unwrap();
+
+        let report = migrate_v041_to_v042(&p).unwrap();
+        assert!(report.watchdog_folded);
+        assert!(report.watchdog_archived_at.is_some());
+
+        let cfg = config::load(&p.root).unwrap();
+        let w = cfg.watchdog.expect("watchdog folded");
+        assert_eq!(w.notify_on_cycle_count, 5);
+        assert!(matches!(w.notify_mode, watchdog::NotifyMode::Verbose));
+
+        assert!(
+            !watchdog_path.exists(),
+            "old watchdog.yaml must be archived"
+        );
+        let archived = watchdog_path.with_extension("yaml.migrated");
+        assert!(archived.is_file());
+    }
+
+    #[test]
+    fn migrate_skips_watchdog_fold_when_config_already_has_watchdog() {
+        let tmp = TempDir::new().unwrap();
+        let p = paths(&tmp);
+        std::fs::create_dir_all(&p.root).unwrap();
+        // Pre-seed config.yaml with a watchdog block.
+        let cfg = config::PateleConfig {
+            watchdog: Some(watchdog::WatchdogConfig {
+                notify_on_cycle_count: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        config::save(&p.root, &cfg).unwrap();
+        // Also drop a stale watchdog.yaml.
+        let watchdog_path = p.root.join(watchdog::WATCHDOG_CONFIG_FILENAME);
+        std::fs::write(&watchdog_path, "notify_on_cycle_count: 99\n").unwrap();
+
+        let report = migrate_v041_to_v042(&p).unwrap();
+        assert!(!report.watchdog_folded);
+        // Old file stays — migration doesn't overwrite user choice.
+        assert!(watchdog_path.is_file());
+        let cfg_after = config::load(&p.root).unwrap();
+        assert_eq!(cfg_after.watchdog.unwrap().notify_on_cycle_count, 7);
+    }
+
+    #[test]
+    fn migrate_reports_skipped_for_corrupt_state_json() {
+        let tmp = TempDir::new().unwrap();
+        let p = paths(&tmp);
+        std::fs::create_dir_all(p.project_patele_dir("corrupt")).unwrap();
+        std::fs::write(p.project_state("corrupt"), "{not json").unwrap();
+
+        let report = migrate_v041_to_v042(&p).unwrap();
+        assert!(report.registered_slugs.is_empty());
+        assert_eq!(report.skipped_paths.len(), 1);
+    }
+
+    #[test]
+    fn migrate_empty_home_is_a_clean_noop() {
+        let tmp = TempDir::new().unwrap();
+        let p = paths(&tmp);
+        let report = migrate_v041_to_v042(&p).unwrap();
+        assert!(report.registered_slugs.is_empty());
+        assert!(!report.watchdog_folded);
+        // No config.yaml should have been written (nothing to write).
+        assert!(!config::config_path(&p.root).exists());
+    }
 }

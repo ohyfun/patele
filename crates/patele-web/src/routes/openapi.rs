@@ -227,9 +227,15 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
         .routes(routes!(super::sessions_api::handle_list_cron_tasks))
         .routes(routes!(super::sessions_api::handle_list_all_cron_tasks))
         .routes(routes!(super::sessions_api::handle_create_cron_task))
-        .routes(routes!(super::sessions_api::handle_create_project_cron_task))
-        .routes(routes!(super::sessions_api::handle_update_project_cron_task))
-        .routes(routes!(super::sessions_api::handle_delete_project_cron_task))
+        .routes(routes!(
+            super::sessions_api::handle_create_project_cron_task
+        ))
+        .routes(routes!(
+            super::sessions_api::handle_update_project_cron_task
+        ))
+        .routes(routes!(
+            super::sessions_api::handle_delete_project_cron_task
+        ))
         .routes(routes!(super::sessions_api::handle_update_cron_task))
         .routes(routes!(super::sessions_api::handle_delete_cron_task))
         .routes(routes!(super::sessions_api::handle_cron_preview))
