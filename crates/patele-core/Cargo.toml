@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "patele shared core: schemas, state/query helpers, project primitives, and hook schemas."
+description = "patele core primitives: paths, config, projects, sessions and cost helpers."
 
 [dependencies]
 # V0.6.0 Wave 1 — pricing / cost-level / budget moved out so dual-vendor

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "patele dual-vendor pricing + cost classification + budget caps. Anthropic Claude + OpenAI Codex (o-series + gpt-4o) rate tables, unified token usage shape, and per-vendor budget enforcement primitives."
+description = "patele cost and pricing helpers for Pi sessions."
 
 [dependencies]
 chrono.workspace = true

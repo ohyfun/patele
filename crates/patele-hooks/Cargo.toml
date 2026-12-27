@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "patele hook handlers (progress-append, load-context, intercept-ask)."
+description = "patele hook handlers for agent progress and context."
 
 [dependencies]
 patele-core.workspace = true

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "patele mux abstraction — ProcessBackend trait + tmux/inproc impls. V0.8 W1 wraps the existing tmux CLI; V0.8 W2+ adds RmuxBackend."
+description = "patele Pi / Pi-Bolt RPC adapter and session transcript primitives."
 
 [dependencies]
 # V0.8 W0 — rmux is the future unified-mux execution surface. Trait

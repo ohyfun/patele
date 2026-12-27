@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "patele command-line tool: orchestrator daemon, project management, and hook subcommands."
+description = "patele CLI and local daemon for Pi / Pi-Bolt sessions and the embedded web console."
 
 [[bin]]
 name = "patele"

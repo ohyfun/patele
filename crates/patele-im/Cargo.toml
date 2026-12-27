@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "patele IM daemon — Telegram bot bridge for the Pi coding agent (library only; runs inside `patele start`)"
+description = "patele session gateway and scheduling primitives (sessions, routing, cron)."
 
 # V0.6.1 F130 — `[[bin]]` removed. The IM supervisor loop runs inside
 # `patele start` as one tokio task alongside the orchestrator and the

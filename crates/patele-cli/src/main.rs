@@ -66,7 +66,7 @@ pub(crate) fn build_commit() -> Option<String> {
 #[command(
     name = "patele",
     version = VERSION,
-    about = "Multi-harness agent team bridge and governance layer"
+    about = "Local web console and daemon for Pi / Pi-Bolt coding sessions"
 )]
 struct Cli {
     /// Override the patele home dir (default `~/.patele`); wins over `PATELE_HOME`.

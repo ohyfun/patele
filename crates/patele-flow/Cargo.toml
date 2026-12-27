@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "patele dynamic-workflow runner: a deterministic JS script orchestrating A2A agent hires."
+description = "patele dynamic workflow script runner."
 
 [dependencies]
 # `AgentVendor` is the workspace-wide harness identity; the runner must not
