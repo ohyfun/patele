@@ -7,7 +7,7 @@
 FROM node:22-bookworm-slim AS web
 WORKDIR /src/crates/patele-web/web
 COPY crates/patele-web/web/package.json crates/patele-web/web/package-lock.json ./
-RUN npm ci --no-audit --no-fund --include=optional
+RUN npm install --no-audit --no-fund --include=optional
 COPY crates/patele-web/web/ ./
 RUN npm run build
 
