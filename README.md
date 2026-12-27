@@ -87,14 +87,14 @@ patele is built to stay responsive on long-lived, large-transcript sessions:
 
 ### Install a release binary
 ```bash
-curl -sSL https://raw.githubusercontent.com/firstintent/patele/main/install.sh | sh
+curl -sSL https://raw.githubusercontent.com/ohyfun/patele/main/install.sh | sh
 patele daemon start
 ```
 Open the printed URL (default `http://<host>:7331/app/`), sign in with the initial account **`patele` / `patele`**, and set a new password when prompted. Running `patele daemon start` inside a repository also registers that directory as a project.
 
 ### Build from source
 ```bash
-git clone https://github.com/firstintent/patele.git
+git clone https://github.com/ohyfun/patele.git
 cd patele
 make release          # builds SPA + optimized Rust binary (Node.js required)
 # or: env -u PATELE_SKIP_WEB_BUILD cargo build --release -p patele-cli
@@ -110,6 +110,20 @@ make install
 3. Open **Files** in a chat to browse/preview project files; use the clock icon in the composer to schedule a delayed message, or the sidebar **Schedule task** page for recurring cron tasks.
 4. Chat settings (gear icon) → rename, publish a share link, or delete a chat.
 5. **Settings**: switch English/中文, light/dark, **Reload** Pi config; admins get **Shares**, **Console**, and **Admin** (users).
+
+
+Build the image locally or use the published GHCR image (built on `v*` tags / manual dispatch):
+
+```bash
+docker build -t patele .
+docker run --rm -p 7331:7331 \
+  -v "$HOME/.patele:/home/patele/.patele" \
+  -v "$HOME/.pi:/home/patele/.pi" \
+  -v "$PWD:/home/patele/projects/repo" \
+  patele
+# or: docker compose up -d --build
+```
+Open `http://localhost:7331/app/` (initial login `patele` / `patele`). The image ships patele + Node 22 + git; mount your Pi/Pi-Bolt binaries under `/usr/local/bin` and your `~/.pi` credentials, or extend the image to install them. The container runs `patele internal daemon-run` in the foreground, persists state in `/home/patele/.patele`, and exposes `/home/patele/projects` for repositories (`docker exec patele patele init /home/patele/projects/repo`). Keep port 7331 behind a TLS reverse proxy if exposed beyond localhost.
 
 ## Configuration
 

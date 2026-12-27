@@ -28,11 +28,11 @@
 #     protocol needs no PTY).
 #
 # Usage:
-#   curl -sSL https://raw.githubusercontent.com/firstintent/patele/main/install.sh | sh
+#   curl -sSL https://raw.githubusercontent.com/ohyfun/patele/main/install.sh | sh
 
 set -eu
 
-REPO="${PATELE_REPO:-firstintent/patele}"
+REPO="${PATELE_REPO:-ohyfun/patele}"
 
 # ---- install location: ONE ladder, shared by every install mode ----
 #

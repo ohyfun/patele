@@ -1,0 +1,10 @@
+.git
+.github
+target
+crates/patele-web/web/node_modules
+crates/patele-web/web/dist
+crates/patele-web/web/tests
+*.log
+.DS_Store
+docs-local
+references

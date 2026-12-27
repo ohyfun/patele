@@ -137,7 +137,7 @@ require-node:
 	    fi; \
 	    printf '      PATELE_SKIP_WEB_BUILD=1 make %s   # CLI/daemon only, placeholder web console\n' '$(MAKECMDGOALS)' >&2; \
 	    printf '\n    End users need neither Rust nor Node — install the prebuilt binary instead:\n' >&2; \
-	    printf '      curl -sSL https://raw.githubusercontent.com/firstintent/patele/main/install.sh | sh\n' >&2; \
+	    printf '      curl -sSL https://raw.githubusercontent.com/ohyfun/patele/main/install.sh | sh\n' >&2; \
 	    exit 1; \
 	fi
 

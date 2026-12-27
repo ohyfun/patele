@@ -41,7 +41,7 @@ permissions:
 jobs:
   build:
     name: build-${{ matrix.suffix }}
-    if: github.repository == 'firstintent/patele'
+    if: github.repository == 'ohyfun/patele'
     strategy:
       fail-fast: false
       matrix:
@@ -159,7 +159,7 @@ jobs:
   release:
     name: publish-release
     needs: build
-    if: github.repository == 'firstintent/patele'
+    if: github.repository == 'ohyfun/patele'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -206,7 +206,7 @@ jobs:
           holds a single self-contained \`patele\` executable.
 
           \`\`\`sh
-          curl -sSL https://raw.githubusercontent.com/firstintent/patele/main/install.sh | sh
+          curl -sSL https://raw.githubusercontent.com/ohyfun/patele/main/install.sh | sh
           \`\`\`
 
           Or download the archive for your platform below and extract \`patele\`

@@ -87,14 +87,14 @@ patele 针对“长生命周期 + 大转录”的会话做了持续优化：
 
 ### 安装发布二进制
 ```bash
-curl -sSL https://raw.githubusercontent.com/firstintent/patele/main/install.sh | sh
+curl -sSL https://raw.githubusercontent.com/ohyfun/patele/main/install.sh | sh
 patele daemon start
 ```
 打开终端打印的地址（默认 `http://<host>:7331/app/`），使用初始账号 **`patele` / `patele`** 登录并按提示修改密码。在某个仓库目录内执行 `patele daemon start` 会顺便把该目录注册为项目。
 
 ### 从源码构建
 ```bash
-git clone https://github.com/firstintent/patele.git
+git clone https://github.com/ohyfun/patele.git
 cd patele
 make release          # 构建 SPA + 优化后的 Rust 二进制（需要 Node.js）
 # 或：env -u PATELE_SKIP_WEB_BUILD cargo build --release -p patele-cli
@@ -110,6 +110,20 @@ make install
 3. 对话页右上角 **文件** 可浏览/预览项目文件；输入框时钟按钮安排一次性延迟消息，侧边栏 **定时任务** 页面管理周期 cron 任务。
 4. 对话设置（齿轮图标）可改名、开启/管理分享链接、删除会话。
 5. **设置**：切换中英文/明暗主题、**重新加载** Pi 配置；管理员还可进入 **分享**、**控制台**、**管理员**。
+
+
+本地构建镜像或使用已发布的 GHCR 镜像（在 `v*` tag / 手动触发时构建）：
+
+```bash
+docker build -t patele .
+docker run --rm -p 7331:7331 \
+  -v "$HOME/.patele:/home/patele/.patele" \
+  -v "$HOME/.pi:/home/patele/.pi" \
+  -v "$PWD:/home/patele/projects/repo" \
+  patele
+# 或：docker compose up -d --build
+```
+打开 `http://localhost:7331/app/`（初始账号 `patele` / `patele`）。镜像内置 patele + Node 22 + git；可将宿主机的 Pi/Pi-Bolt 二进制挂载到 `/usr/local/bin` 并把 `~/.pi` 凭据挂进容器，或基于本镜像安装。容器前台运行 `patele internal daemon-run`，状态持久化在 `/home/patele/.patele`，仓库放在 `/home/patele/projects`（可执行 `docker exec patele patele init /home/patele/projects/repo` 注册项目）。暴露到本机以外时请放在 TLS 反向代理后。
 
 ## 配置教程
 

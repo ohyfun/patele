@@ -1,0 +1,28 @@
+services:
+  patele:
+    build: .
+    image: ghcr.io/ohyfun/patele:latest
+    container_name: patele
+    restart: unless-stopped
+    ports:
+      - "7331:7331"
+    environment:
+      PATELE_HOME: /home/patele/.patele
+      PI_CODING_AGENT_DIR: /home/patele/.pi/agent
+      PATELE_PROJECTS_ROOT: /home/patele/projects
+      PATELE_WORKSPACE_DIR: /home/patele/workspace
+    volumes:
+      - patele-home:/home/patele/.patele
+      - patele-pi:/home/patele/.pi
+      - patele-projects:/home/patele/projects
+      - patele-workspace:/home/patele/workspace
+    # Uncomment to expose host repositories / Pi CLI binaries into the container:
+    # - /path/to/your/repo:/home/patele/projects/repo
+    # - /home/you/.local/bin/pi-bolt:/usr/local/bin/pi-bolt:ro
+    # - /home/you/.local/bin/pi:/usr/local/bin/pi:ro
+
+volumes:
+  patele-home:
+  patele-pi:
+  patele-projects:
+  patele-workspace:

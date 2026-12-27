@@ -31,6 +31,7 @@ fn main() {
     println!("cargo:rerun-if-changed=web/vite.config.ts");
     println!("cargo:rerun-if-changed=web/index.html");
     println!("cargo:rerun-if-env-changed=PATELE_SKIP_WEB_BUILD");
+    println!("cargo:rerun-if-env-changed=PATELE_WEB_PREBUILT");
 
     let crate_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set"));
     let web_dir = crate_dir.join("web");
@@ -50,6 +51,14 @@ fn main() {
              emitting placeholder dist/"
         );
         write_placeholder_dist(&dist_dir);
+        return;
+    }
+
+    // Container/offline builds can pre-build the SPA in a separate stage and
+    // hand us the dist/ folder directly (skips npm entirely).
+    if matches!(env::var("PATELE_WEB_PREBUILT").as_deref(), Ok("1"))
+        && dist_dir.join("index.html").is_file()
+    {
         return;
     }
 

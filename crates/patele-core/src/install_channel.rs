@@ -37,11 +37,11 @@ pub const MANAGED_BY_PNPM_ENV: &str = "PATELE_MANAGED_BY_PNPM";
 /// 管道"). `PATELE_POST_INSTALL=none` keeps install.sh from touching the
 /// daemon — the upgrade-restart contract owns that.
 pub const STANDALONE_INSTALL_PIPELINE: &str = "curl -fsSL \
-     https://raw.githubusercontent.com/firstintent/patele/main/install.sh \
+     https://raw.githubusercontent.com/ohyfun/patele/main/install.sh \
      | PATELE_POST_INSTALL=none sh";
 
 /// Project home page, printed when the channel can't be classified.
-pub const REPO_URL: &str = "https://github.com/firstintent/patele";
+pub const REPO_URL: &str = "https://github.com/ohyfun/patele";
 
 /// How this patele binary was installed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,9 +216,9 @@ fn channel_from_exe_path(exe: &Path) -> Option<InstallChannel> {
 pub fn suggested_update_command(channel: &InstallChannel) -> Option<String> {
     match channel {
         InstallChannel::Standalone => Some(STANDALONE_INSTALL_PIPELINE.to_string()),
-        InstallChannel::Npm => Some("npm install -g @firstintent/patele@latest".to_string()),
-        InstallChannel::Bun => Some("bun add -g @firstintent/patele@latest".to_string()),
-        InstallChannel::Pnpm => Some("pnpm add -g @firstintent/patele@latest".to_string()),
+        InstallChannel::Npm => Some("npm install -g @ohyfun/patele@latest".to_string()),
+        InstallChannel::Bun => Some("bun add -g @ohyfun/patele@latest".to_string()),
+        InstallChannel::Pnpm => Some("pnpm add -g @ohyfun/patele@latest".to_string()),
         InstallChannel::Source => Some("git pull && make install".to_string()),
         InstallChannel::Other => None,
     }

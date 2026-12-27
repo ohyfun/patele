@@ -11,7 +11,7 @@
 支持 macOS、Linux、Windows（WSL2），并已登录 Pi 编程 CLI（`pi`）。
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/firstintent/patele/main/install.sh | sh
+curl -sSL https://raw.githubusercontent.com/ohyfun/patele/main/install.sh | sh
 patele daemon start
 ```
 
@@ -41,7 +41,7 @@ patele update           # 升级到最新版并平滑重启
 卸载（保留 `~/.patele`）：
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/firstintent/patele/main/install.sh | sh -s -- --uninstall
+curl -sSL https://raw.githubusercontent.com/ohyfun/patele/main/install.sh | sh -s -- --uninstall
 ```
 
 ---

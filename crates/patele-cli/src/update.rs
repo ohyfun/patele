@@ -1077,7 +1077,7 @@ fn active_session_count(paths: &PatelePaths) -> usize {
 ///
 /// Reference implementation (mirrors `install.sh`'s redirect parse — no
 /// GitHub API rate limit): a short-timeout HEAD of
-/// `https://github.com/firstintent/patele/releases/latest`, then the
+/// `https://github.com/ohyfun/patele/releases/latest`, then the
 /// `/tag/<v>` segment of the `Location:` header (e.g. via
 /// `curl -sI --max-time 3 <url>` or a short-timeout reqwest client).
 pub(crate) fn fetch_latest_version() -> Option<String> {
@@ -1092,7 +1092,7 @@ pub(crate) fn fetch_latest_version() -> Option<String> {
             "-sI",
             "--max-time",
             "3",
-            "https://github.com/firstintent/patele/releases/latest",
+            "https://github.com/ohyfun/patele/releases/latest",
         ])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

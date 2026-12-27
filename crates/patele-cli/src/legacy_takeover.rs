@@ -268,7 +268,7 @@ mod tests {
     /// `PATELE_UNIT` with expanded vars, and install.sh `start_systemd`).
     const MAKEFILE_UNIT: &str = "[Unit]\n\
         Description=patele daemon (IM gateway + web UI + MCP)\n\
-        Documentation=https://github.com/firstintent/patele\n\
+        Documentation=https://github.com/ohyfun/patele\n\
         StartLimitIntervalSec=300\n\
         StartLimitBurst=5\n\
         \n[Service]\n\
