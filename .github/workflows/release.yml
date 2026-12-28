@@ -34,6 +34,7 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -54,7 +55,12 @@ jobs:
             target: aarch64-unknown-linux-musl
             suffix: linux-arm64
             ext: tar.gz
-          - os: macos-15
+          # Build the arm64 macOS binary on the Intel runner via cross-compile
+          # (Apple clang + rustup target). GitHub-hosted macos-15 arm64 runners
+          # frequently sit in queue for 15+ minutes and jobs fail with
+          # "not acquired by Runner"; cross-compiling on macos-15-intel is fast
+          # and reliable.
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             suffix: macos-arm64
             ext: tar.gz
